@@ -80,7 +80,7 @@ Control and trust
 3. `add-tasks-and-reminders` (done): first real tools (tasks, reminders) plus the scheduler.
 4. `add-model-routing` (planned): model tiers, fallbacks, cost tracking and budget alerts.
 5. `add-google-workspace-mcp` (replaces planned native `add-calendar`): Google Calendar, Contacts, Docs, Drive, and Universal Search via official remote MCP servers with per-user OAuth 2.0 refresh tokens and approval-gated write tools.
-6. `add-email` (planned): read and summarise mail, draft replies, send via approval.
+6. `add-email` (in progress, 4 ordered slices: `add-email-core`, `add-email-index`, `add-email-owner-intake`, `add-email-trusted-delegation`): read and summarise mail, manage keyword labels, search emails/attachments locally, draft replies, send personal mail via approval, and handle assistant-mailbox intake.
 7. `add-owner-memory` (planned, alongside `add-people-notes`): profile facts, episodic recall, review/correct/forget commands (`add-people-notes` covers user-scoped people profiles, tags, and proactive notes in PostgreSQL).
 8. `add-proactive-briefings` (planned): morning summary and important-mail alerts.
 9. `add-mcp-servers` (done, extended by `add-google-maps-mcp` and `add-google-workspace-mcp`): third-party and remote MCP tools with configured risk levels, per-user enablement and credentials, pinned descriptions.
@@ -91,14 +91,11 @@ Changes 9 and 10 depend only on change 2 and can be pulled earlier whenever usef
 
 ## Decisions
 
-- Mail: chosen per user. The owner uses Proton Mail; other household users use Gmail.
+- Mail: standard IMAP/SMTP per user behind one mail provider interface. The owner uses Migadu (separate personal and assistant mailboxes); other household users may use Migadu or Gmail XOAUTH2.
 - Calendar: Google Calendar for all users.
 - Models: Gemini Flash for the cheap tier, Gemini 4 Hydrogen for the strong tier (swappable via LiteLLM config).
 
 ## Open questions
 
 - Monthly model budget figure.
-- Where Proton Mail Bridge runs (container on the N100 vs. separate) and how it is kept
-  signed in unattended. Decide before `add-email`.
-- Whether Gmail over IMAP is good enough (labels, search) or a Gmail API adapter is needed.
-  Decide during `add-email`.
+- Whether Gmail over IMAP/SMTP XOAUTH2 is good enough (labels, search) or a Gmail API adapter is needed for household users. Decide when onboarding Gmail users.

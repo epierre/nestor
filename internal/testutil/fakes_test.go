@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/model"
@@ -260,5 +261,101 @@ func TestFakePeopleStore(t *testing.T) {
 	}
 	if _, err := s.GetPerson(bob, 2, bobMarc.ID); err != nil {
 		t.Errorf("Bob lost record after Alice deleted hers: %v", err)
+	}
+}
+
+func TestFakeStoreMailAccountsAndSendLog(t *testing.T) {
+	s := NewFakeStore()
+	alice := identity.WithUser(context.Background(), 1)
+	bob := identity.WithUser(context.Background(), 2)
+
+	acctA, err := s.UpsertMailAccount(alice, 1, store.MailAccount{
+		Account:      "primary",
+		Role:         store.MailRolePersonal,
+		Address:      "alice@example.com",
+		DisplayName:  "Alice",
+		IMAPHost:     "imap.migadu.com",
+		IMAPPort:     993,
+		IMAPUsername: "alice+imap@example.com",
+		SMTPHost:     "smtp.migadu.com",
+		SMTPPort:     465,
+		SMTPTLS:      store.SMTPTLSImplicit,
+		SMTPUsername: "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMailAccount Alice: %v", err)
+	}
+	if acctA.MaxSendsPerHour != 10 || acctA.MaxSendsPerDay != 20 || acctA.Provider != store.MailProviderIMAPSMTP {
+		t.Fatalf("unexpected defaults: %+v", acctA)
+	}
+	if _, err := s.UpsertMailAccount(alice, 1, store.MailAccount{
+		Account:      "work",
+		Role:         store.MailRolePersonal,
+		Address:      "alice@work.example",
+		IMAPHost:     "imap.work.example",
+		IMAPPort:     993,
+		IMAPUsername: "alice@work.example",
+	}); err != nil {
+		t.Fatalf("UpsertMailAccount Alice work: %v", err)
+	}
+	if _, err := s.UpsertMailAccount(bob, 2, store.MailAccount{
+		Account:      "primary",
+		Role:         store.MailRolePersonal,
+		Address:      "bob@example.com",
+		IMAPHost:     "imap.migadu.com",
+		IMAPPort:     993,
+		IMAPUsername: "bob@example.com",
+	}); err != nil {
+		t.Fatalf("UpsertMailAccount Bob: %v", err)
+	}
+
+	_ = s.SetCredential(alice, 1, "mail_imap_primary", []byte("a-imap"), []byte("n1"))
+	_ = s.SetCredential(alice, 1, "mail_smtp_primary", []byte("a-smtp"), []byte("n2"))
+	_ = s.SetCredential(bob, 2, "mail_imap_primary", []byte("b-imap"), []byte("n3"))
+
+	listA, err := s.ListMailAccounts(alice, 1)
+	if err != nil || len(listA) != 2 || listA[0].Account != "primary" || listA[1].Account != "work" {
+		t.Fatalf("ListMailAccounts Alice = (%+v, %v)", listA, err)
+	}
+	if _, err := s.GetMailAccount(bob, 2, "work"); !errors.Is(err, store.ErrMailAccountNotFound) {
+		t.Errorf("Bob GetMailAccount(work) = %v, want ErrMailAccountNotFound", err)
+	}
+
+	now := time.Now().UTC()
+	_ = s.RecordMailSend(alice, 1, "primary", now.Add(-2*time.Hour))
+	_ = s.RecordMailSend(alice, 1, "primary", now.Add(-10*time.Minute))
+	_ = s.RecordMailSend(alice, 1, "work", now.Add(-5*time.Minute))
+	_ = s.RecordMailSend(bob, 2, "primary", now.Add(-5*time.Minute))
+
+	if n, err := s.CountMailSendsSince(alice, 1, "primary", now.Add(-time.Hour)); err != nil || n != 1 {
+		t.Errorf("Alice primary 1h = (%d, %v), want 1", n, err)
+	}
+	if n, err := s.CountMailSendsSince(alice, 1, "primary", now.Add(-24*time.Hour)); err != nil || n != 2 {
+		t.Errorf("Alice primary 24h = (%d, %v), want 2", n, err)
+	}
+	if n, err := s.CountMailSendsSince(alice, 1, "work", now.Add(-24*time.Hour)); err != nil || n != 1 {
+		t.Errorf("Alice work 24h = (%d, %v), want 1", n, err)
+	}
+
+	if err := s.DeleteMailAccount(alice, 1, "primary"); err != nil {
+		t.Fatalf("DeleteMailAccount Alice primary: %v", err)
+	}
+	if _, err := s.GetCredential(alice, 1, "mail_imap_primary"); !errors.Is(err, store.ErrCredentialNotFound) {
+		t.Errorf("Alice mail_imap_primary after delete = %v, want ErrCredentialNotFound", err)
+	}
+	if _, err := s.GetCredential(alice, 1, "mail_smtp_primary"); !errors.Is(err, store.ErrCredentialNotFound) {
+		t.Errorf("Alice mail_smtp_primary after delete = %v, want ErrCredentialNotFound", err)
+	}
+	if n, err := s.CountMailSendsSince(alice, 1, "primary", now.Add(-24*time.Hour)); err != nil || n != 0 {
+		t.Errorf("Alice primary send log after delete = (%d, %v), want 0", n, err)
+	}
+	if _, err := s.GetMailAccount(bob, 2, "primary"); err != nil {
+		t.Errorf("Bob primary after Alice delete = %v", err)
+	}
+	if _, err := s.GetCredential(bob, 2, "mail_imap_primary"); err != nil {
+		t.Errorf("Bob mail_imap_primary after Alice delete = %v", err)
+	}
+	if n, err := s.CountMailSendsSince(bob, 2, "primary", now.Add(-24*time.Hour)); err != nil || n != 1 {
+		t.Errorf("Bob primary send log after Alice delete = (%d, %v), want 1", n, err)
 	}
 }

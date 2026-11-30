@@ -19,7 +19,9 @@ import (
 	"github.com/epierre/nestor/internal/channel"
 	"github.com/epierre/nestor/internal/channel/telegram"
 	"github.com/epierre/nestor/internal/config"
+	"github.com/epierre/nestor/internal/credentials"
 	"github.com/epierre/nestor/internal/identity"
+	"github.com/epierre/nestor/internal/mail"
 	"github.com/epierre/nestor/internal/mcp"
 	"github.com/epierre/nestor/internal/model"
 	"github.com/epierre/nestor/internal/obs"
@@ -86,7 +88,14 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load timezone: %w", err)
 	}
-	registry := toolRegistry(cfg.EnableDemoTools, bot, st, client, cfg.WebSearchModel, loc)
+	var sealer *credentials.Sealer
+	if cfg.CredentialsKey != nil {
+		sealer, err = credentials.NewSealer(cfg.CredentialsKey)
+		if err != nil {
+			return fmt.Errorf("credentials sealer: %w", err)
+		}
+	}
+	registry := toolRegistry(cfg.EnableDemoTools, bot, st, client, cfg.WebSearchModel, loc, sealer, mail.NewIMAPSMTPProvider())
 	active, err := st.ListActiveUsers(ctx)
 	if err != nil {
 		return fmt.Errorf("list users: %w", err)
@@ -147,9 +156,9 @@ type chatNotifier interface {
 // reminderTick is how often due reminders are looked for.
 const reminderTick = 30 * time.Second
 
-// toolRegistry returns the tools the agent may call: the built-in task, reminder, web_search, and
-// people tools always, and the demo tools when enabled.
-func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client model.ModelClient, webSearchModel string, loc *time.Location) *tools.Registry {
+// toolRegistry returns the tools the agent may call: the built-in task, reminder, web_search,
+// people, and user-scoped mail tools always, and the demo tools when enabled.
+func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client model.ModelClient, webSearchModel string, loc *time.Location, sealer *credentials.Sealer, mailProvider mail.Provider) *tools.Registry {
 	reg := tools.NewRegistry()
 	// Each name is registered once, so registration cannot fail.
 	for _, tool := range tasks.Tools(st) {
@@ -160,6 +169,9 @@ func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client
 	}
 	_ = reg.Register(websearch.NewTool(client, st, websearch.Options{Model: webSearchModel, Location: loc}))
 	for _, tool := range people.Tools(st) {
+		_ = reg.Register(tool)
+	}
+	for _, tool := range mail.Tools(st, sealer, mailProvider, loc, time.Now) {
 		_ = reg.Register(tool)
 	}
 	_ = tools.RegisterDemoTools(reg, enableDemo, notifySelf(notifier))

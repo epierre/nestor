@@ -192,6 +192,28 @@ func TestUnscopedCallReturnsError(t *testing.T) {
 			{"DeletePerson", func(ctx context.Context) error {
 				return st.DeletePerson(ctx, user, 1)
 			}},
+			{"UpsertMailAccount", func(ctx context.Context) error {
+				_, err := st.UpsertMailAccount(ctx, user, store.MailAccount{Account: "primary"})
+				return err
+			}},
+			{"GetMailAccount", func(ctx context.Context) error {
+				_, err := st.GetMailAccount(ctx, user, "primary")
+				return err
+			}},
+			{"ListMailAccounts", func(ctx context.Context) error {
+				_, err := st.ListMailAccounts(ctx, user)
+				return err
+			}},
+			{"DeleteMailAccount", func(ctx context.Context) error {
+				return st.DeleteMailAccount(ctx, user, "primary")
+			}},
+			{"CountMailSendsSince", func(ctx context.Context) error {
+				_, err := st.CountMailSendsSince(ctx, user, "primary", now)
+				return err
+			}},
+			{"RecordMailSend", func(ctx context.Context) error {
+				return st.RecordMailSend(ctx, user, "primary", now)
+			}},
 		}
 	}
 
