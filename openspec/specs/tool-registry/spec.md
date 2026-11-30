@@ -15,7 +15,7 @@ The system SHALL expose to the model only tools registered in the tool registry,
 
 #### Scenario: Built-in tools registered by default
 - **WHEN** `ENABLE_DEMO_TOOLS` is disabled
-- **THEN** the registry contains the built-in task, reminder, `web_search`, people-notes, and email tools (`task_add`, `task_list`, `task_complete`, `task_delete`, `reminder_add`, `reminder_list`, `reminder_cancel`, `web_search`, `people_search`, `person_get`, `people_list_tags`, `person_save`, `person_add_note`, `person_delete_note`, `person_tag`, `person_delete`, `mail_list_accounts`, `mail_list`, `mail_read`, `mail_update_labels`, `mail_create_draft`, `mail_send`) and neither `current_time` nor `notify_self`
+- **THEN** the registry contains the built-in task, reminder, `web_search`, people-notes, and email tools (`task_add`, `task_list`, `task_complete`, `task_delete`, `reminder_add`, `reminder_list`, `reminder_cancel`, `web_search`, `people_search`, `person_get`, `people_list_tags`, `person_save`, `person_add_note`, `person_delete_note`, `person_tag`, `person_delete`, `mail_list_accounts`, `mail_list`, `mail_read`, `mail_search`, `mail_update_labels`, `mail_create_draft`, `mail_send`) and neither `current_time` nor `notify_self`
 
 #### Scenario: Mail tools offered only to configured users
 - **WHEN** user A has configured IMAP/SMTP mail credentials and user B has no mail credentials
