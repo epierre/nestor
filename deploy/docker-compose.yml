@@ -46,6 +46,7 @@ services:
       - default
       - database
       - mcp
+      - mcp-egress
       - sandbox
     read_only: true
     cap_drop:
@@ -64,6 +65,25 @@ services:
     user: "65532:65532"
     networks:
       - mcp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+
+  # First-party read-only Google Contacts MCP proxy (stateless, zero secrets). Placed on mcp-egress
+  # only so it can answer Nestor and reach people.googleapis.com without reaching Postgres, LiteLLM,
+  # or offline MCP servers.
+  mcp-google-contacts:
+    image: nestor-mcp-google-contacts
+    build:
+      context: ..
+      dockerfile: deploy/mcp-google-contacts.Dockerfile
+    restart: unless-stopped
+    user: "65532:65532"
+    networks:
+      - mcp-egress
     read_only: true
     cap_drop:
       - ALL
@@ -154,6 +174,9 @@ networks:
   # No route out, and neither Postgres nor LiteLLM is attached: MCP servers can reach only Nestor.
   mcp:
     internal: true
+  # Outbound-capable network shared only between Nestor and egress-needing MCP proxies (such as
+  # mcp-google-contacts calling people.googleapis.com), keeping mcp strictly internal.
+  mcp-egress: {}
   # No route out, and only Nestor and sandboxd are attached: Nestor's way to request script runs.
   sandbox:
     internal: true

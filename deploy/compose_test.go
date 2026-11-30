@@ -21,6 +21,7 @@ type compose struct {
 		Profiles    []string          `yaml:"profiles"`
 		NetworkMode string            `yaml:"network_mode"`
 		Volumes     []string          `yaml:"volumes"`
+		MemLimit    string            `yaml:"mem_limit"`
 	} `yaml:"services"`
 	Networks map[string]struct {
 		Internal bool `yaml:"internal"`
@@ -78,6 +79,77 @@ func TestMCPServersIsolated(t *testing.T) {
 	}
 	if servers == 0 {
 		t.Error("no MCP server service found on the mcp network")
+	}
+}
+
+// TestMCPEgressServersIsolated checks that egress-capable MCP servers (such as mcp-google-contacts)
+// sit on the dedicated non-internal mcp-egress network shared exclusively with Nestor, while
+// offline servers keep mcp internal: true and core services never join mcp-egress.
+func TestMCPEgressServersIsolated(t *testing.T) {
+	raw, err := os.ReadFile("docker-compose.yml")
+	if err != nil {
+		t.Fatalf("read compose file: %v", err)
+	}
+	var c compose
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatalf("parse compose file: %v", err)
+	}
+
+	if net, ok := c.Networks["mcp"]; !ok || !net.Internal {
+		t.Fatal("network mcp missing or not internal (it must remain internal: true)")
+	}
+	egressNet, ok := c.Networks["mcp-egress"]
+	if !ok {
+		t.Fatal("network mcp-egress missing")
+	}
+	if egressNet.Internal {
+		t.Fatal("network mcp-egress must not be internal (it needs outbound HTTPS to upstream APIs)")
+	}
+	if !slices.Contains(c.Services["nestor"].Networks, "mcp-egress") {
+		t.Error("nestor is not on the mcp-egress network")
+	}
+	for _, name := range []string{"postgres", "litellm", "sandboxd", "mcp-timezone"} {
+		if slices.Contains(c.Services[name].Networks, "mcp-egress") {
+			t.Errorf("%s must not be on the mcp-egress network", name)
+		}
+	}
+
+	servers := 0
+	for name, s := range c.Services {
+		if name == "nestor" || !slices.Contains(s.Networks, "mcp-egress") {
+			continue
+		}
+		servers++
+		if !slices.Equal(s.Networks, []string{"mcp-egress"}) {
+			t.Errorf("%s: networks %v, want only mcp-egress", name, s.Networks)
+		}
+		if !s.ReadOnly {
+			t.Errorf("%s: root filesystem is writable", name)
+		}
+		if s.User == "" || s.User == "0" || s.User == "root" || strings.HasPrefix(s.User, "0:") {
+			t.Errorf("%s: user %q, want a non-root user", name, s.User)
+		}
+		if !slices.Contains(s.CapDrop, "ALL") {
+			t.Errorf("%s: capabilities not dropped", name)
+		}
+		if !slices.Contains(s.SecurityOpt, "no-new-privileges:true") {
+			t.Errorf("%s: no-new-privileges not set", name)
+		}
+		if len(s.Ports) != 0 {
+			t.Errorf("%s: publishes ports %v", name, s.Ports)
+		}
+		if len(s.Environment) != 0 {
+			t.Errorf("%s: defines environment variables %v, want zero secret env vars", name, s.Environment)
+		}
+		if s.MemLimit == "" {
+			t.Errorf("%s: mem_limit not set", name)
+		}
+	}
+	if servers == 0 {
+		t.Error("no MCP egress server service found on the mcp-egress network")
+	}
+	if _, ok := c.Services["mcp-google-contacts"]; !ok {
+		t.Error("missing mcp-google-contacts service")
 	}
 }
 
