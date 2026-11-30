@@ -55,6 +55,7 @@ func (s *FakeStore) UpsertMailAccount(ctx context.Context, user identity.UserID,
 	if acct.MaxSendsPerDay == 0 {
 		acct.MaxSendsPerDay = 20
 	}
+	acct.OwnerAddresses = slices.Clone(acct.OwnerAddresses)
 	s.mailAccounts[key] = acct
 	return acct, nil
 }
@@ -117,6 +118,9 @@ func (s *FakeStore) DeleteMailAccount(ctx context.Context, user identity.UserID,
 			delete(s.emailSyncStates, sk)
 		}
 	}
+	s.emailInboxEvents = slices.DeleteFunc(s.emailInboxEvents, func(ev store.EmailInboxEvent) bool {
+		return ev.UserID == user && ev.Account == account
+	})
 	return nil
 }
 

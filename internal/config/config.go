@@ -15,13 +15,14 @@ import (
 )
 
 const (
-	defaultLLMModel           = "cheap"
-	defaultWebSearchModel     = "web-search"
-	defaultHistoryLimit       = 30
-	defaultMaxLoopIterations  = 8
-	defaultApprovalTTL        = 24 * time.Hour
-	defaultTimezone           = "Europe/Zurich"
-	defaultApprovalStaleAfter = 5 * time.Minute
+	defaultLLMModel              = "cheap"
+	defaultWebSearchModel        = "web-search"
+	defaultHistoryLimit          = 30
+	defaultMaxLoopIterations     = 8
+	defaultApprovalTTL           = 24 * time.Hour
+	defaultTimezone              = "Europe/Zurich"
+	defaultApprovalStaleAfter    = 5 * time.Minute
+	defaultMailIntakeSweepPeriod = 30 * time.Second
 )
 
 // TelegramUser is one entry of the ALLOWED_TELEGRAM_USERS allowlist.
@@ -68,6 +69,8 @@ type Config struct {
 	// SystemPromptPath is the path to the base system prompt file (SYSTEM_PROMPT_FILE). Empty
 	// when unset; the bot daemon requires it at startup while CLI subcommands do not.
 	SystemPromptPath string
+	// MailIntakeSweepInterval is the fallback sweep period for email_inbox_events (default 30s).
+	MailIntakeSweepInterval time.Duration
 }
 
 // Load reads the configuration through getenv and reports every invalid or missing variable at
@@ -119,17 +122,18 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		TelegramBotToken:   required("TELEGRAM_BOT_TOKEN"),
-		DatabaseURL:        required("DATABASE_URL"),
-		LLMBaseURL:         required("LLM_BASE_URL"),
-		LLMAPIKey:          required("LLM_API_KEY"),
-		LLMModel:           get("LLM_MODEL"),
-		WebSearchModel:     get("WEB_SEARCH_MODEL"),
-		HistoryLimit:       positiveInt("HISTORY_LIMIT", defaultHistoryLimit),
-		MaxLoopIterations:  positiveInt("MAX_LOOP_ITERATIONS", defaultMaxLoopIterations),
-		EnableDemoTools:    boolean("ENABLE_DEMO_TOOLS", false),
-		ApprovalTTL:        duration("APPROVAL_TTL", defaultApprovalTTL),
-		ApprovalStaleAfter: duration("APPROVAL_STALE_AFTER", defaultApprovalStaleAfter),
+		TelegramBotToken:        required("TELEGRAM_BOT_TOKEN"),
+		DatabaseURL:             required("DATABASE_URL"),
+		LLMBaseURL:              required("LLM_BASE_URL"),
+		LLMAPIKey:               required("LLM_API_KEY"),
+		LLMModel:                get("LLM_MODEL"),
+		WebSearchModel:          get("WEB_SEARCH_MODEL"),
+		HistoryLimit:            positiveInt("HISTORY_LIMIT", defaultHistoryLimit),
+		MaxLoopIterations:       positiveInt("MAX_LOOP_ITERATIONS", defaultMaxLoopIterations),
+		EnableDemoTools:         boolean("ENABLE_DEMO_TOOLS", false),
+		ApprovalTTL:             duration("APPROVAL_TTL", defaultApprovalTTL),
+		ApprovalStaleAfter:      duration("APPROVAL_STALE_AFTER", defaultApprovalStaleAfter),
+		MailIntakeSweepInterval: duration("MAIL_INTAKE_SWEEP_INTERVAL", defaultMailIntakeSweepPeriod),
 	}
 	if cfg.LLMModel == "" {
 		cfg.LLMModel = defaultLLMModel

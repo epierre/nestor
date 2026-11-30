@@ -124,27 +124,28 @@ func (m *FakeModel) Requests() []model.CompletionRequest {
 // FakeStore keeps data in memory and enforces the same user scoping as a real store. Sharing one
 // FakeStore between two agents stands in for a process restart.
 type FakeStore struct {
-	mu              sync.Mutex
-	nextID          int64
-	conversations   []store.Conversation
-	messages        []store.Message
-	modelCalls      []store.ModelCall
-	toolCalls       []store.ToolCall
-	actions         []store.PendingAction
-	tasks           []store.Task
-	reminders       []store.Reminder
-	people          []store.Person
-	personTags      map[int64]map[string]struct{}
-	personNotes     []store.PersonNote
-	mailAccounts    map[mailAccountKey]store.MailAccount
-	mailSendLog     []mailSendEntry
-	indexedMail     []fakeIndexedEmail
-	emailSyncStates map[syncStateKey]store.EmailSyncState
-	nextAttID       int64
-	credentials     map[credentialKey]store.Credential
-	identities      map[identityKey]identity.UserID
-	knownUsers      map[identity.UserID]bool
-	disabledUsers   map[identity.UserID]bool
+	mu               sync.Mutex
+	nextID           int64
+	conversations    []store.Conversation
+	messages         []store.Message
+	modelCalls       []store.ModelCall
+	toolCalls        []store.ToolCall
+	actions          []store.PendingAction
+	tasks            []store.Task
+	reminders        []store.Reminder
+	people           []store.Person
+	personTags       map[int64]map[string]struct{}
+	personNotes      []store.PersonNote
+	mailAccounts     map[mailAccountKey]store.MailAccount
+	mailSendLog      []mailSendEntry
+	indexedMail      []fakeIndexedEmail
+	emailSyncStates  map[syncStateKey]store.EmailSyncState
+	emailInboxEvents []store.EmailInboxEvent
+	nextAttID        int64
+	credentials      map[credentialKey]store.Credential
+	identities       map[identityKey]identity.UserID
+	knownUsers       map[identity.UserID]bool
+	disabledUsers    map[identity.UserID]bool
 }
 
 type identityKey struct {
@@ -165,7 +166,7 @@ func (s *FakeStore) id() int64 {
 func (s *FakeStore) open(user identity.UserID) *store.Conversation {
 	for i := range s.conversations {
 		c := &s.conversations[i]
-		if c.UserID == user && c.EndedAt == nil {
+		if c.UserID == user && (c.Channel == "" || c.Channel == store.ChannelTelegram) && c.EndedAt == nil {
 			return c
 		}
 	}
@@ -275,7 +276,7 @@ func (s *FakeStore) ActiveConversation(ctx context.Context, user identity.UserID
 	if c := s.open(user); c != nil {
 		return *c, nil
 	}
-	c := store.Conversation{ID: s.id(), UserID: user, StartedAt: time.Now()}
+	c := store.Conversation{ID: s.id(), UserID: user, Channel: store.ChannelTelegram, StartedAt: time.Now()}
 	s.conversations = append(s.conversations, c)
 	return c, nil
 }
@@ -548,9 +549,14 @@ func (s *FakeStore) SupersedePending(ctx context.Context, user identity.UserID, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	convID, convErr := store.ConversationFrom(ctx)
+	hasConv := convErr == nil
 	var n int64
 	for i := range s.actions {
 		a := &s.actions[i]
+		if hasConv && a.ConversationID != nil && *a.ConversationID != convID {
+			continue
+		}
 		if a.UserID == user && a.ToolName == tool && a.State == store.PendingProposed && a.ID != byID && !slices.Contains(keepIDs, a.ID) {
 			a.State = store.PendingSuperseded
 			a.SupersededBy = byID

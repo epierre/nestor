@@ -29,12 +29,26 @@ var (
 	ErrToolCallNotFound = errors.New("tool call not found")
 	// ErrSyncStateNotFound is returned when no sync cursor exists yet for a user's folder.
 	ErrSyncStateNotFound = errors.New("email sync state not found")
+	// ErrEmailInboxEventNotFound is returned when an email inbox event does not exist or belongs
+	// to another user.
+	ErrEmailInboxEventNotFound = errors.New("email inbox event not found")
+	// ErrIndexedEmailNotFound is returned when an indexed email message does not exist or belongs
+	// to another user.
+	ErrIndexedEmailNotFound = errors.New("indexed email not found")
+)
+
+// Channel constants for conversations.
+const (
+	ChannelTelegram = "telegram"
+	ChannelEmail    = "email"
 )
 
 // Conversation is a sequence of messages owned by one user.
 type Conversation struct {
 	ID        int64
 	UserID    identity.UserID
+	Channel   string
+	ThreadKey string
 	StartedAt time.Time
 	EndedAt   *time.Time // nil while the conversation is open
 }
@@ -120,22 +134,23 @@ var ErrActionNotFound = errors.New("pending action not found")
 // PendingAction is a critical tool call waiting for its user's approval. ArgsJSON is the exact
 // text that ArgsHash covers.
 type PendingAction struct {
-	ID           string
-	UserID       identity.UserID
-	ToolCallID   *int64 // set when proposed from a recorded tool call
-	ToolName     string
-	ArgsJSON     json.RawMessage
-	ArgsHash     string
-	Preview      string
-	State        string
-	CreatedAt    time.Time
-	ExpiresAt    time.Time
-	DecidedAt    *time.Time // nil until the user or the clock decides
-	ExecutedAt   *time.Time // nil until the tool has run, or failed to
-	ResultJSON   json.RawMessage
-	Error        string
-	SupersededBy string     // set when a replacement for this action was proposed
-	CardSentAt   *time.Time // nil until its approval card was delivered
+	ID             string
+	UserID         identity.UserID
+	ConversationID *int64 // set when proposed from a conversation
+	ToolCallID     *int64 // set when proposed from a recorded tool call
+	ToolName       string
+	ArgsJSON       json.RawMessage
+	ArgsHash       string
+	Preview        string
+	State          string
+	CreatedAt      time.Time
+	ExpiresAt      time.Time
+	DecidedAt      *time.Time // nil until the user or the clock decides
+	ExecutedAt     *time.Time // nil until the tool has run, or failed to
+	ResultJSON     json.RawMessage
+	Error          string
+	SupersededBy   string     // set when a replacement for this action was proposed
+	CardSentAt     *time.Time // nil until its approval card was delivered
 	// NotifyChatID is the chat the card went to, where notices for this action are sent. 0 when
 	// none was recorded.
 	NotifyChatID        int64
@@ -313,6 +328,7 @@ type MailAccount struct {
 	SMTPUsername    string
 	MaxSendsPerHour int
 	MaxSendsPerDay  int
+	OwnerAddresses  []string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
@@ -416,6 +432,14 @@ type IndexedAttachmentInput struct {
 	DetectedLang     string
 }
 
+// InboxEventInput carries raw RFC 5322 bytes for an arriving assistant INBOX message to enqueue
+// atomically in email_inbox_events alongside indexing.
+type InboxEventInput struct {
+	RFCMessageID string
+	RawMessage   []byte
+	RawTooLarge  bool
+}
+
 // IndexedEmailInput carries one parsed message and its attachments to upsert into email_messages.
 type IndexedEmailInput struct {
 	Account       string
@@ -434,6 +458,66 @@ type IndexedEmailInput struct {
 	BodyText      string
 	DetectedLang  string
 	Attachments   []IndexedAttachmentInput
+	InboxEvent    *InboxEventInput
+}
+
+// EmailInboxEvent status constants.
+const (
+	InboxEventStatusPending   = "pending"
+	InboxEventStatusProcessed = "processed"
+	InboxEventStatusRejected  = "rejected"
+	InboxEventStatusIgnored   = "ignored"
+	InboxEventStatusFailed    = "failed"
+)
+
+// EmailInboxEvent represents one queued arrival in an assistant mailbox INBOX.
+type EmailInboxEvent struct {
+	ID              int64
+	UserID          identity.UserID
+	Account         string
+	Folder          string
+	UIDValidity     uint32
+	UID             uint32
+	RFCMessageID    string
+	EmailMessageID  *int64
+	RawMessage      []byte
+	RawTooLarge     bool
+	Attempts        int
+	NextRetryAt     *time.Time
+	ReplySendingAt  *time.Time
+	Status          string
+	RejectionReason string
+	CreatedAt       time.Time
+	ProcessedAt     *time.Time
+}
+
+// MailAttachmentDetail carries attachment metadata and extracted text for an indexed message.
+type MailAttachmentDetail struct {
+	PartID           string
+	Filename         string
+	MIMEType         string
+	SizeBytes        int64
+	ExtractionStatus string
+	ExtractedText    string
+}
+
+// IndexedEmailDetail carries indexed headers, sanitized body, and attachment text for intake framing.
+type IndexedEmailDetail struct {
+	ID            int64
+	Account       string
+	Folder        string
+	UIDValidity   uint32
+	UID           uint32
+	MessageID     string
+	InReplyTo     string
+	ReferencesIDs []string
+	From          string
+	To            []string
+	Cc            []string
+	Subject       string
+	SentAt        time.Time
+	BodyText      string
+	Attachments   []MailAttachmentDetail
 }
 
 // PendingAttachment identifies one email attachment awaiting deferred extraction (e.g. PDF retry).
@@ -571,6 +655,20 @@ type Store interface {
 	RecordMailSend(ctx context.Context, user identity.UserID, account string, sentAt time.Time) error
 	// SearchIndexedMail searches the user's locally indexed emails and extracted attachments.
 	SearchIndexedMail(ctx context.Context, user identity.UserID, filter MailSearchFilter) ([]MailSearchHit, error)
+
+	// EmailThreadConversation returns or creates the user's email conversation for threadKey.
+	EmailThreadConversation(ctx context.Context, user identity.UserID, threadKey string) (Conversation, error)
+	// ClaimNextEmailInboxEvent claims the oldest unprocessed inbox event for user that is ready
+	// to process (next_retry_at IS NULL or <= now), or returns found=false when none is ready.
+	ClaimNextEmailInboxEvent(ctx context.Context, user identity.UserID, now, staleSendingBefore time.Time) (EmailInboxEvent, bool, error)
+	// MarkEmailInboxEventSending records reply_sending_at before attempting an SMTP reply.
+	MarkEmailInboxEventSending(ctx context.Context, user identity.UserID, eventID int64, at time.Time) error
+	// RequeueEmailInboxEvent increments attempts, clears reply_sending_at, and schedules nextRetryAt.
+	RequeueEmailInboxEvent(ctx context.Context, user identity.UserID, eventID int64, nextRetryAt time.Time, reason string) error
+	// CompleteEmailInboxEvent marks an inbox event finished with status/reason and clears raw_message.
+	CompleteEmailInboxEvent(ctx context.Context, user identity.UserID, eventID int64, status, reason string, at time.Time) error
+	// GetIndexedEmailWithAttachments returns an indexed message and its attachment texts for user.
+	GetIndexedEmailWithAttachments(ctx context.Context, user identity.UserID, emailMessageID int64) (IndexedEmailDetail, error)
 }
 
 // RequireUser returns an error unless ctx carries user, so that a call made outside a user's

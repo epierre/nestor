@@ -126,3 +126,29 @@ func TestComposeThreadedRFC5322(t *testing.T) {
 		})
 	}
 }
+
+func TestComposeMessageAutoSubmittedHeader(t *testing.T) {
+	raw, _, _, err := ComposeMessage(ComposeInput{
+		FromAddress:   "nestor@example.com",
+		To:            []string{"owner@example.com"},
+		Subject:       "Re: Schedule",
+		Body:          "Done.",
+		AutoSubmitted: "auto-replied",
+	})
+	if err != nil {
+		t.Fatalf("ComposeMessage: %v", err)
+	}
+	if !strings.Contains(string(raw), "Auto-Submitted: auto-replied") {
+		t.Errorf("composed message missing Auto-Submitted header:\n%s", raw)
+	}
+
+	if _, _, _, err := ComposeMessage(ComposeInput{
+		FromAddress:   "nestor@example.com",
+		To:            []string{"owner@example.com"},
+		Subject:       "Re: Schedule",
+		Body:          "Done.",
+		AutoSubmitted: "auto-replied\r\nBcc: evil@example.com",
+	}); !errors.Is(err, tools.ErrValidation) {
+		t.Errorf("header injection in AutoSubmitted: got %v, want tools.ErrValidation", err)
+	}
+}

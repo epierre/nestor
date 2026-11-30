@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	netmail "net/mail"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -110,6 +112,7 @@ func runMailUpsert(ctx context.Context, st store.Store, args []string, stdout io
 	smtpUser := fs.String("smtp-username", "", "SMTP username (defaults to --address)")
 	maxHour := fs.Int("max-per-hour", 10, "max sends per hour")
 	maxDay := fs.Int("max-per-day", 20, "max sends per day")
+	ownerAddrsRaw := fs.String("owner-addresses", "", "comma-separated owner email addresses allowed for assistant intake")
 	if err := fs.Parse(rest); err != nil {
 		return fmt.Errorf("parse mail upsert flags: %w", err)
 	}
@@ -134,6 +137,10 @@ func runMailUpsert(ctx context.Context, st store.Store, args []string, stdout io
 	if su == "" && strings.TrimSpace(*smtpHost) != "" {
 		su = addr
 	}
+	ownerAddrs, err := parseOwnerAddresses(*ownerAddrsRaw)
+	if err != nil {
+		return err
+	}
 
 	acct, err := st.UpsertMailAccount(identity.WithUser(ctx, user), user, store.MailAccount{
 		Account:         account,
@@ -150,6 +157,7 @@ func runMailUpsert(ctx context.Context, st store.Store, args []string, stdout io
 		SMTPUsername:    su,
 		MaxSendsPerHour: *maxHour,
 		MaxSendsPerDay:  *maxDay,
+		OwnerAddresses:  ownerAddrs,
 	})
 	if err != nil {
 		return fmt.Errorf("upsert mail account: %w", err)
@@ -215,11 +223,15 @@ func runMailList(ctx context.Context, st store.Store, args []string, stdout io.W
 		if _, err := st.GetCredential(userCtx, user, mail.SMTPCredentialKey(a.Account)); err == nil {
 			smtpStatus = "set"
 		}
-		if _, err := fmt.Fprintf(stdout, "%s\trole=%s\taddress=%s\timap=%s:%d (%s)\tsmtp=%s:%d/%s (%s)\tlimits=%d/h,%d/d\n",
+		ownerCol := ""
+		if len(a.OwnerAddresses) > 0 {
+			ownerCol = "\towner_addresses=" + strings.Join(a.OwnerAddresses, ",")
+		}
+		if _, err := fmt.Fprintf(stdout, "%s\trole=%s\taddress=%s\timap=%s:%d (%s)\tsmtp=%s:%d/%s (%s)\tlimits=%d/h,%d/d%s\n",
 			a.Account, a.Role, a.Address,
 			a.IMAPHost, a.IMAPPort, imapStatus,
 			a.SMTPHost, a.SMTPPort, a.SMTPTLS, smtpStatus,
-			a.MaxSendsPerHour, a.MaxSendsPerDay,
+			a.MaxSendsPerHour, a.MaxSendsPerDay, ownerCol,
 		); err != nil {
 			return err
 		}
@@ -306,4 +318,30 @@ func runMailDelete(ctx context.Context, st store.Store, args []string, stdout io
 	}
 	_, err = fmt.Fprintf(stdout, "deleted mail account %s for user %d\n", account, user)
 	return err
+}
+
+func parseOwnerAddresses(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		parsed, err := netmail.ParseAddress(trimmed)
+		if err != nil || parsed.Address == "" || !strings.Contains(parsed.Address, "@") {
+			return nil, fmt.Errorf("invalid email in --owner-addresses: %q", trimmed)
+		}
+		norm := strings.ToLower(strings.TrimSpace(parsed.Address))
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	slices.Sort(out)
+	return out, nil
 }

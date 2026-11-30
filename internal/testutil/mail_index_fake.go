@@ -22,6 +22,7 @@ type fakeIndexedAttachment struct {
 }
 
 type fakeIndexedEmail struct {
+	id          int64
 	user        identity.UserID
 	msg         store.IndexedEmailInput
 	attachments []fakeIndexedAttachment
@@ -51,7 +52,7 @@ func (s *FakeStore) SeedIndexedMail(user identity.UserID, msg store.IndexedEmail
 	s.upsertIndexedEmailLocked(user, msg)
 }
 
-func (s *FakeStore) upsertIndexedEmailLocked(user identity.UserID, msg store.IndexedEmailInput) {
+func (s *FakeStore) upsertIndexedEmailLocked(user identity.UserID, msg store.IndexedEmailInput) int64 {
 	atts := make([]fakeIndexedAttachment, len(msg.Attachments))
 	for i, a := range msg.Attachments {
 		s.nextAttID++
@@ -63,14 +64,17 @@ func (s *FakeStore) upsertIndexedEmailLocked(user identity.UserID, msg store.Ind
 			cur.msg.UIDValidity == msg.UIDValidity && cur.msg.UID == msg.UID {
 			cur.msg = msg
 			cur.attachments = atts
-			return
+			return cur.id
 		}
 	}
+	id := s.id()
 	s.indexedMail = append(s.indexedMail, fakeIndexedEmail{
+		id:          id,
 		user:        user,
 		msg:         msg,
 		attachments: atts,
 	})
+	return id
 }
 
 // SearchIndexedMail implements store.Store.
@@ -350,7 +354,10 @@ func (s *FakeMailIndexStore) UpsertIndexedBatch(ctx context.Context, user identi
 	s.Base.mu.Lock()
 	defer s.Base.mu.Unlock()
 	for _, msg := range msgs {
-		s.Base.upsertIndexedEmailLocked(user, msg)
+		msgID := s.Base.upsertIndexedEmailLocked(user, msg)
+		if msg.InboxEvent != nil {
+			s.Base.enqueueInboxEventLocked(user, msg, msgID)
+		}
 	}
 	if s.Base.emailSyncStates == nil {
 		s.Base.emailSyncStates = make(map[syncStateKey]store.EmailSyncState)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +21,12 @@ const (
 	defaultBatchSize           = 50
 	defaultFlagRefreshInterval = 15 * time.Minute
 	pendingRetryBatch          = 20
+
+	// MaxRawMessageBytes caps raw RFC 5322 bytes persisted ephemerally for DKIM verification.
+	MaxRawMessageBytes = 25 << 20
+	// InitialIntakeFreshnessWindow limits intake event enqueueing during a folder's very first
+	// backfill so onboarding an existing mailbox never triggers replies to old emails.
+	InitialIntakeFreshnessWindow = 10 * time.Minute
 )
 
 // Store is the user-scoped persistence interface required by Worker.
@@ -58,6 +65,23 @@ type Worker struct {
 
 	mu              sync.Mutex
 	lastFlagRefresh map[flagRefreshKey]time.Time
+	folderLocks     map[flagRefreshKey]*sync.Mutex
+}
+
+func (w *Worker) lockFolder(user identity.UserID, account, folder string) func() {
+	key := flagRefreshKey{user: user, account: account, folder: folder}
+	w.mu.Lock()
+	if w.folderLocks == nil {
+		w.folderLocks = make(map[flagRefreshKey]*sync.Mutex)
+	}
+	l, ok := w.folderLocks[key]
+	if !ok {
+		l = &sync.Mutex{}
+		w.folderLocks[key] = l
+	}
+	w.mu.Unlock()
+	l.Lock()
+	return l.Unlock
 }
 
 func (w *Worker) batchSize() int {
@@ -136,7 +160,7 @@ func (w *Worker) syncUser(ctx context.Context, user identity.UserID) error {
 			TLSConfig:  w.TLSConfig,
 		}
 		cfgs[acct.Account] = cfg
-		if err := w.syncAccount(ctx, user, acct.Account, cfg); err != nil {
+		if err := w.syncAccount(ctx, user, acct.Account, acct.Role, cfg); err != nil {
 			w.log().Warn("account mail sync failed", "user_id", user, "account", acct.Account, "error", err)
 		}
 	}
@@ -146,7 +170,7 @@ func (w *Worker) syncUser(ctx context.Context, user identity.UserID) error {
 	return nil
 }
 
-func (w *Worker) syncAccount(ctx context.Context, user identity.UserID, account string, cfg mail.IMAPConfig) error {
+func (w *Worker) syncAccount(ctx context.Context, user identity.UserID, account, role string, cfg mail.IMAPConfig) error {
 	folders, err := w.Provider.ListSyncFolders(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("list folders: %w", err)
@@ -155,14 +179,19 @@ func (w *Worker) syncAccount(ctx context.Context, user identity.UserID, account 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := w.syncFolder(ctx, user, account, f.Name, cfg); err != nil {
+		if err := w.SyncFolder(ctx, user, account, role, f.Name, cfg); err != nil {
 			w.log().Warn("folder sync failed", "user_id", user, "account", account, "folder", f.Name, "error", err)
 		}
 	}
 	return nil
 }
 
-func (w *Worker) syncFolder(ctx context.Context, user identity.UserID, account, folder string, cfg mail.IMAPConfig) error {
+// SyncFolder incrementally syncs a single IMAP folder for (user, account), serialized by a
+// per-folder mutex so IDLE wakeups and fallback polls never race.
+func (w *Worker) SyncFolder(ctx context.Context, user identity.UserID, account, role, folder string, cfg mail.IMAPConfig) error {
+	unlock := w.lockFolder(user, account, folder)
+	defer unlock()
+
 	folderState, err := w.Provider.ExamineFolder(ctx, cfg, folder)
 	if err != nil {
 		return fmt.Errorf("examine: %w", err)
@@ -208,6 +237,25 @@ func (w *Worker) syncFolder(ctx context.Context, user identity.UserID, account, 
 		}
 	}
 
+	// Establish initial cursor even on an empty folder so subsequent arrivals know hasCursor=true.
+	if !hasCursor && len(newUIDs) == 0 {
+		initState := store.EmailSyncState{
+			UserID:        user,
+			Account:       account,
+			Folder:        folder,
+			UIDValidity:   folderState.UIDValidity,
+			LastUID:       0,
+			HighestModSeq: folderState.HighestModSeq,
+		}
+		if err := w.Store.UpsertIndexedBatch(ctx, user, initState, nil); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	isAssistantInbox := strings.EqualFold(role, store.MailRoleAssistant) && strings.EqualFold(folder, "INBOX")
+	rawFetcher, hasRawFetcher := w.Provider.(mail.RawMessageFetcher)
+
 	bs := w.batchSize()
 	for i := 0; i < len(newUIDs); i += bs {
 		if ctx.Err() != nil {
@@ -225,6 +273,29 @@ func (w *Worker) syncFolder(ctx context.Context, user identity.UserID, account, 
 		if err != nil {
 			return fmt.Errorf("fetch batch: %w", err)
 		}
+
+		var rawByUID map[uint32]mail.RawMessageResult
+		enqueueUID := make(map[uint32]bool, len(fetched))
+		if isAssistantInbox && len(fetched) > 0 {
+			var wantRawUIDs []uint32
+			now := w.now()
+			for _, m := range fetched {
+				if !hasCursor {
+					if m.Date.IsZero() || now.Sub(m.Date) > InitialIntakeFreshnessWindow {
+						continue
+					}
+				}
+				enqueueUID[m.UID] = true
+				wantRawUIDs = append(wantRawUIDs, m.UID)
+			}
+			if len(wantRawUIDs) > 0 && hasRawFetcher {
+				rawByUID, err = rawFetcher.FetchRawMessages(ctx, cfg, folder, wantRawUIDs, MaxRawMessageBytes)
+				if err != nil {
+					return fmt.Errorf("fetch raw messages: %w", err)
+				}
+			}
+		}
+
 		inputs := make([]store.IndexedEmailInput, 0, len(fetched))
 		maxUID := cur.LastUID
 		maxModSeq := cur.HighestModSeq
@@ -235,7 +306,16 @@ func (w *Worker) syncFolder(ctx context.Context, user identity.UserID, account, 
 			if m.ModSeq > maxModSeq {
 				maxModSeq = m.ModSeq
 			}
-			inputs = append(inputs, w.buildIndexedEmail(ctx, account, folder, folderState.UIDValidity, m))
+			in := w.buildIndexedEmail(ctx, account, folder, folderState.UIDValidity, m)
+			if enqueueUID[m.UID] {
+				rawRes := rawByUID[m.UID]
+				in.InboxEvent = &store.InboxEventInput{
+					RFCMessageID: m.MessageID,
+					RawMessage:   rawRes.Raw,
+					RawTooLarge:  rawRes.TooLarge,
+				}
+			}
+			inputs = append(inputs, in)
 		}
 		if len(fetched) == 0 && len(chunk) > 0 {
 			maxUID = max(maxUID, chunk[len(chunk)-1])

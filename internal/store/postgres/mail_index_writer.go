@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -186,12 +187,15 @@ func withSavepointRetry54000(ctx context.Context, tx pgx.Tx, text string, fn fun
 }
 
 // UpsertIndexedBatch stores a batch of messages and attachments and advances email_sync_state in
-// a single user-scoped transaction.
+// a single user-scoped transaction. When any message carries InboxEvent, it also inserts an
+// idempotent email_inbox_events row and emits pg_notify('email_inbox_events', user_id) in the same
+// transaction.
 func (s *MailIndexStore) UpsertIndexedBatch(ctx context.Context, user identity.UserID, state store.EmailSyncState, msgs []store.IndexedEmailInput) error {
 	if err := store.RequireUser(ctx, user); err != nil {
 		return err
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		notify := false
 		for _, msg := range msgs {
 			msgID, err := upsertIndexedMessageTx(ctx, tx, user, msg)
 			if err != nil {
@@ -200,6 +204,15 @@ func (s *MailIndexStore) UpsertIndexedBatch(ctx context.Context, user identity.U
 			for _, att := range msg.Attachments {
 				if err := upsertIndexedAttachmentTx(ctx, tx, user, msgID, att); err != nil {
 					return err
+				}
+			}
+			if msg.InboxEvent != nil {
+				inserted, err := insertInboxEventTx(ctx, tx, user, msg, msgID)
+				if err != nil {
+					return err
+				}
+				if inserted {
+					notify = true
 				}
 			}
 		}
@@ -215,8 +228,39 @@ func (s *MailIndexStore) UpsertIndexedBatch(ctx context.Context, user identity.U
 		); err != nil {
 			return fmt.Errorf("upsert email sync state: %w", err)
 		}
+		if notify {
+			if _, err := tx.Exec(ctx, `SELECT pg_notify('email_inbox_events', $1)`, strconv.FormatInt(int64(user), 10)); err != nil {
+				return fmt.Errorf("notify email inbox events: %w", err)
+			}
+		}
 		return nil
 	})
+}
+
+func insertInboxEventTx(ctx context.Context, tx pgx.Tx, user identity.UserID, msg store.IndexedEmailInput, msgID int64) (bool, error) {
+	ev := msg.InboxEvent
+	rfcID := strings.TrimSpace(ev.RFCMessageID)
+	if rfcID == "" {
+		rfcID = strings.TrimSpace(msg.MessageID)
+	}
+	var raw []byte
+	if !ev.RawTooLarge && len(ev.RawMessage) > 0 {
+		raw = ev.RawMessage
+	}
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO email_inbox_events (
+			user_id, account, folder, uidvalidity, uid, rfc_message_id,
+			email_message_id, raw_message, raw_too_large
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		ON CONFLICT DO NOTHING`,
+		user, msg.Account, msg.Folder, int64(msg.UIDValidity), int64(msg.UID),
+		rfcID, msgID, raw, ev.RawTooLarge,
+	)
+	if err != nil {
+		return false, fmt.Errorf("insert email inbox event uid %d: %w", msg.UID, err)
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 func upsertIndexedMessageTx(ctx context.Context, tx pgx.Tx, user identity.UserID, msg store.IndexedEmailInput) (int64, error) {

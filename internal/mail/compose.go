@@ -23,28 +23,30 @@ const (
 
 // ComposeInput specifies the fields for composing a plain UTF-8 RFC 5322 email or draft.
 type ComposeInput struct {
-	FromAddress string
-	FromName    string
-	To          []string
-	Cc          []string
-	Subject     string
-	Body        string
-	InReplyTo   string
-	References  []string
-	Date        time.Time
+	FromAddress   string
+	FromName      string
+	To            []string
+	Cc            []string
+	Subject       string
+	Body          string
+	InReplyTo     string
+	References    []string
+	AutoSubmitted string
+	Date          time.Time
 }
 
 // ValidatedMessage holds parsed, header-injection-checked fields ready for preview or composition.
 type ValidatedMessage struct {
-	From       *gomail.Address
-	To         []*gomail.Address
-	Cc         []*gomail.Address
-	Recipients []string
-	Subject    string
-	Body       string
-	InReplyTo  string
-	References []string
-	Date       time.Time
+	From          *gomail.Address
+	To            []*gomail.Address
+	Cc            []*gomail.Address
+	Recipients    []string
+	Subject       string
+	Body          string
+	InReplyTo     string
+	References    []string
+	AutoSubmitted string
+	Date          time.Time
 }
 
 // ValidateComposeInput validates addresses, subject, body, and threading IDs without contacting
@@ -111,6 +113,11 @@ func ValidateComposeInput(in ComposeInput) (ValidatedMessage, error) {
 		refs = append(refs, inReplyTo)
 	}
 
+	if containsHeaderCtl(in.AutoSubmitted) {
+		return ValidatedMessage{}, fmt.Errorf("%w: invalid control characters in Auto-Submitted", tools.ErrValidation)
+	}
+	autoSubmitted := strings.TrimSpace(in.AutoSubmitted)
+
 	date := in.Date
 	if date.IsZero() {
 		date = time.Now().UTC()
@@ -121,15 +128,16 @@ func ValidateComposeInput(in ComposeInput) (ValidatedMessage, error) {
 	recipients = append(recipients, ccEmails...)
 
 	return ValidatedMessage{
-		From:       from,
-		To:         toAddrs,
-		Cc:         ccAddrs,
-		Recipients: recipients,
-		Subject:    subj,
-		Body:       body,
-		InReplyTo:  inReplyTo,
-		References: refs,
-		Date:       date,
+		From:          from,
+		To:            toAddrs,
+		Cc:            ccAddrs,
+		Recipients:    recipients,
+		Subject:       subj,
+		Body:          body,
+		InReplyTo:     inReplyTo,
+		References:    refs,
+		AutoSubmitted: autoSubmitted,
+		Date:          date,
 	}, nil
 }
 
@@ -160,6 +168,9 @@ func ComposeMessage(in ComposeInput) (raw []byte, msgID string, recipients []str
 	}
 	if len(v.References) > 0 {
 		hdr.SetMsgIDList("References", v.References)
+	}
+	if v.AutoSubmitted != "" {
+		hdr.Set("Auto-Submitted", v.AutoSubmitted)
 	}
 	hdr.SetContentType("text/plain", map[string]string{"charset": "utf-8"})
 

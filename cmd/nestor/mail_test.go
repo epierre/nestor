@@ -126,3 +126,50 @@ func TestMailCredentialsCLI(t *testing.T) {
 		t.Errorf("runCredentials mail usage err = %v", err)
 	}
 }
+
+func TestMailUpsertOwnerAddressesCLI(t *testing.T) {
+	st := testutil.NewFakeStore()
+	sealer, err := credentials.NewSealer(bytes.Repeat([]byte{7}, credentials.KeySize))
+	if err != nil {
+		t.Fatalf("NewSealer: %v", err)
+	}
+	prov := &testutil.FakeMailProvider{}
+	ctx := context.Background()
+
+	var out bytes.Buffer
+	err = runMailCommand(ctx, st, sealer, prov, []string{
+		"upsert", "1", "nestor",
+		"--role", "assistant",
+		"--address", "nestor@example.com",
+		"--owner-addresses", "Owner@Example.com, alias@example.com, owner@example.com",
+	}, strings.NewReader(""), &out)
+	if err != nil {
+		t.Fatalf("upsert assistant: %v", err)
+	}
+
+	acct, err := st.GetMailAccount(identity.WithUser(ctx, 1), 1, "nestor")
+	if err != nil {
+		t.Fatalf("GetMailAccount: %v", err)
+	}
+	want := []string{"alias@example.com", "owner@example.com"}
+	if len(acct.OwnerAddresses) != len(want) || acct.OwnerAddresses[0] != want[0] || acct.OwnerAddresses[1] != want[1] {
+		t.Fatalf("OwnerAddresses = %v, want %v", acct.OwnerAddresses, want)
+	}
+
+	out.Reset()
+	if err := runMailCommand(ctx, st, sealer, prov, []string{"list", "1"}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if !strings.Contains(out.String(), "owner_addresses=alias@example.com,owner@example.com") {
+		t.Errorf("list output missing normalized owner_addresses: %q", out.String())
+	}
+
+	if err := runMailCommand(ctx, st, sealer, prov, []string{
+		"upsert", "1", "nestor",
+		"--role", "assistant",
+		"--address", "nestor@example.com",
+		"--owner-addresses", "not-an-email",
+	}, strings.NewReader(""), &out); err == nil {
+		t.Error("expected invalid --owner-addresses to fail")
+	}
+}
