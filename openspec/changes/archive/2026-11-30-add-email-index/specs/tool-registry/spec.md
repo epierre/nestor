@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Tool declaration
-The system SHALL expose to the model only tools registered in the tool registry, each with a name, description, argument schema and a risk level of read, reversible or critical defined in code; built-in task, reminder, `web_search` (`risk: read`), people-notes (`people_search`, `person_get`, `people_list_tags` at `risk: read`; `person_save`, `person_add_note`, `person_delete_note`, `person_tag` at `risk: reversible`; `person_delete` at `risk: critical`), and user-scoped email (`mail_list_accounts`, `mail_list`, `mail_read`, `mail_search` at `risk: read`; `mail_update_labels`, `mail_create_draft` at `risk: reversible`; `mail_send` at `risk: critical`) tools SHALL always be registered, while demo tools SHALL be registered only when `ENABLE_DEMO_TOOLS` is enabled.
+The system SHALL expose to the model only tools registered in the tool registry, each with a name, description, argument schema and a risk level of read, reversible or critical defined in code; built-in task, reminder, `web_search` (`risk: read`), people-notes, and user-scoped email tools SHALL always be registered, while demo tools SHALL be registered only when `ENABLE_DEMO_TOOLS` is enabled.
 
 #### Scenario: Tools offered to the model
 - **WHEN** `ENABLE_DEMO_TOOLS` is enabled and a user with configured mail credentials sends a message
