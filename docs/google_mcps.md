@@ -4,12 +4,12 @@ This guide explains how to generate the host secrets required by Nestor's Google
 
 ## 1. Overview
 
-`config/mcp.yaml` configures six Google-hosted remote MCP servers:
+`config/mcp.yaml` configures five Google-hosted remote MCP servers plus Nestor's first-party local `google-contacts` MCP server (`mcp-google-contacts`, wrapping the Google People REST API v1):
 
 | Server in `config/mcp.yaml` | Endpoint | Auth mode | Required host env vars |
 |---|---|---|---|
 | `google-maps` | `https://mapstools.googleapis.com/mcp` | `shared` (`X-Goog-Api-Key`) | `GOOGLE_MAPS_API_KEY` |
-| `google-contacts` | `https://people.googleapis.com/mcp/v1` | `per_user` (`oauth2`) | `CREDENTIALS_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` |
+| `google-contacts` | `http://mcp-google-contacts:8080/mcp` (first-party proxy for `people.googleapis.com/v1`) | `per_user` (`oauth2`) | `CREDENTIALS_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` |
 | `google-calendar` | `https://calendarmcp.googleapis.com/mcp/v1` | `per_user` (`oauth2`) | `CREDENTIALS_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` |
 | `google-docs` | `https://docsmcp.googleapis.com/mcp/v1` | `per_user` (`oauth2`) | `CREDENTIALS_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` |
 | `google-drive` | `https://drivemcp.googleapis.com/mcp/v1` | `per_user` (`oauth2`) | `CREDENTIALS_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` |
@@ -43,7 +43,7 @@ These identify your Nestor host's OAuth 2.0 application to Google. Every Nestor 
 ### 3.1 Create/select a GCP project & enroll in Developer Preview
 
 1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create or select a project for Nestor (for example, `nestor-assistant`).
-2. Google's Workspace MCP endpoints (`*.googleapis.com/mcp/v1`) are part of the **Google Workspace Developer Preview Program** — ensure the project/account is enrolled in the Developer Preview Program before testing Workspace MCP calls.
+2. Google's remote Workspace MCP endpoints (`calendarmcp`, `docsmcp`, `drivemcp`, `workspacemcp`) are part of the **Google Workspace Developer Preview Program** — ensure the project/account is enrolled in the Developer Preview Program before testing those remote MCP calls. (`google-contacts` runs as Nestor's own `mcp-google-contacts` proxy calling the standard Google People API v1, so it does not require Google People MCP Developer Preview enrollment.)
 
 ### 3.2 Enable the Workspace & MCP APIs
 
@@ -119,10 +119,10 @@ GOOGLE_OAUTH_CLIENT_SECRET=your-client-secret
 GOOGLE_MAPS_API_KEY=your-maps-api-key
 ```
 
-Start or recreate the `nestor` container so it picks up the environment variables:
+Start or recreate the `nestor` and `mcp-google-contacts` containers so they pick up the environment variables and latest proxy image:
 
 ```sh
-docker compose -f deploy/docker-compose.yml up -d nestor
+docker compose -f deploy/docker-compose.yml up -d --build nestor mcp-google-contacts
 ```
 
 ---
@@ -154,6 +154,9 @@ On connect (and every `health_interval: 5m`), Nestor inspects each server's tool
 ```sh
 # Read-only tools (no Telegram confirmation required at call time)
 docker compose -f deploy/docker-compose.yml exec nestor nestor mcp approve google-contacts search_contacts
+docker compose -f deploy/docker-compose.yml exec nestor nestor mcp approve google-contacts get_contact
+docker compose -f deploy/docker-compose.yml exec nestor nestor mcp approve google-contacts list_contact_groups
+docker compose -f deploy/docker-compose.yml exec nestor nestor mcp approve google-contacts list_contacts_by_group
 docker compose -f deploy/docker-compose.yml exec nestor nestor mcp approve google-contacts get_user_profile
 docker compose -f deploy/docker-compose.yml exec nestor nestor mcp approve google-calendar list_calendars
 docker compose -f deploy/docker-compose.yml exec nestor nestor mcp approve google-calendar list_events
@@ -183,7 +186,7 @@ Approved tools become active at the next `health_interval` tick (within 5 minute
 
 ## 7. Troubleshooting
 
-- **`403` from Workspace MCP endpoints:** Verify that **"Use this client for an AI-powered agent"** is checked on your OAuth client in **Google Auth Platform > Clients**, that both the base API and `*mcp.googleapis.com` API are enabled, and that your GCP project is enrolled in the Google Workspace Developer Preview Program.
+- **`403` from Workspace MCP endpoints:** Verify that **"Use this client for an AI-powered agent"** is checked on your OAuth client in **Google Auth Platform > Clients**, that both the base API and `*mcp.googleapis.com` API are enabled, and that your GCP project is enrolled in the Google Workspace Developer Preview Program (for `google-contacts`, only `people.googleapis.com` needs to be enabled; no `*mcp.googleapis.com` API or Developer Preview enrollment is required).
 - **`redirect_uri_mismatch` during consent:** Ensure `http://127.0.0.1:8085/callback` (exact match, including `127.0.0.1` rather than `localhost`) is listed under **Authorized redirect URIs**.
 - **`oauth token response is missing refresh_token`:** Re-run `nestor credentials google-auth <user-id>` (it sets `access_type=offline` and `prompt=consent`); if you previously tested with the same client, revoke app access at [myaccount.google.com/permissions](https://myaccount.google.com/permissions) and run `google-auth` again.
 - **`invalid_grant` after 7 days:** Your OAuth consent screen is External in **Testing** mode. Either re-run `nestor credentials google-auth <user-id>` or publish the app to **Production**.

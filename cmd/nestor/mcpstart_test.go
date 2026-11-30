@@ -198,21 +198,29 @@ func TestShippedMCPConfigIsValid(t *testing.T) {
 		byName[s.Name] = s
 	}
 	wantWorkspace := []struct {
-		name  string
-		url   string
-		tools map[string]tools.Risk
+		name   string
+		url    string
+		remote bool
+		image  string
+		tools  map[string]tools.Risk
 	}{
 		{
-			name: "google-contacts",
-			url:  "https://people.googleapis.com/mcp/v1",
+			name:   "google-contacts",
+			url:    "http://mcp-google-contacts:8080/mcp",
+			remote: false,
+			image:  "nestor-mcp-google-contacts",
 			tools: map[string]tools.Risk{
-				"search_contacts":  tools.RiskRead,
-				"get_user_profile": tools.RiskRead,
+				"search_contacts":        tools.RiskRead,
+				"get_contact":            tools.RiskRead,
+				"list_contact_groups":    tools.RiskRead,
+				"list_contacts_by_group": tools.RiskRead,
+				"get_user_profile":       tools.RiskRead,
 			},
 		},
 		{
-			name: "google-calendar",
-			url:  "https://calendarmcp.googleapis.com/mcp/v1",
+			name:   "google-calendar",
+			url:    "https://calendarmcp.googleapis.com/mcp/v1",
+			remote: true,
 			tools: map[string]tools.Risk{
 				"list_calendars":   tools.RiskRead,
 				"list_events":      tools.RiskRead,
@@ -225,16 +233,18 @@ func TestShippedMCPConfigIsValid(t *testing.T) {
 			},
 		},
 		{
-			name: "google-docs",
-			url:  "https://docsmcp.googleapis.com/mcp/v1",
+			name:   "google-docs",
+			url:    "https://docsmcp.googleapis.com/mcp/v1",
+			remote: true,
 			tools: map[string]tools.Risk{
 				"read_doc":   tools.RiskRead,
 				"update_doc": tools.RiskCritical,
 			},
 		},
 		{
-			name: "google-drive",
-			url:  "https://drivemcp.googleapis.com/mcp/v1",
+			name:   "google-drive",
+			url:    "https://drivemcp.googleapis.com/mcp/v1",
+			remote: true,
 			tools: map[string]tools.Risk{
 				"search_files":         tools.RiskRead,
 				"read_file_content":    tools.RiskRead,
@@ -246,8 +256,9 @@ func TestShippedMCPConfigIsValid(t *testing.T) {
 			},
 		},
 		{
-			name: "google-workspace-search",
-			url:  "https://workspacemcp.googleapis.com/mcp/v1",
+			name:   "google-workspace-search",
+			url:    "https://workspacemcp.googleapis.com/mcp/v1",
+			remote: true,
 			tools: map[string]tools.Risk{
 				"search_corpus": tools.RiskRead,
 			},
@@ -263,8 +274,11 @@ func TestShippedMCPConfigIsValid(t *testing.T) {
 		if s.URL != want.url {
 			t.Errorf("%s URL = %q, want %q", want.name, s.URL, want.url)
 		}
-		if !s.Remote {
-			t.Errorf("%s Remote = false, want true", want.name)
+		if s.Remote != want.remote {
+			t.Errorf("%s Remote = %v, want %v", want.name, s.Remote, want.remote)
+		}
+		if want.image != "" && s.Image != want.image {
+			t.Errorf("%s Image = %q, want %q", want.name, s.Image, want.image)
 		}
 		if s.Credentials != "per_user" || s.CredentialKey != "google_oauth" || s.CredentialDelivery != "oauth2" {
 			t.Errorf("%s credentials = (%q, %q, %q), want (per_user, google_oauth, oauth2)",
@@ -392,6 +406,10 @@ func TestShippedMCPConfigStartsWithoutOptionalExternalKeys(t *testing.T) {
 	for _, absent := range []string{
 		"google-maps__search_places",
 		"google-contacts__search_contacts",
+		"google-contacts__get_contact",
+		"google-contacts__list_contact_groups",
+		"google-contacts__list_contacts_by_group",
+		"google-contacts__get_user_profile",
 		"google-calendar__list_events",
 		"google-docs__read_doc",
 		"google-drive__search_files",

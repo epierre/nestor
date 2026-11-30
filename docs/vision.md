@@ -79,7 +79,7 @@ Control and trust
 2. `add-tool-approval-gate` (done, with `add-stale-approval-notices` and `refine-context-and-approvals`): tool registry with risk levels, pending actions, approve/reject cards, conversational edits, and stale-approval notices.
 3. `add-tasks-and-reminders` (done): first real tools (tasks, reminders) plus the scheduler.
 4. `add-model-routing` (planned): model tiers, fallbacks, cost tracking and budget alerts.
-5. `add-google-workspace-mcp` (replaces planned native `add-calendar`): Google Calendar, Contacts, Docs, Drive, and Universal Search via official remote MCP servers with per-user OAuth 2.0 refresh tokens and approval-gated write tools.
+5. `add-google-workspace-mcp` (replaces planned native `add-calendar`, extended by `replace-google-contacts-mcp`): Google Calendar, Docs, Drive, and Universal Search via official remote MCP servers, plus a first-party read-only Contacts MCP over Google People API v1, with per-user OAuth 2.0 refresh tokens and approval-gated write tools.
 6. `add-email` (planned): read and summarise mail, draft replies, send via approval.
 7. `add-owner-memory` (planned): profile facts, episodic recall, review/correct/forget commands.
 8. `add-proactive-briefings` (planned): morning summary and important-mail alerts.
