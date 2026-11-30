@@ -27,6 +27,8 @@ var (
 	// ErrToolCallNotFound is returned when a tool call does not exist or belongs to another user.
 	// The two are not told apart.
 	ErrToolCallNotFound = errors.New("tool call not found")
+	// ErrSyncStateNotFound is returned when no sync cursor exists yet for a user's folder.
+	ErrSyncStateNotFound = errors.New("email sync state not found")
 )
 
 // Conversation is a sequence of messages owned by one user.
@@ -315,6 +317,139 @@ type MailAccount struct {
 	UpdatedAt       time.Time
 }
 
+// Extraction status constants for email_attachments.
+const (
+	AttachmentStatusPending     = "pending"
+	AttachmentStatusOK          = "ok"
+	AttachmentStatusEmpty       = "empty"
+	AttachmentStatusUnsupported = "unsupported"
+	AttachmentStatusTooLarge    = "too_large"
+	AttachmentStatusFailed      = "failed"
+)
+
+// MailSearchQuery pairs a normalized language stemmer ("french", "english", "german", or
+// "simple") with a search query string for SearchIndexedMail.
+type MailSearchQuery struct {
+	Lang  string
+	Query string
+}
+
+// MailSearchFilter filters and ranks SearchIndexedMail queries for one user.
+type MailSearchFilter struct {
+	Queries       []MailSearchQuery
+	Account       string
+	Folder        string
+	From          string
+	To            string
+	After         *time.Time
+	Before        *time.Time
+	HasAttachment *bool
+	Filename      string
+	Labels        []string
+	Limit         int
+}
+
+// MailAttachmentHit summarizes one attachment belonging to a SearchIndexedMail hit.
+type MailAttachmentHit struct {
+	PartID           string
+	Filename         string
+	MIMEType         string
+	SizeBytes        int64
+	ExtractionStatus string
+	Snippet          string
+	Matched          bool
+}
+
+// MailSearchHit represents one ranked email match returned by SearchIndexedMail.
+type MailSearchHit struct {
+	Account     string
+	Folder      string
+	UID         uint32
+	MessageID   string
+	From        string
+	To          []string
+	Cc          []string
+	Subject     string
+	SentAt      time.Time
+	Flags       []string
+	BodySnippet string
+	Attachments []MailAttachmentHit
+	Rank        float64
+}
+
+// EmailSyncState records the incremental IMAP sync cursor for one (user, account, folder).
+type EmailSyncState struct {
+	UserID        identity.UserID
+	Account       string
+	Folder        string
+	UIDValidity   uint32
+	LastUID       uint32
+	HighestModSeq uint64
+	LastSyncedAt  time.Time
+}
+
+// IndexedMailAccount holds a user's IMAP account metadata and encrypted mail_imap_* credential
+// loaded by the least-privilege mail-indexer role.
+type IndexedMailAccount struct {
+	UserID        identity.UserID
+	Account       string
+	Role          string
+	Address       string
+	DisplayName   string
+	Provider      string
+	IMAPHost      string
+	IMAPPort      int
+	IMAPUsername  string
+	CredentialKey string
+	Ciphertext    []byte
+	Nonce         []byte
+}
+
+// IndexedAttachmentInput carries attachment metadata and extracted text to upsert into email_attachments.
+type IndexedAttachmentInput struct {
+	PartID           string
+	Filename         string
+	MIMEType         string
+	SizeBytes        int64
+	ExtractionStatus string
+	ExtractedText    string
+	DetectedLang     string
+}
+
+// IndexedEmailInput carries one parsed message and its attachments to upsert into email_messages.
+type IndexedEmailInput struct {
+	Account       string
+	Folder        string
+	UIDValidity   uint32
+	UID           uint32
+	MessageID     string
+	InReplyTo     string
+	ReferencesIDs []string
+	From          string
+	To            []string
+	Cc            []string
+	Subject       string
+	SentAt        time.Time
+	Flags         []string
+	BodyText      string
+	DetectedLang  string
+	Attachments   []IndexedAttachmentInput
+}
+
+// PendingAttachment identifies one email attachment awaiting deferred extraction (e.g. PDF retry).
+type PendingAttachment struct {
+	ID          int64
+	UserID      identity.UserID
+	Account     string
+	Folder      string
+	UIDValidity uint32
+	UID         uint32
+	PartID      string
+	Filename    string
+	MIMEType    string
+	SizeBytes   int64
+}
+
 // Store persists conversations, messages and model calls. Every user-data method takes the user
 // ID explicitly and must call RequireUser before doing any work; ListActiveUsers reads only the
 // identity directory so background loops can visit active users one by one.
@@ -434,6 +569,8 @@ type Store interface {
 	CountMailSendsSince(ctx context.Context, user identity.UserID, account string, since time.Time) (int, error)
 	// RecordMailSend records one successful SMTP submission for user's account at sentAt.
 	RecordMailSend(ctx context.Context, user identity.UserID, account string, sentAt time.Time) error
+	// SearchIndexedMail searches the user's locally indexed emails and extracted attachments.
+	SearchIndexedMail(ctx context.Context, user identity.UserID, filter MailSearchFilter) ([]MailSearchHit, error)
 }
 
 // RequireUser returns an error unless ctx carries user, so that a call made outside a user's

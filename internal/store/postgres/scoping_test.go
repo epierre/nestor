@@ -214,6 +214,10 @@ func TestUnscopedCallReturnsError(t *testing.T) {
 			{"RecordMailSend", func(ctx context.Context) error {
 				return st.RecordMailSend(ctx, user, "primary", now)
 			}},
+			{"SearchIndexedMail", func(ctx context.Context) error {
+				_, err := st.SearchIndexedMail(ctx, user, store.MailSearchFilter{Queries: []store.MailSearchQuery{{Lang: "en", Query: "invoice"}}})
+				return err
+			}},
 		}
 	}
 
@@ -226,6 +230,103 @@ func TestUnscopedCallReturnsError(t *testing.T) {
 		name := iface.Method(i).Name
 		if !covered[name] {
 			t.Errorf("store.Store method %s is missing from TestUnscopedCallReturnsError", name)
+		}
+	}
+
+	contexts := []struct {
+		name string
+		ctx  context.Context
+		want error
+	}{
+		{"no user", context.Background(), identity.ErrNoUser},
+		{"another user", identity.WithUser(context.Background(), 2), store.ErrUserMismatch},
+	}
+	for _, impl := range stores {
+		for _, m := range methodsFor(impl.st) {
+			for _, c := range contexts {
+				t.Run(impl.name+"/"+m.name+"/"+c.name, func(t *testing.T) {
+					if err := m.call(c.ctx); !errors.Is(err, c.want) {
+						t.Errorf("got error %v, want %v", err, c.want)
+					}
+				})
+			}
+		}
+	}
+}
+
+type mailIndexStoreSurface interface {
+	ListActiveUsers(ctx context.Context) ([]identity.UserID, error)
+	ListIMAPAccountsForUser(ctx context.Context, user identity.UserID) ([]store.IndexedMailAccount, error)
+	GetSyncState(ctx context.Context, user identity.UserID, account, folder string) (store.EmailSyncState, error)
+	ResetFolderIndex(ctx context.Context, user identity.UserID, account, folder string, newUIDValidity uint32) error
+	UpsertIndexedBatch(ctx context.Context, user identity.UserID, state store.EmailSyncState, msgs []store.IndexedEmailInput) error
+	UpdateMessageFlags(ctx context.Context, user identity.UserID, account, folder string, uidvalidity, uid uint32, flags []string) error
+	UpdateFolderModSeq(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, highestModSeq uint64) error
+	PruneDeletedUIDs(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, liveUIDs []uint32) error
+	ListPendingAttachments(ctx context.Context, user identity.UserID, limit int) ([]store.PendingAttachment, error)
+	UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, status, text, lang string) error
+}
+
+func TestMailIndexStoreUnscopedCallReturnsError(t *testing.T) {
+	const user identity.UserID = 1
+	stores := []struct {
+		name string
+		st   mailIndexStoreSurface
+	}{
+		{"postgres", NewMailIndexStore(nil)},
+		{"fake", testutil.NewFakeMailIndexStore(nil)},
+	}
+
+	methodsFor := func(st mailIndexStoreSurface) []struct {
+		name string
+		call func(ctx context.Context) error
+	} {
+		return []struct {
+			name string
+			call func(ctx context.Context) error
+		}{
+			{"ListIMAPAccountsForUser", func(ctx context.Context) error {
+				_, err := st.ListIMAPAccountsForUser(ctx, user)
+				return err
+			}},
+			{"GetSyncState", func(ctx context.Context) error {
+				_, err := st.GetSyncState(ctx, user, "primary", "INBOX")
+				return err
+			}},
+			{"ResetFolderIndex", func(ctx context.Context) error {
+				return st.ResetFolderIndex(ctx, user, "primary", "INBOX", 1)
+			}},
+			{"UpsertIndexedBatch", func(ctx context.Context) error {
+				return st.UpsertIndexedBatch(ctx, user, store.EmailSyncState{Account: "primary", Folder: "INBOX"}, nil)
+			}},
+			{"UpdateMessageFlags", func(ctx context.Context) error {
+				return st.UpdateMessageFlags(ctx, user, "primary", "INBOX", 1, 1, nil)
+			}},
+			{"UpdateFolderModSeq", func(ctx context.Context) error {
+				return st.UpdateFolderModSeq(ctx, user, "primary", "INBOX", 1, 10)
+			}},
+			{"PruneDeletedUIDs", func(ctx context.Context) error {
+				return st.PruneDeletedUIDs(ctx, user, "primary", "INBOX", 1, []uint32{1})
+			}},
+			{"ListPendingAttachments", func(ctx context.Context) error {
+				_, err := st.ListPendingAttachments(ctx, user, 10)
+				return err
+			}},
+			{"UpdateAttachmentExtraction", func(ctx context.Context) error {
+				return st.UpdateAttachmentExtraction(ctx, user, 1, store.AttachmentStatusOK, "ok", "english")
+			}},
+		}
+	}
+
+	covered := map[string]bool{"ListActiveUsers": true}
+	for _, m := range methodsFor(NewMailIndexStore(nil)) {
+		covered[m.name] = true
+	}
+	iface := reflect.TypeFor[mailIndexStoreSurface]()
+	for i := range iface.NumMethod() {
+		name := iface.Method(i).Name
+		if !covered[name] {
+			t.Errorf("mailIndexStoreSurface method %s is missing from TestMailIndexStoreUnscopedCallReturnsError", name)
 		}
 	}
 

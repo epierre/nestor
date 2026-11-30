@@ -124,24 +124,27 @@ func (m *FakeModel) Requests() []model.CompletionRequest {
 // FakeStore keeps data in memory and enforces the same user scoping as a real store. Sharing one
 // FakeStore between two agents stands in for a process restart.
 type FakeStore struct {
-	mu            sync.Mutex
-	nextID        int64
-	conversations []store.Conversation
-	messages      []store.Message
-	modelCalls    []store.ModelCall
-	toolCalls     []store.ToolCall
-	actions       []store.PendingAction
-	tasks         []store.Task
-	reminders     []store.Reminder
-	people        []store.Person
-	personTags    map[int64]map[string]struct{}
-	personNotes   []store.PersonNote
-	mailAccounts  map[mailAccountKey]store.MailAccount
-	mailSendLog   []mailSendEntry
-	credentials   map[credentialKey]store.Credential
-	identities    map[identityKey]identity.UserID
-	knownUsers    map[identity.UserID]bool
-	disabledUsers map[identity.UserID]bool
+	mu              sync.Mutex
+	nextID          int64
+	conversations   []store.Conversation
+	messages        []store.Message
+	modelCalls      []store.ModelCall
+	toolCalls       []store.ToolCall
+	actions         []store.PendingAction
+	tasks           []store.Task
+	reminders       []store.Reminder
+	people          []store.Person
+	personTags      map[int64]map[string]struct{}
+	personNotes     []store.PersonNote
+	mailAccounts    map[mailAccountKey]store.MailAccount
+	mailSendLog     []mailSendEntry
+	indexedMail     []fakeIndexedEmail
+	emailSyncStates map[syncStateKey]store.EmailSyncState
+	nextAttID       int64
+	credentials     map[credentialKey]store.Credential
+	identities      map[identityKey]identity.UserID
+	knownUsers      map[identity.UserID]bool
+	disabledUsers   map[identity.UserID]bool
 }
 
 type identityKey struct {

@@ -96,6 +96,10 @@ func run(log *slog.Logger) error {
 		log.Error("skill runner image missing; build it with: docker compose --profile build build skill-runner",
 			"image", sandbox.RunnerImage, "error", err)
 	}
+	if ok, err := engine.ImageExists(ctx, sandbox.PDFExtractorImage); err != nil || !ok {
+		log.Error("pdf extractor image missing; build it with: docker compose --profile build build pdf-extractor",
+			"image", sandbox.PDFExtractorImage, "error", err)
+	}
 
 	runner := &sandbox.Runner{Engine: engine, Config: s.config, SkillsDir: s.skillsDir, HostSkillsDir: hostDir, Log: log}
 	srv := &http.Server{
