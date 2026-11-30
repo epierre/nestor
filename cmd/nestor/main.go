@@ -23,6 +23,7 @@ import (
 	"github.com/epierre/nestor/internal/mcp"
 	"github.com/epierre/nestor/internal/model"
 	"github.com/epierre/nestor/internal/obs"
+	"github.com/epierre/nestor/internal/people"
 	"github.com/epierre/nestor/internal/prompt"
 	"github.com/epierre/nestor/internal/reminders"
 	"github.com/epierre/nestor/internal/skills"
@@ -146,8 +147,8 @@ type chatNotifier interface {
 // reminderTick is how often due reminders are looked for.
 const reminderTick = 30 * time.Second
 
-// toolRegistry returns the tools the agent may call: the built-in task, reminder, and web_search
-// tools always, and the demo tools when enabled.
+// toolRegistry returns the tools the agent may call: the built-in task, reminder, web_search, and
+// people tools always, and the demo tools when enabled.
 func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client model.ModelClient, webSearchModel string, loc *time.Location) *tools.Registry {
 	reg := tools.NewRegistry()
 	// Each name is registered once, so registration cannot fail.
@@ -158,6 +159,9 @@ func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client
 		_ = reg.Register(tool)
 	}
 	_ = reg.Register(websearch.NewTool(client, st, websearch.Options{Model: webSearchModel, Location: loc}))
+	for _, tool := range people.Tools(st) {
+		_ = reg.Register(tool)
+	}
 	_ = tools.RegisterDemoTools(reg, enableDemo, notifySelf(notifier))
 	return reg
 }
