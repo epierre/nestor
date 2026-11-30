@@ -28,6 +28,7 @@ const (
 	defaultSyncInterval        = 2 * time.Minute
 	defaultSyncBatchSize       = 50
 	defaultFlagRefreshInterval = 15 * time.Minute
+	defaultIdleCycleInterval   = 20 * time.Minute
 )
 
 type indexerConfig struct {
@@ -37,6 +38,7 @@ type indexerConfig struct {
 	SyncInterval        time.Duration
 	SyncBatchSize       int
 	FlagRefreshInterval time.Duration
+	IdleCycleInterval   time.Duration
 }
 
 func loadConfig(getenv func(string) string) (indexerConfig, error) {
@@ -49,6 +51,7 @@ func loadConfig(getenv func(string) string) (indexerConfig, error) {
 		SyncInterval:        defaultSyncInterval,
 		SyncBatchSize:       defaultSyncBatchSize,
 		FlagRefreshInterval: defaultFlagRefreshInterval,
+		IdleCycleInterval:   defaultIdleCycleInterval,
 	}
 	if cfg.DatabaseURL == "" {
 		errs = append(errs, errors.New("DATABASE_URL is required"))
@@ -88,6 +91,14 @@ func loadConfig(getenv func(string) string) (indexerConfig, error) {
 			errs = append(errs, errors.New("MAIL_FLAG_REFRESH_INTERVAL must be a positive duration"))
 		} else {
 			cfg.FlagRefreshInterval = d
+		}
+	}
+	if v := get("MAIL_IDLE_CYCLE_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 || d > 29*time.Minute {
+			errs = append(errs, errors.New("MAIL_IDLE_CYCLE_INTERVAL must be a positive duration <= 29m"))
+		} else {
+			cfg.IdleCycleInterval = d
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
@@ -149,8 +160,13 @@ func run(log *slog.Logger) error {
 		FlagRefreshInterval: cfg.FlagRefreshInterval,
 		Log:                 log,
 	}
-	log.Info("mail-indexer started", "sync_interval", cfg.SyncInterval, "batch_size", cfg.SyncBatchSize)
-	runLoop(ctx, w, cfg.SyncInterval, log)
+	idleMgr := &mailindex.IdleManager{
+		Worker:        w,
+		CycleInterval: cfg.IdleCycleInterval,
+	}
+	defer idleMgr.Stop()
+	log.Info("mail-indexer started", "sync_interval", cfg.SyncInterval, "batch_size", cfg.SyncBatchSize, "idle_cycle", cfg.IdleCycleInterval)
+	runLoop(ctx, w, idleMgr, cfg.SyncInterval, log)
 	log.Info("mail-indexer stopping")
 	return nil
 }
@@ -159,10 +175,22 @@ type syncRunner interface {
 	SyncOnce(ctx context.Context) error
 }
 
-func runLoop(ctx context.Context, w syncRunner, interval time.Duration, log *slog.Logger) {
-	if err := w.SyncOnce(ctx); err != nil && ctx.Err() == nil {
-		log.Warn("mail sync cycle failed", "error", err)
+type idleReconciler interface {
+	Reconcile(ctx context.Context) error
+}
+
+func runLoop(ctx context.Context, w syncRunner, idle idleReconciler, interval time.Duration, log *slog.Logger) {
+	cycle := func() {
+		if err := w.SyncOnce(ctx); err != nil && ctx.Err() == nil {
+			log.Warn("mail sync cycle failed", "error", err)
+		}
+		if idle != nil {
+			if err := idle.Reconcile(ctx); err != nil && ctx.Err() == nil {
+				log.Warn("mail idle reconcile failed", "error", err)
+			}
+		}
 	}
+	cycle()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -170,9 +198,7 @@ func runLoop(ctx context.Context, w syncRunner, interval time.Duration, log *slo
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := w.SyncOnce(ctx); err != nil && ctx.Err() == nil {
-				log.Warn("mail sync cycle failed", "error", err)
-			}
+			cycle()
 		}
 	}
 }

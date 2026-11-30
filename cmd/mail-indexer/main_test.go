@@ -76,7 +76,7 @@ func TestMailIndexerConfigAndGracefulShutdown(t *testing.T) {
 		runner := &fakeRunner{}
 		done := make(chan struct{})
 		go func() {
-			runLoop(ctx, runner, 15*time.Millisecond, slog.Default())
+			runLoop(ctx, runner, nil, 15*time.Millisecond, slog.Default())
 			close(done)
 		}()
 
@@ -91,4 +91,29 @@ func TestMailIndexerConfigAndGracefulShutdown(t *testing.T) {
 			t.Errorf("expected at least 2 SyncOnce calls, got %d", runner.calls.Load())
 		}
 	})
+}
+
+func TestMailIndexerConfigIdleCycleInterval(t *testing.T) {
+	validKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	baseEnv := map[string]string{
+		"DATABASE_URL":    "postgres://mail_indexer:pw@postgres:5432/nestor?sslmode=disable",
+		"CREDENTIALS_KEY": validKey,
+	}
+	cfg, err := loadConfig(func(k string) string {
+		if k == "MAIL_IDLE_CYCLE_INTERVAL" {
+			return "22m"
+		}
+		return baseEnv[k]
+	})
+	if err != nil || cfg.IdleCycleInterval != 22*time.Minute {
+		t.Fatalf("IdleCycleInterval = %v (%v), want 22m", cfg.IdleCycleInterval, err)
+	}
+	if _, err := loadConfig(func(k string) string {
+		if k == "MAIL_IDLE_CYCLE_INTERVAL" {
+			return "35m"
+		}
+		return baseEnv[k]
+	}); err == nil || !strings.Contains(err.Error(), "MAIL_IDLE_CYCLE_INTERVAL") {
+		t.Fatalf("expected >29m MAIL_IDLE_CYCLE_INTERVAL to fail, got %v", err)
+	}
 }

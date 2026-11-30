@@ -29,7 +29,7 @@ const (
 )
 
 var appTables = []string{
-	"conversations", "email_attachments", "email_messages", "email_sync_state", "mail_accounts", "mail_indexer_accounts", "mail_indexer_active_users", "mail_indexer_imap_credentials", "mail_send_log", "mcp_tool_pins", "messages", "model_calls", "pending_actions", "people", "person_notes", "person_tags", "reminders", "schema_migrations", "tasks", "tool_calls", "user_credentials", "user_identities", "users",
+	"conversations", "email_attachments", "email_inbox_events", "email_messages", "email_sync_state", "mail_accounts", "mail_indexer_accounts", "mail_indexer_active_users", "mail_indexer_imap_credentials", "mail_send_log", "mcp_tool_pins", "messages", "model_calls", "pending_actions", "people", "person_notes", "person_tags", "reminders", "schema_migrations", "tasks", "tool_calls", "user_credentials", "user_identities", "users",
 }
 
 func tables(t *testing.T, pool *pgxpool.Pool) []string {

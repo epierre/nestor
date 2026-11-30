@@ -12,7 +12,7 @@ import (
 	"github.com/epierre/nestor/internal/store"
 )
 
-const mailAccountColumns = `user_id, account, role, address, display_name, provider, imap_host, imap_port, imap_username, smtp_host, smtp_port, smtp_tls, smtp_username, max_sends_per_hour, max_sends_per_day, created_at, updated_at`
+const mailAccountColumns = `user_id, account, role, address, display_name, provider, imap_host, imap_port, imap_username, smtp_host, smtp_port, smtp_tls, smtp_username, max_sends_per_hour, max_sends_per_day, owner_addresses, created_at, updated_at`
 
 func scanMailAccount(row pgx.Row) (store.MailAccount, error) {
 	var a store.MailAccount
@@ -20,7 +20,7 @@ func scanMailAccount(row pgx.Row) (store.MailAccount, error) {
 		&a.UserID, &a.Account, &a.Role, &a.Address, &a.DisplayName, &a.Provider,
 		&a.IMAPHost, &a.IMAPPort, &a.IMAPUsername,
 		&a.SMTPHost, &a.SMTPPort, &a.SMTPTLS, &a.SMTPUsername,
-		&a.MaxSendsPerHour, &a.MaxSendsPerDay, &a.CreatedAt, &a.UpdatedAt,
+		&a.MaxSendsPerHour, &a.MaxSendsPerDay, &a.OwnerAddresses, &a.CreatedAt, &a.UpdatedAt,
 	)
 	return a, err
 }
@@ -50,14 +50,15 @@ func (s *Store) UpsertMailAccount(ctx context.Context, user identity.UserID, acc
 		return store.MailAccount{}, err
 	}
 	acct = applyMailAccountDefaults(acct)
+	ownerAddrs := nonNilSlice(acct.OwnerAddresses)
 	got, err := scanMailAccount(s.pool.QueryRow(ctx, `
 		INSERT INTO mail_accounts (
 			user_id, account, role, address, display_name, provider,
 			imap_host, imap_port, imap_username,
 			smtp_host, smtp_port, smtp_tls, smtp_username,
-			max_sends_per_hour, max_sends_per_day
+			max_sends_per_hour, max_sends_per_day, owner_addresses
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		ON CONFLICT (user_id, account) DO UPDATE SET
 			role               = EXCLUDED.role,
 			address            = EXCLUDED.address,
@@ -72,12 +73,13 @@ func (s *Store) UpsertMailAccount(ctx context.Context, user identity.UserID, acc
 			smtp_username      = EXCLUDED.smtp_username,
 			max_sends_per_hour = EXCLUDED.max_sends_per_hour,
 			max_sends_per_day  = EXCLUDED.max_sends_per_day,
+			owner_addresses    = EXCLUDED.owner_addresses,
 			updated_at         = now()
 		RETURNING `+mailAccountColumns,
 		user, acct.Account, acct.Role, acct.Address, acct.DisplayName, acct.Provider,
 		acct.IMAPHost, acct.IMAPPort, acct.IMAPUsername,
 		acct.SMTPHost, acct.SMTPPort, acct.SMTPTLS, acct.SMTPUsername,
-		acct.MaxSendsPerHour, acct.MaxSendsPerDay,
+		acct.MaxSendsPerHour, acct.MaxSendsPerDay, ownerAddrs,
 	))
 	if err != nil {
 		return store.MailAccount{}, fmt.Errorf("upsert mail account: %w", err)

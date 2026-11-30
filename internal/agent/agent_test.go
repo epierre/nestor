@@ -2284,3 +2284,133 @@ func TestToolReceivesConversationContext(t *testing.T) {
 		t.Errorf("gotConv=%d err=%v, want %d nil", capturer.gotConv, capturer.convErr, conv.ID)
 	}
 }
+
+func TestAgentHandleEmailThreadIsolatesTelegramAndPendingActions(t *testing.T) {
+	st := testutil.NewFakeStore()
+	const user identity.UserID = 11
+	ctx := identity.WithUser(context.Background(), user)
+
+	reg := tools.NewRegistry()
+	var cardChats []int64
+	cards := &recordingCardSender{onSend: func(ctx context.Context, _ store.PendingAction) error {
+		chatID, _ := channel.ChatFrom(ctx)
+		cardChats = append(cardChats, chatID)
+		return nil
+	}}
+	gate := approval.New(st, reg, time.Hour)
+	_ = tools.RegisterDemoTools(reg, true, func(context.Context, identity.UserID, string) error { return nil })
+
+	turn := 0
+	client := &testutil.FakeModel{Reply: func(req model.CompletionRequest) (model.CompletionResponse, error) {
+		turn++
+		switch turn {
+		case 1:
+			return model.CompletionResponse{Content: "tg reply"}, nil
+		case 2:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "c1",
+				Name:      "notify_self",
+				Arguments: json.RawMessage(`{"text":"from email"}`),
+			}}}, nil
+		case 3:
+			return model.CompletionResponse{Content: "sent card to telegram"}, nil
+		default:
+			return model.CompletionResponse{Content: "tg after email"}, nil
+		}
+	}}
+	opts := testOptions()
+	opts.Tools = reg
+	opts.Approvals = gate
+	opts.Cards = cards
+	a := New(client, st, opts)
+
+	if got := send(t, a, user, "hello telegram"); got != "tg reply" {
+		t.Fatalf("tg reply = %q", got)
+	}
+
+	emailConv, err := st.EmailThreadConversation(ctx, user, "<t1@example.com>")
+	if err != nil {
+		t.Fatalf("EmailThreadConversation: %v", err)
+	}
+	dmCtx := channel.WithChat(ctx, 55501)
+	if got, err := a.HandleEmailThread(dmCtx, emailConv.ID, emailConv.StartedAt, "/new should not close telegram", ""); err != nil || got != "sent card to telegram" {
+		t.Fatalf("HandleEmailThread = (%q, %v)", got, err)
+	}
+	if len(cardChats) != 1 || cardChats[0] != 55501 {
+		t.Fatalf("cardChats = %v, want [55501]", cardChats)
+	}
+
+	// Subsequent Telegram turn must not see email thread messages or email-originated pending actions.
+	if got := send(t, a, user, "what happened?"); got != "tg after email" {
+		t.Fatalf("tg after email = %q", got)
+	}
+	reqs := client.Requests()
+	lastTG := reqs[len(reqs)-1]
+	for _, m := range lastTG.Messages {
+		if strings.Contains(m.Content, "/new should not close telegram") || strings.Contains(m.Content, "from email") {
+			t.Errorf("telegram request leaked email thread content: %+v", m)
+		}
+		for _, tc := range m.ToolCalls {
+			if strings.Contains(string(tc.Arguments), "from email") {
+				t.Errorf("telegram request reconstructed email pending action: %+v", tc)
+			}
+		}
+	}
+}
+
+func TestAgentPersistsAndReconstructsToolRoleEmailPayload(t *testing.T) {
+	st := testutil.NewFakeStore()
+	const user identity.UserID = 12
+	ctx := identity.WithUser(context.Background(), user)
+	conv, err := st.EmailThreadConversation(ctx, user, "<fwd@example.com>")
+	if err != nil {
+		t.Fatalf("EmailThreadConversation: %v", err)
+	}
+
+	client := &testutil.FakeModel{Reply: func(model.CompletionRequest) (model.CompletionResponse, error) {
+		return model.CompletionResponse{Content: "Noted."}, nil
+	}}
+	a := New(client, st, testOptions())
+
+	if _, err := a.HandleEmailThread(ctx, conv.ID, conv.StartedAt, "Summarize this", "Forwarded body: secret"); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if _, err := a.HandleEmailThread(ctx, conv.ID, conv.StartedAt, "Follow up", ""); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+
+	reqs := client.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("got %d requests, want 2", len(reqs))
+	}
+	for idx, req := range reqs {
+		sawTool := false
+		for i, m := range req.Messages {
+			if m.Role == model.RoleSystem || m.Role == model.RoleUser {
+				if strings.Contains(m.Content, "Forwarded body: secret") {
+					t.Errorf("req %d leaked forwarded payload into %s message", idx, m.Role)
+				}
+			}
+			if m.Role == model.RoleTool {
+				sawTool = true
+				if !strings.Contains(m.Content, "Forwarded body: secret") || !strings.Contains(m.Content, "[data]") {
+					t.Errorf("req %d RoleTool content = %q", idx, m.Content)
+				}
+				if i == 0 || req.Messages[i-1].Role != model.RoleAssistant || len(req.Messages[i-1].ToolCalls) == 0 || req.Messages[i-1].ToolCalls[0].ID != m.ToolCallID {
+					t.Errorf("req %d RoleTool not preceded by matching RoleAssistant tool call", idx)
+				}
+			}
+		}
+		if !sawTool {
+			t.Errorf("req %d missing RoleTool message", idx)
+		}
+	}
+}
+
+type recordingCardSender struct {
+	onSend func(context.Context, store.PendingAction) error
+}
+
+func (r *recordingCardSender) SendApprovalCard(ctx context.Context, action store.PendingAction) error {
+	return r.onSend(ctx, action)
+}

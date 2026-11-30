@@ -191,7 +191,7 @@ func (s *Store) ListActiveUsers(ctx context.Context) ([]identity.UserID, error) 
 }
 
 // ActiveConversation implements store.Store. Concurrent calls for one user get the same
-// conversation: the insert yields to the unique index on open conversations.
+// conversation: the insert yields to the unique index on open Telegram conversations.
 func (s *Store) ActiveConversation(ctx context.Context, user identity.UserID) (store.Conversation, error) {
 	if err := store.RequireUser(ctx, user); err != nil {
 		return store.Conversation{}, err
@@ -201,8 +201,8 @@ func (s *Store) ActiveConversation(ctx context.Context, user identity.UserID) (s
 		return c, err
 	}
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO conversations (user_id) VALUES ($1)
-		ON CONFLICT (user_id) WHERE ended_at IS NULL DO NOTHING`, user)
+		INSERT INTO conversations (user_id, channel) VALUES ($1, 'telegram')
+		ON CONFLICT (user_id) WHERE channel = 'telegram' AND ended_at IS NULL DO NOTHING`, user)
 	if err != nil {
 		return store.Conversation{}, fmt.Errorf("create conversation: %w", err)
 	}
@@ -211,11 +211,16 @@ func (s *Store) ActiveConversation(ctx context.Context, user identity.UserID) (s
 
 func (s *Store) openConversation(ctx context.Context, user identity.UserID) (store.Conversation, error) {
 	c := store.Conversation{UserID: user}
+	var threadKey *string
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, started_at, ended_at FROM conversations
-		WHERE user_id = $1 AND ended_at IS NULL`, user).Scan(&c.ID, &c.StartedAt, &c.EndedAt)
+		SELECT id, channel, thread_key, started_at, ended_at FROM conversations
+		WHERE user_id = $1 AND channel = 'telegram' AND ended_at IS NULL`, user).
+		Scan(&c.ID, &c.Channel, &threadKey, &c.StartedAt, &c.EndedAt)
 	if err != nil {
 		return store.Conversation{}, fmt.Errorf("find open conversation: %w", err)
+	}
+	if threadKey != nil {
+		c.ThreadKey = *threadKey
 	}
 	return c, nil
 }
@@ -227,7 +232,7 @@ func (s *Store) CloseConversation(ctx context.Context, user identity.UserID) err
 	}
 	_, err := s.pool.Exec(ctx, `
 		UPDATE conversations SET ended_at = now()
-		WHERE user_id = $1 AND ended_at IS NULL`, user)
+		WHERE user_id = $1 AND channel = 'telegram' AND ended_at IS NULL`, user)
 	if err != nil {
 		return fmt.Errorf("close conversation: %w", err)
 	}
@@ -344,14 +349,17 @@ func (s *Store) ProposeAction(ctx context.Context, user identity.UserID, action 
 		return err
 	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO pending_actions (id, user_id, tool_call_id, tool_name, args_json, args_hash,
+		INSERT INTO pending_actions (id, user_id, conversation_id, tool_call_id, tool_name, args_json, args_hash,
 			preview, state, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-		action.ID, user, action.ToolCallID, action.ToolName, action.ArgsJSON, action.ArgsHash,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		action.ID, user, action.ConversationID, action.ToolCallID, action.ToolName, action.ArgsJSON, action.ArgsHash,
 		action.Preview, action.State, action.CreatedAt, action.ExpiresAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == foreignKeyViolation {
+			if pgErr.ConstraintName == "pending_actions_conversation_user_fk" {
+				return fmt.Errorf("propose action: %w", store.ErrConversationNotFound)
+			}
 			return fmt.Errorf("propose action: %w", store.ErrToolCallNotFound)
 		}
 		return fmt.Errorf("propose action: %w", err)
@@ -381,7 +389,7 @@ func (s *Store) LinkActionToolCall(ctx context.Context, user identity.UserID, ac
 }
 
 // pendingColumns lists the columns that scanPending reads, in its order.
-const pendingColumns = `id, user_id, tool_call_id, tool_name, args_json::text, args_hash, preview,
+const pendingColumns = `id, user_id, conversation_id, tool_call_id, tool_name, args_json::text, args_hash, preview,
 	state, created_at, expires_at, decided_at, executed_at, result_json::text, error, superseded_by,
 	card_sent_at, notify_chat_id, outcome_notice_sent_at`
 
@@ -394,7 +402,7 @@ func scanPending(row pgx.Row) (store.PendingAction, error) {
 		supersede  *string
 		chatID     *int64
 	)
-	err := row.Scan(&action.ID, &action.UserID, &action.ToolCallID, &action.ToolName, &argsJSON,
+	err := row.Scan(&action.ID, &action.UserID, &action.ConversationID, &action.ToolCallID, &action.ToolName, &argsJSON,
 		&action.ArgsHash, &action.Preview, &action.State, &action.CreatedAt, &action.ExpiresAt,
 		&action.DecidedAt, &action.ExecutedAt, &resultJSON, &action.Error, &supersede,
 		&action.CardSentAt, &chatID, &action.OutcomeNoticeSentAt)
@@ -440,11 +448,24 @@ func (s *Store) SupersedePending(ctx context.Context, user identity.UserID, tool
 	exclude := make([]string, 0, 1+len(keepIDs))
 	exclude = append(exclude, byID)
 	exclude = append(exclude, keepIDs...)
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE pending_actions
-		SET state = 'superseded', superseded_by = $3
-		WHERE user_id = $1 AND tool_name = $2 AND state = 'proposed' AND NOT (id = ANY($4))`,
-		user, tool, byID, exclude)
+	var (
+		tag pgconn.CommandTag
+		err error
+	)
+	if convID, convErr := store.ConversationFrom(ctx); convErr == nil {
+		tag, err = s.pool.Exec(ctx, `
+			UPDATE pending_actions
+			SET state = 'superseded', superseded_by = $3
+			WHERE user_id = $1 AND tool_name = $2 AND state = 'proposed'
+			  AND (conversation_id = $5 OR conversation_id IS NULL) AND NOT (id = ANY($4))`,
+			user, tool, byID, exclude, convID)
+	} else {
+		tag, err = s.pool.Exec(ctx, `
+			UPDATE pending_actions
+			SET state = 'superseded', superseded_by = $3
+			WHERE user_id = $1 AND tool_name = $2 AND state = 'proposed' AND NOT (id = ANY($4))`,
+			user, tool, byID, exclude)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("supersede pending actions: %w", err)
 	}

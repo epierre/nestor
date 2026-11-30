@@ -119,7 +119,33 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 	if _, err := a.store.AppendMessage(ctx, user, conversation.ID, model.RoleUser, text); err != nil {
 		return "", fmt.Errorf("store user message: %w", err)
 	}
-	history, err := a.store.RecentMessages(ctx, user, conversation.ID, a.opts.HistoryLimit)
+	return a.runConversation(ctx, user, conversation.ID, conversation.StartedAt, store.ChannelTelegram)
+}
+
+// HandleEmailThread runs one turn of an email-thread conversation. It never intercepts /new,
+// stores ownerText as RoleUser and optional dataPayload strictly as [data]-marked RoleTool, and
+// returns and stores the model's reply.
+func (a *Agent) HandleEmailThread(ctx context.Context, conversationID int64, convStarted time.Time, ownerText, dataPayload string) (string, error) {
+	user, err := identity.UserFrom(ctx)
+	if err != nil {
+		return "", fmt.Errorf("handle email thread: %w", err)
+	}
+	a.resendCards(ctx, user)
+	ctx = approval.WithTurn(ctx)
+	ctx = store.WithConversation(ctx, conversationID)
+	if _, err := a.store.AppendMessage(ctx, user, conversationID, model.RoleUser, ownerText); err != nil {
+		return "", fmt.Errorf("store email user message: %w", err)
+	}
+	if dataPayload != "" {
+		if _, err := a.store.AppendMessage(ctx, user, conversationID, model.RoleTool, tools.MarkData(dataPayload)); err != nil {
+			return "", fmt.Errorf("store email data message: %w", err)
+		}
+	}
+	return a.runConversation(ctx, user, conversationID, convStarted, store.ChannelEmail)
+}
+
+func (a *Agent) runConversation(ctx context.Context, user identity.UserID, conversationID int64, convStarted time.Time, ch string) (string, error) {
+	history, err := a.store.RecentMessages(ctx, user, conversationID, a.opts.HistoryLimit)
 	if err != nil {
 		return "", fmt.Errorf("load history: %w", err)
 	}
@@ -128,7 +154,7 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 		return "", fmt.Errorf("load proposed actions: %w", err)
 	}
 
-	messages := a.prompt(user, history, conversation.StartedAt, proposed)
+	messages := a.prompt(user, history, convStarted, proposed, ch, conversationID)
 	var modelTools []model.Tool
 	if a.opts.Tools != nil {
 		modelTools = a.opts.Tools.ToolsFor(ctx, user)
@@ -140,7 +166,7 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 			Messages: messages,
 			Tools:    modelTools,
 		})
-		modelCallID, err := a.recordCalls(ctx, user, conversation.ID, resp)
+		modelCallID, err := a.recordCalls(ctx, user, conversationID, resp)
 		if err != nil {
 			return "", err
 		}
@@ -149,7 +175,7 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 			return noticeModelFailure, nil
 		}
 		if len(resp.ToolCalls) == 0 {
-			if _, err := a.store.AppendMessage(ctx, user, conversation.ID, model.RoleAssistant, resp.Content); err != nil {
+			if _, err := a.store.AppendMessage(ctx, user, conversationID, model.RoleAssistant, resp.Content); err != nil {
 				return "", fmt.Errorf("store reply: %w", err)
 			}
 			return resp.Content, nil
@@ -157,7 +183,7 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 		if a.opts.Tools == nil {
 			messages = appendToolRefusals(messages, resp)
 		} else {
-			messages, err = a.dispatchToolCalls(ctx, user, conversation.ID, modelCallID, messages, resp)
+			messages, err = a.dispatchToolCalls(ctx, user, conversationID, modelCallID, messages, resp)
 			if err != nil {
 				return "", err
 			}
@@ -425,8 +451,8 @@ func (a *Agent) now() time.Time {
 }
 
 // systemPrompt is the configured prompt, then the local time when a location is set, then the
-// skills enabled for user, each part on its own lines.
-func (a *Agent) systemPrompt(user identity.UserID) string {
+// skills enabled for user, then any channel-specific guidance, each part on its own lines.
+func (a *Agent) systemPrompt(user identity.UserID, ch string) string {
 	var parts []string
 	if a.opts.SystemPrompt != "" {
 		parts = append(parts, a.opts.SystemPrompt)
@@ -440,13 +466,19 @@ func (a *Agent) systemPrompt(user identity.UserID) string {
 			parts = append(parts, block)
 		}
 	}
+	if ch == store.ChannelEmail {
+		parts = append(parts, "Channel: email thread. Reply concisely in plain text for email; critical approvals and reminders still route to Telegram.")
+	}
 	return strings.Join(parts, "\n")
 }
 
-func (a *Agent) prompt(user identity.UserID, history []store.Message, convStarted time.Time, proposed []store.PendingAction) []model.Message {
+func (a *Agent) prompt(user identity.UserID, history []store.Message, convStarted time.Time, proposed []store.PendingAction, ch string, conversationID int64) []model.Message {
 	var active []store.PendingAction
 	convFloor := convStarted.Truncate(time.Microsecond)
 	for _, p := range proposed {
+		if p.ConversationID != nil && *p.ConversationID != conversationID {
+			continue
+		}
 		if convStarted.IsZero() || !p.CreatedAt.Before(convFloor) {
 			active = append(active, p)
 		}
@@ -477,9 +509,26 @@ func (a *Agent) prompt(user identity.UserID, history []store.Message, convStarte
 	}
 
 	messages := make([]model.Message, 0, len(history)+1+2*len(active))
-	messages = append(messages, model.Message{Role: model.RoleSystem, Content: a.systemPrompt(user)})
+	messages = append(messages, model.Message{Role: model.RoleSystem, Content: a.systemPrompt(user, ch)})
 	for i, m := range history {
-		messages = append(messages, model.Message{Role: m.Role, Content: m.Content})
+		if m.Role == model.RoleTool {
+			callID := fmt.Sprintf("data_%d", m.ID)
+			messages = append(messages, model.Message{
+				Role: model.RoleAssistant,
+				ToolCalls: []model.ToolCall{{
+					ID:        callID,
+					Name:      "email_intake_payload",
+					Arguments: json.RawMessage("{}"),
+				}},
+			})
+			messages = append(messages, model.Message{
+				Role:       model.RoleTool,
+				ToolCallID: callID,
+				Content:    m.Content,
+			})
+		} else {
+			messages = append(messages, model.Message{Role: m.Role, Content: m.Content})
+		}
 		if group := byIndex[i]; len(group) > 0 {
 			calls := make([]model.ToolCall, 0, len(group))
 			for _, p := range group {

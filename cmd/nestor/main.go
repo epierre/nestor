@@ -22,6 +22,7 @@ import (
 	"github.com/epierre/nestor/internal/credentials"
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/mail"
+	"github.com/epierre/nestor/internal/mailintake"
 	"github.com/epierre/nestor/internal/mcp"
 	"github.com/epierre/nestor/internal/model"
 	"github.com/epierre/nestor/internal/obs"
@@ -97,7 +98,8 @@ func run() error {
 			return fmt.Errorf("credentials sealer: %w", err)
 		}
 	}
-	registry := toolRegistry(cfg.EnableDemoTools, bot, st, client, cfg.WebSearchModel, loc, sealer, mail.NewIMAPSMTPProvider())
+	mailProvider := mail.NewIMAPSMTPProvider()
+	registry := toolRegistry(cfg.EnableDemoTools, bot, st, client, cfg.WebSearchModel, loc, sealer, mailProvider)
 	active, err := st.ListActiveUsers(ctx)
 	if err != nil {
 		return fmt.Errorf("list users: %w", err)
@@ -143,6 +145,18 @@ func run() error {
 	opts.Cards = bot
 	opts.Notices = bot
 	assistant := agent.New(client, st, opts)
+	if sealer != nil {
+		intakeWorker := &mailintake.Worker{
+			Store:     st,
+			Sealer:    sealer,
+			Provider:  mailProvider,
+			Agent:     assistant,
+			Notifier:  bot,
+			DMContext: bot.ContextWithDMChat,
+			Log:       slog.Default(),
+		}
+		go mailintake.RunListenerAndSweeper(ctx, cfg.DatabaseURL, intakeWorker, st, bot, bot.ContextWithDMChat, cfg.MailIntakeSweepInterval, slog.Default())
+	}
 
 	slog.Info("nestor started", "model", cfg.LLMModel, "allowed_users", len(cfg.AllowedTelegramUsers))
 	err = bot.Run(ctx, assistant)

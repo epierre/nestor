@@ -218,6 +218,27 @@ func TestUnscopedCallReturnsError(t *testing.T) {
 				_, err := st.SearchIndexedMail(ctx, user, store.MailSearchFilter{Queries: []store.MailSearchQuery{{Lang: "en", Query: "invoice"}}})
 				return err
 			}},
+			{"EmailThreadConversation", func(ctx context.Context) error {
+				_, err := st.EmailThreadConversation(ctx, user, "<thread@example.com>")
+				return err
+			}},
+			{"ClaimNextEmailInboxEvent", func(ctx context.Context) error {
+				_, _, err := st.ClaimNextEmailInboxEvent(ctx, user, now, now)
+				return err
+			}},
+			{"MarkEmailInboxEventSending", func(ctx context.Context) error {
+				return st.MarkEmailInboxEventSending(ctx, user, 1, now)
+			}},
+			{"RequeueEmailInboxEvent", func(ctx context.Context) error {
+				return st.RequeueEmailInboxEvent(ctx, user, 1, now, "dns_tempfail")
+			}},
+			{"CompleteEmailInboxEvent", func(ctx context.Context) error {
+				return st.CompleteEmailInboxEvent(ctx, user, 1, store.InboxEventStatusProcessed, "", now)
+			}},
+			{"GetIndexedEmailWithAttachments", func(ctx context.Context) error {
+				_, err := st.GetIndexedEmailWithAttachments(ctx, user, 1)
+				return err
+			}},
 		}
 	}
 

@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf16"
 
+	"github.com/epierre/nestor/internal/channel"
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/model"
 	"github.com/epierre/nestor/internal/obs"
@@ -138,15 +139,20 @@ func (g *Gate) Propose(ctx context.Context, user identity.UserID, tool tools.Too
 		return store.PendingAction{}, err
 	}
 	created := g.instant()
+	var convIDPtr *int64
+	if convID, err := store.ConversationFrom(ctx); err == nil {
+		convIDPtr = &convID
+	}
 	action := store.PendingAction{
-		ID:        id,
-		ToolName:  tool.Name(),
-		ArgsJSON:  args,
-		ArgsHash:  ArgsHash(user, tool.Name(), args),
-		Preview:   preview,
-		State:     store.PendingProposed,
-		CreatedAt: created,
-		ExpiresAt: created.Add(g.ttl),
+		ID:             id,
+		ConversationID: convIDPtr,
+		ToolName:       tool.Name(),
+		ArgsJSON:       args,
+		ArgsHash:       ArgsHash(user, tool.Name(), args),
+		Preview:        preview,
+		State:          store.PendingProposed,
+		CreatedAt:      created,
+		ExpiresAt:      created.Add(g.ttl),
 	}
 	if err := g.store.ProposeAction(ctx, user, action); err != nil {
 		return store.PendingAction{}, fmt.Errorf("store pending action: %w", err)
@@ -265,7 +271,7 @@ func (g *Gate) Decide(ctx context.Context, user identity.UserID, actionID string
 		if err != nil {
 			return store.PendingAction{}, err
 		}
-		g.note(ctx, user, fmt.Sprintf(noteRejected, rejected.ID))
+		g.note(ctx, user, rejected.ConversationID, fmt.Sprintf(noteRejected, rejected.ID))
 		return rejected, nil
 	}
 
@@ -277,7 +283,7 @@ func (g *Gate) Decide(ctx context.Context, user identity.UserID, actionID string
 		if err != nil {
 			return store.PendingAction{}, err
 		}
-		g.note(ctx, user, fmt.Sprintf(noteExpired, expired.ID))
+		g.note(ctx, user, expired.ConversationID, fmt.Sprintf(noteExpired, expired.ID))
 		return expired, ErrExpired
 	}
 
@@ -290,7 +296,7 @@ func (g *Gate) Decide(ctx context.Context, user identity.UserID, actionID string
 		if err != nil {
 			return store.PendingAction{}, err
 		}
-		g.note(ctx, user, fmt.Sprintf(noteIntegrity, failed.ID))
+		g.note(ctx, user, failed.ConversationID, fmt.Sprintf(noteIntegrity, failed.ID))
 		return failed, ErrIntegrity
 	}
 
@@ -339,7 +345,7 @@ func (g *Gate) run(ctx context.Context, user identity.UserID, action store.Pendi
 	g.completeToolCall(userCtx, user, action.ToolCallID, status, resultJSON, "", latency)
 	slog.InfoContext(userCtx, "critical tool executed",
 		"action_id", executed.ID, "tool", action.ToolName, "latency_ms", latency.Milliseconds())
-	g.note(userCtx, user, fmt.Sprintf(noteExecuted, executed.ID))
+	g.note(userCtx, user, executed.ConversationID, fmt.Sprintf(noteExecuted, executed.ID))
 	return executed, nil
 }
 
@@ -358,7 +364,7 @@ func (g *Gate) fail(ctx context.Context, user identity.UserID, action store.Pend
 	slog.WarnContext(ctx, "critical tool failed",
 		"action_id", failed.ID, "tool", action.ToolName, "latency_ms", latency.Milliseconds(),
 		"reason", classifyFailure(stage, cause))
-	g.note(ctx, user, fmt.Sprintf(noteFailed, failed.ID))
+	g.note(ctx, user, failed.ConversationID, fmt.Sprintf(noteFailed, failed.ID))
 	return failed, cause
 }
 
@@ -396,14 +402,22 @@ func (g *Gate) completeToolCall(ctx context.Context, user identity.UserID, toolC
 	}
 }
 
-// note records an outcome in the user's open conversation.
-func (g *Gate) note(ctx context.Context, user identity.UserID, text string) {
-	recordNote(ctx, g.store, user, text)
+// note records an outcome in the action's originating conversation (or the user's open Telegram
+// conversation when ConversationID is nil).
+func (g *Gate) note(ctx context.Context, user identity.UserID, convID *int64, text string) {
+	recordNote(ctx, g.store, user, convID, text)
 }
 
-// recordNote appends an outcome to the user's open conversation, so the model reads it on its next
-// turn. The decision is already final, so a failure to record it is logged rather than returned.
-func recordNote(ctx context.Context, st store.Store, user identity.UserID, text string) {
+// recordNote appends an outcome to convID (or the user's open Telegram conversation when nil), so
+// the model reads it on its next turn. The decision is already final, so a failure to record it is
+// logged rather than returned.
+func recordNote(ctx context.Context, st store.Store, user identity.UserID, convID *int64, text string) {
+	if convID != nil {
+		if _, err := st.AppendMessage(ctx, user, *convID, model.RoleSystem, text); err != nil {
+			slog.ErrorContext(ctx, "outcome not recorded in conversation", "error", err)
+		}
+		return
+	}
 	conv, err := st.ActiveConversation(ctx, user)
 	if err == nil {
 		_, err = st.AppendMessage(ctx, user, conv.ID, model.RoleSystem, text)
@@ -461,7 +475,7 @@ func SweepStale(ctx context.Context, st store.Store, out Notifier, now time.Time
 		}
 		for _, f := range failed {
 			slog.WarnContext(owner, "stale approval failed as outcome unknown", "action_id", f.ID)
-			recordNote(owner, st, f.UserID, fmt.Sprintf(noteUnknown, f.ID))
+			recordNote(owner, st, f.UserID, nil, fmt.Sprintf(noteUnknown, f.ID))
 			SendOutcomeNotice(owner, st, out, store.PendingAction{
 				ID: f.ID, UserID: f.UserID, Preview: f.Preview, NotifyChatID: f.ChatID,
 			})
@@ -491,6 +505,58 @@ func SendOutcomeNotice(ctx context.Context, st store.Store, out Notifier, action
 		return
 	}
 	slog.InfoContext(ctx, "outcome notice sent", "action_id", action.ID)
+}
+
+// CardSender delivers an approval card to the chat carried in ctx.
+type CardSender interface {
+	SendApprovalCard(ctx context.Context, action store.PendingAction) error
+}
+
+// RetryUnsentCards retries delivery of any proposed, unexpired approval cards whose CardSentAt is
+// still nil (for example when Telegram was unreachable during an email turn). dmCtx resolves each
+// user's Telegram DM chat into ctx.
+func RetryUnsentCards(
+	ctx context.Context,
+	st store.Store,
+	cards CardSender,
+	dmCtx func(context.Context, identity.UserID) (context.Context, error),
+	now time.Time,
+) error {
+	if cards == nil || dmCtx == nil {
+		return nil
+	}
+	users, err := st.ListActiveUsers(ctx)
+	if err != nil {
+		return fmt.Errorf("list active users for unsent cards: %w", err)
+	}
+	var retryErr error
+	for _, user := range users {
+		owner := identity.WithUser(ctx, user)
+		unsent, err := st.UnsentCards(owner, user, now)
+		if err != nil {
+			retryErr = errors.Join(retryErr, fmt.Errorf("list unsent cards for user %d: %w", user, err))
+			continue
+		}
+		if len(unsent) == 0 {
+			continue
+		}
+		cardCtx, err := dmCtx(owner, user)
+		if err != nil {
+			slog.WarnContext(owner, "cannot resolve dm chat for unsent cards", "error", err)
+			continue
+		}
+		chatID, _ := channel.ChatFrom(cardCtx)
+		for _, action := range unsent {
+			if err := cards.SendApprovalCard(cardCtx, action); err != nil {
+				slog.WarnContext(owner, "retry approval card failed", "action_id", action.ID, "error", err)
+				continue
+			}
+			if err := st.MarkCardSent(owner, user, action.ID, chatID, now); err != nil {
+				slog.WarnContext(owner, "retry approval card delivery not recorded", "action_id", action.ID, "error", err)
+			}
+		}
+	}
+	return retryErr
 }
 
 // RunSweeps runs SweepStale now and then every interval until ctx is done. A failed sweep is logged
