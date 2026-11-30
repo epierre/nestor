@@ -6,7 +6,7 @@ Enables Nestor to list and read personal email, manage FairEmail-compatible IMAP
 ## Requirements
 
 ### Requirement: Per-user mail accounts and split encrypted credentials
-The system SHALL store mail account metadata (`personal` or `assistant` role, address, display name, IMAP/SMTP connection settings, and local hourly/daily send caps) scoped by `user_id`, SHALL encrypt IMAP and SMTP secrets per user under `CREDENTIALS_KEY` using separate keys `mail_imap_<account>` and `mail_smtp_<account>`, and MUST enforce `store.RequireUser` on every mail store and credential operation.
+The system SHALL store mail account metadata (`personal` or `assistant` role, address, display name, IMAP/SMTP connection settings, local hourly/daily send caps, and `owner_addresses`) scoped by `user_id`, SHALL encrypt IMAP and SMTP secrets per user under `CREDENTIALS_KEY` using separate keys `mail_imap_<account>` and `mail_smtp_<account>`, and MUST enforce `store.RequireUser` on every mail store and credential operation.
 
 #### Scenario: Two users' mail accounts and credentials stay isolated
 - **WHEN** user A and user B each configure a mail account with the same account slug `"primary"`
@@ -21,11 +21,15 @@ The system SHALL store mail account metadata (`personal` or `assistant` role, ad
 - **THEN** read, label, and draft operations decrypt only `mail_imap_primary`, and `mail_send` decrypts `mail_smtp_primary` only when executing an approved send
 
 ### Requirement: Mail CLI onboarding and connection testing
-The system SHALL provide `nestor credentials mail` CLI subcommands (`upsert`, `set-secret`, `list`, `test`, `delete`) that read secrets strictly from stdin, never accept secrets on command-line flags or echo them in output or logs, and test IMAP/SMTP connectivity without requiring `SYSTEM_PROMPT_FILE`.
+The system SHALL provide `nestor credentials mail` CLI subcommands (`upsert`, `set-secret`, `list`, `test`, `delete`) supporting `--owner-addresses` on `upsert` to record normalized allowlisted owner addresses for `assistant` intake, reading secrets strictly from stdin, never accepting secrets on command-line flags or echoing them in output or logs, and testing IMAP/SMTP connectivity without requiring `SYSTEM_PROMPT_FILE`.
 
 #### Scenario: Setting and testing mail credentials via CLI without echoing secrets
 - **WHEN** an administrator runs `nestor credentials mail upsert` and pipes a secret into `nestor credentials mail set-secret <user-id> primary --kind imap` with `SYSTEM_PROMPT_FILE` unset, followed by `nestor credentials mail test <user-id> primary`
 - **THEN** the secret is stored encrypted in `user_credentials`, stdout/logs name only the user ID, account slug, and key name without echoing the secret, and `test` verifies IMAP login and `\Drafts` folder discovery without sending email
+
+#### Scenario: Configuring and listing normalized owner intake addresses via CLI
+- **WHEN** an administrator runs `nestor credentials mail upsert <user-id> nestor --role assistant --address nestor@example.com --owner-addresses "Alias@Example.com, owner@example.com"` and then `nestor credentials mail list <user-id>`
+- **THEN** `mail_accounts.owner_addresses` stores normalized lowercased deduplicated addresses `["alias@example.com", "owner@example.com"]` scoped solely to that user and `list` displays them cleanly
 
 ### Requirement: User-scoped mail tool availability
 The system SHALL implement `tools.UserScoped` on every built-in email tool so `mail_list_accounts` is offered only for users with at least one decryptable `mail_imap_<account>` or `mail_smtp_<account>` credential, read/label/draft tools are offered only for users with a decryptable `mail_imap_<account>` credential, and `mail_send` is offered only for users with at least one `personal` account that has SMTP settings and a decryptable `mail_smtp_<account>` credential.
