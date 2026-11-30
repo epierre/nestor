@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS person_notes;
+DROP TABLE IF EXISTS person_tags;
+DROP TABLE IF EXISTS people;

@@ -171,6 +171,18 @@ var ErrCredentialNotFound = errors.New("credential not found")
 // ErrToolPinNotFound is returned when approving a tool that has never been seen on connect.
 var ErrToolPinNotFound = errors.New("tool pin not found")
 
+// ErrPersonNotFound is returned when a person does not exist or belongs to another user. The two
+// are not told apart.
+var ErrPersonNotFound = errors.New("person not found")
+
+// ErrPersonNoteNotFound is returned when an active person note does not exist, was already
+// deleted, or belongs to another user. These are not told apart.
+var ErrPersonNoteNotFound = errors.New("person note not found")
+
+// ErrPersonConflict is returned when linking a Google resource name already linked to another
+// person owned by the same user.
+var ErrPersonConflict = errors.New("person already linked to that google resource")
+
 // ToolPinState is what is known about one MCP tool: the version an administrator approved, if
 // any, and the latest version seen on connect. NewlySeen is set when the seen version changed with
 // the call that returned it, so the administrator is told once per version.
@@ -219,6 +231,53 @@ type Reminder struct {
 	CreatedAt   time.Time
 	DeliveredAt *time.Time // nil until sent
 	CancelledAt *time.Time // nil unless cancelled
+}
+
+// Person is a user-scoped profile for a person Nestor remembers across conversations.
+type Person struct {
+	ID                 int64
+	UserID             identity.UserID
+	DisplayName        string
+	Aliases            []string
+	GoogleResourceName string
+	Tags               []string
+	Notes              []PersonNote
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+// PersonNote is one timestamped note attached to a person.
+type PersonNote struct {
+	ID        int64
+	UserID    identity.UserID
+	PersonID  int64
+	Body      string
+	CreatedAt time.Time
+	DeletedAt *time.Time // nil while active
+}
+
+// PersonFilter filters SearchPeople queries. Limit defaults to 20 and is capped at 50.
+type PersonFilter struct {
+	Query string
+	Tag   string
+	Limit int
+}
+
+// PersonUpdate updates selected fields on a person in one transaction. Nil pointer fields leave
+// the existing value unchanged; a non-nil empty Aliases slice clears aliases; a non-nil empty
+// GoogleResourceName clears the link.
+type PersonUpdate struct {
+	DisplayName        *string
+	Aliases            *[]string
+	GoogleResourceName *string
+	AddTags            []string
+	AddNote            *string
+}
+
+// TagCount reports how many people of a user carry Tag.
+type TagCount struct {
+	Tag   string
+	Count int
 }
 
 // Store persists conversations, messages and model calls. Every user-data method takes the user
@@ -302,6 +361,30 @@ type Store interface {
 	ExternalIdentity(ctx context.Context, user identity.UserID, platform string) (string, error)
 	// GetCredential returns user's encrypted credential key, or ErrCredentialNotFound.
 	GetCredential(ctx context.Context, user identity.UserID, key string) (Credential, error)
+
+	// CreatePerson stores a person profile with optional initial tags and notes in one
+	// transaction and returns the populated Person.
+	CreatePerson(ctx context.Context, user identity.UserID, person Person) (Person, error)
+	// UpdatePerson updates specified fields, adds tags, and appends an optional note on one of the
+	// user's people in one transaction, returning the populated Person.
+	UpdatePerson(ctx context.Context, user identity.UserID, id int64, upd PersonUpdate) (Person, error)
+	// GetPerson returns one of the user's people with sorted tags and newest-first active notes.
+	GetPerson(ctx context.Context, user identity.UserID, id int64) (Person, error)
+	// GetPersonByGoogleResource returns the user's person linked to resourceName, or ErrPersonNotFound.
+	GetPersonByGoogleResource(ctx context.Context, user identity.UserID, resourceName string) (Person, error)
+	// SearchPeople returns the user's matching people ordered by updated_at DESC, id ASC.
+	SearchPeople(ctx context.Context, user identity.UserID, filter PersonFilter) ([]Person, error)
+	// ListPersonTags returns distinct tags used by the user ordered by count DESC, tag ASC.
+	ListPersonTags(ctx context.Context, user identity.UserID) ([]TagCount, error)
+	// UpdatePersonTags adds and removes tags on one of the user's people in one transaction,
+	// returning the updated sorted tag list.
+	UpdatePersonTags(ctx context.Context, user identity.UserID, personID int64, add, remove []string) ([]string, error)
+	// AddPersonNote appends an active note to one of the user's people.
+	AddPersonNote(ctx context.Context, user identity.UserID, personID int64, body string) (PersonNote, error)
+	// DeletePersonNote soft-deletes one of the user's active notes and returns it.
+	DeletePersonNote(ctx context.Context, user identity.UserID, noteID int64) (PersonNote, error)
+	// DeletePerson permanently deletes one of the user's people and cascades its tags and notes.
+	DeletePerson(ctx context.Context, user identity.UserID, id int64) error
 }
 
 // RequireUser returns an error unless ctx carries user, so that a call made outside a user's

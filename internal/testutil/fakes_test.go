@@ -3,6 +3,7 @@ package testutil
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/epierre/nestor/internal/identity"
@@ -95,5 +96,169 @@ func TestFakeStoreCloseConversationStartsFresh(t *testing.T) {
 	}
 	if second.ID == first.ID {
 		t.Errorf("conversation %d was reused after close", first.ID)
+	}
+}
+
+func TestFakePeopleStore(t *testing.T) {
+	s := NewFakeStore()
+	alice := identity.WithUser(context.Background(), 1)
+	bob := identity.WithUser(context.Background(), 2)
+
+	// Unscoped call rejected.
+	if _, err := s.CreatePerson(context.Background(), 1, store.Person{DisplayName: "Marc"}); !errors.Is(err, identity.ErrNoUser) {
+		t.Fatalf("CreatePerson unscoped err = %v, want ErrNoUser", err)
+	}
+
+	// Create person for Alice with aliases, Google link, tags, and initial note.
+	marc, err := s.CreatePerson(alice, 1, store.Person{
+		DisplayName:        "Marc",
+		Aliases:            []string{"Marco"},
+		GoogleResourceName: "people/c123",
+		Tags:               []string{"lyon", "college-friends"},
+		Notes:              []store.PersonNote{{Body: "100% Barolo fan_club"}},
+	})
+	if err != nil {
+		t.Fatalf("CreatePerson Marc: %v", err)
+	}
+	if !reflect.DeepEqual(marc.Tags, []string{"college-friends", "lyon"}) {
+		t.Errorf("Tags = %v, want sorted [college-friends lyon]", marc.Tags)
+	}
+	if len(marc.Notes) != 1 || marc.Notes[0].Body != "100% Barolo fan_club" {
+		t.Errorf("Notes = %+v", marc.Notes)
+	}
+
+	// Duplicate Google resource name for Alice fails with ErrPersonConflict.
+	if _, err := s.CreatePerson(alice, 1, store.Person{
+		DisplayName:        "Other Marc",
+		GoogleResourceName: "people/c123",
+	}); !errors.Is(err, store.ErrPersonConflict) {
+		t.Errorf("duplicate google_resource_name err = %v, want ErrPersonConflict", err)
+	}
+
+	// Same Google resource name for Bob succeeds independently and stays isolated.
+	bobMarc, err := s.CreatePerson(bob, 2, store.Person{
+		DisplayName:        "Bob Marc",
+		GoogleResourceName: "people/c123",
+		Tags:               []string{"bob-only"},
+	})
+	if err != nil {
+		t.Fatalf("CreatePerson Bob: %v", err)
+	}
+
+	if _, err := s.GetPerson(bob, 2, marc.ID); !errors.Is(err, store.ErrPersonNotFound) {
+		t.Errorf("Bob GetPerson Alice's ID err = %v, want ErrPersonNotFound", err)
+	}
+	if _, err := s.UpdatePerson(bob, 2, marc.ID, store.PersonUpdate{}); !errors.Is(err, store.ErrPersonNotFound) {
+		t.Errorf("Bob UpdatePerson Alice's ID err = %v, want ErrPersonNotFound", err)
+	}
+	if _, err := s.UpdatePersonTags(bob, 2, marc.ID, []string{"x"}, nil); !errors.Is(err, store.ErrPersonNotFound) {
+		t.Errorf("Bob UpdatePersonTags Alice's ID err = %v, want ErrPersonNotFound", err)
+	}
+	if _, err := s.AddPersonNote(bob, 2, marc.ID, "intrude"); !errors.Is(err, store.ErrPersonNotFound) {
+		t.Errorf("Bob AddPersonNote Alice's ID err = %v, want ErrPersonNotFound", err)
+	}
+	if _, err := s.DeletePersonNote(bob, 2, marc.Notes[0].ID); !errors.Is(err, store.ErrPersonNoteNotFound) {
+		t.Errorf("Bob DeletePersonNote Alice's note err = %v, want ErrPersonNoteNotFound", err)
+	}
+	if err := s.DeletePerson(bob, 2, marc.ID); !errors.Is(err, store.ErrPersonNotFound) {
+		t.Errorf("Bob DeletePerson Alice's ID err = %v, want ErrPersonNotFound", err)
+	}
+
+	// Bob's GetPersonByGoogleResource returns Bob's record, not Alice's.
+	gotBob, err := s.GetPersonByGoogleResource(bob, 2, "people/c123")
+	if err != nil || gotBob.ID != bobMarc.ID {
+		t.Errorf("Bob GetPersonByGoogleResource = (%+v, %v), want ID %d", gotBob, err, bobMarc.ID)
+	}
+
+	// Note accumulation, ordering (newest first), soft-delete, and search wildcard escaping.
+	n2, err := s.AddPersonNote(alice, 1, marc.ID, "Lives in Croix-Rousse")
+	if err != nil {
+		t.Fatalf("AddPersonNote: %v", err)
+	}
+	gotMarc, err := s.GetPerson(alice, 1, marc.ID)
+	if err != nil {
+		t.Fatalf("GetPerson: %v", err)
+	}
+	if len(gotMarc.Notes) != 2 || gotMarc.Notes[0].ID != n2.ID {
+		t.Errorf("Notes order = %+v, want newest note #%d first", gotMarc.Notes, n2.ID)
+	}
+
+	// Literal % and _ in SearchPeople.
+	matches, err := s.SearchPeople(alice, 1, store.PersonFilter{Query: "100% Barolo fan_club"})
+	if err != nil || len(matches) != 1 || matches[0].ID != marc.ID {
+		t.Errorf("SearchPeople literal wildcard = (%+v, %v)", matches, err)
+	}
+	noWildcard, err := s.SearchPeople(alice, 1, store.PersonFilter{Query: "100_ Barolo"})
+	if err != nil || len(noWildcard) != 0 {
+		t.Errorf("SearchPeople '_' acted as wildcard: (%+v, %v)", noWildcard, err)
+	}
+
+	// Soft-delete first note: returns removed note, hides from Get/Search, rejects second delete.
+	deletedNote, err := s.DeletePersonNote(alice, 1, marc.Notes[0].ID)
+	if err != nil {
+		t.Fatalf("DeletePersonNote: %v", err)
+	}
+	if deletedNote.ID != marc.Notes[0].ID || deletedNote.Body != "100% Barolo fan_club" || deletedNote.DeletedAt == nil {
+		t.Errorf("deletedNote = %+v", deletedNote)
+	}
+	if _, err := s.DeletePersonNote(alice, 1, marc.Notes[0].ID); !errors.Is(err, store.ErrPersonNoteNotFound) {
+		t.Errorf("second DeletePersonNote err = %v, want ErrPersonNoteNotFound", err)
+	}
+	afterSoftDel, err := s.SearchPeople(alice, 1, store.PersonFilter{Query: "Barolo"})
+	if err != nil || len(afterSoftDel) != 0 {
+		t.Errorf("soft-deleted note still matched SearchPeople: (%+v, %v)", afterSoftDel, err)
+	}
+
+	// UpdatePersonTags, ListPersonTags, UpdatePerson (clear aliases & unlink google_resource_name).
+	tags, err := s.UpdatePersonTags(alice, 1, marc.ID, []string{"wine-lover"}, []string{"lyon"})
+	if err != nil {
+		t.Fatalf("UpdatePersonTags: %v", err)
+	}
+	if !reflect.DeepEqual(tags, []string{"college-friends", "wine-lover"}) {
+		t.Errorf("updated tags = %v", tags)
+	}
+	tagCounts, err := s.ListPersonTags(alice, 1)
+	if err != nil {
+		t.Fatalf("ListPersonTags: %v", err)
+	}
+	wantCounts := []store.TagCount{{Tag: "college-friends", Count: 1}, {Tag: "wine-lover", Count: 1}}
+	if !reflect.DeepEqual(tagCounts, wantCounts) {
+		t.Errorf("ListPersonTags = %+v, want %+v", tagCounts, wantCounts)
+	}
+
+	emptyAliases := []string{}
+	emptyRes := ""
+	newName := "Marc D."
+	updated, err := s.UpdatePerson(alice, 1, marc.ID, store.PersonUpdate{
+		DisplayName:        &newName,
+		Aliases:            &emptyAliases,
+		GoogleResourceName: &emptyRes,
+	})
+	if err != nil {
+		t.Fatalf("UpdatePerson: %v", err)
+	}
+	if updated.DisplayName != "Marc D." || len(updated.Aliases) != 0 || updated.GoogleResourceName != "" {
+		t.Errorf("updated = %+v", updated)
+	}
+	if _, err := s.GetPersonByGoogleResource(alice, 1, "people/c123"); !errors.Is(err, store.ErrPersonNotFound) {
+		t.Errorf("unlinked GetPersonByGoogleResource err = %v, want ErrPersonNotFound", err)
+	}
+
+	// Deep copy check: mutating returned slices must not corrupt stored state.
+	updated.Tags[0] = "mutated"
+	reloaded, _ := s.GetPerson(alice, 1, marc.ID)
+	if reloaded.Tags[0] == "mutated" {
+		t.Error("GetPerson returned shared slice backing store state")
+	}
+
+	// DeletePerson removes Alice's record cleanly while Bob's stays intact.
+	if err := s.DeletePerson(alice, 1, marc.ID); err != nil {
+		t.Fatalf("DeletePerson: %v", err)
+	}
+	if _, err := s.GetPerson(alice, 1, marc.ID); !errors.Is(err, store.ErrPersonNotFound) {
+		t.Errorf("GetPerson after delete err = %v, want ErrPersonNotFound", err)
+	}
+	if _, err := s.GetPerson(bob, 2, bobMarc.ID); err != nil {
+		t.Errorf("Bob lost record after Alice deleted hers: %v", err)
 	}
 }

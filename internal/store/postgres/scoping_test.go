@@ -153,6 +153,45 @@ func TestUnscopedCallReturnsError(t *testing.T) {
 				_, err := st.ExternalIdentity(ctx, user, "telegram")
 				return err
 			}},
+			{"CreatePerson", func(ctx context.Context) error {
+				_, err := st.CreatePerson(ctx, user, store.Person{DisplayName: "Marc"})
+				return err
+			}},
+			{"UpdatePerson", func(ctx context.Context) error {
+				_, err := st.UpdatePerson(ctx, user, 1, store.PersonUpdate{})
+				return err
+			}},
+			{"GetPerson", func(ctx context.Context) error {
+				_, err := st.GetPerson(ctx, user, 1)
+				return err
+			}},
+			{"GetPersonByGoogleResource", func(ctx context.Context) error {
+				_, err := st.GetPersonByGoogleResource(ctx, user, "people/c1")
+				return err
+			}},
+			{"SearchPeople", func(ctx context.Context) error {
+				_, err := st.SearchPeople(ctx, user, store.PersonFilter{})
+				return err
+			}},
+			{"ListPersonTags", func(ctx context.Context) error {
+				_, err := st.ListPersonTags(ctx, user)
+				return err
+			}},
+			{"UpdatePersonTags", func(ctx context.Context) error {
+				_, err := st.UpdatePersonTags(ctx, user, 1, []string{"friend"}, nil)
+				return err
+			}},
+			{"AddPersonNote", func(ctx context.Context) error {
+				_, err := st.AddPersonNote(ctx, user, 1, "Met in Lyon")
+				return err
+			}},
+			{"DeletePersonNote", func(ctx context.Context) error {
+				_, err := st.DeletePersonNote(ctx, user, 1)
+				return err
+			}},
+			{"DeletePerson", func(ctx context.Context) error {
+				return st.DeletePerson(ctx, user, 1)
+			}},
 		}
 	}
 

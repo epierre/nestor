@@ -133,6 +133,9 @@ type FakeStore struct {
 	actions       []store.PendingAction
 	tasks         []store.Task
 	reminders     []store.Reminder
+	people        []store.Person
+	personTags    map[int64]map[string]struct{}
+	personNotes   []store.PersonNote
 	credentials   map[credentialKey]store.Credential
 	identities    map[identityKey]identity.UserID
 	knownUsers    map[identity.UserID]bool
