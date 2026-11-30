@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -18,11 +19,13 @@ import (
 	"time"
 
 	"github.com/epierre/nestor/internal/agent"
+	"github.com/epierre/nestor/internal/approval"
 	"github.com/epierre/nestor/internal/channel"
 	"github.com/epierre/nestor/internal/config"
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/model"
 	"github.com/epierre/nestor/internal/prompt"
+	"github.com/epierre/nestor/internal/store"
 	"github.com/epierre/nestor/internal/store/postgres"
 	"github.com/epierre/nestor/internal/testutil"
 	"github.com/epierre/nestor/internal/tools"
@@ -106,16 +109,36 @@ func TestBuiltInToolsAlwaysRegistered(t *testing.T) {
 	for _, def := range reg.Tools() {
 		got = append(got, def.Name)
 	}
-	want := []string{"task_add", "task_list", "task_complete", "task_delete", "reminder_add", "reminder_list", "reminder_cancel", "web_search"}
+	want := []string{
+		"task_add", "task_list", "task_complete", "task_delete",
+		"reminder_add", "reminder_list", "reminder_cancel",
+		"web_search",
+		"people_search", "person_get", "people_list_tags",
+		"person_save", "person_add_note", "person_delete_note", "person_tag",
+		"person_delete",
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("tools %v, want %v", got, want)
 	}
-	ws, err := reg.Lookup("web_search")
-	if err != nil {
-		t.Fatalf("Lookup web_search: %v", err)
+	wantRisks := map[string]tools.Risk{
+		"web_search":         tools.RiskRead,
+		"people_search":      tools.RiskRead,
+		"person_get":         tools.RiskRead,
+		"people_list_tags":   tools.RiskRead,
+		"person_save":        tools.RiskReversible,
+		"person_add_note":    tools.RiskReversible,
+		"person_delete_note": tools.RiskReversible,
+		"person_tag":         tools.RiskReversible,
+		"person_delete":      tools.RiskCritical,
 	}
-	if ws.Risk() != tools.RiskRead {
-		t.Errorf("web_search risk %v, want read", ws.Risk())
+	for name, wantRisk := range wantRisks {
+		tl, err := reg.Lookup(name)
+		if err != nil {
+			t.Fatalf("Lookup %s: %v", name, err)
+		}
+		if tl.Risk() != wantRisk {
+			t.Errorf("%s risk %v, want %v", name, tl.Risk(), wantRisk)
+		}
 	}
 }
 
@@ -507,4 +530,200 @@ func TestAdminSubcommandsRunWithoutSystemPromptFile(t *testing.T) {
 			t.Errorf("skillsCommand output = %q, want hash", out.String())
 		}
 	})
+}
+
+type fakeCardSender struct {
+	cards []store.PendingAction
+}
+
+func (f *fakeCardSender) SendApprovalCard(_ context.Context, action store.PendingAction) error {
+	f.cards = append(f.cards, action)
+	return nil
+}
+
+func TestPeopleToolsEndToEndWithAgentAndApproval(t *testing.T) {
+	st := testutil.NewFakeStore()
+	reg := toolRegistry(false, &fakeNotifier{}, st, &testutil.FakeModel{}, "web-search", time.UTC)
+	gate := approval.New(st, reg, time.Hour)
+	cards := &fakeCardSender{}
+
+	user1Ctx := channel.WithChat(identity.WithUser(context.Background(), 1), 101)
+	user2Ctx := channel.WithChat(identity.WithUser(context.Background(), 2), 202)
+
+	// Scripted model responses driving save, tag, add_note, delete_note, search, truncated search, and critical delete.
+	var step int
+	client := &testutil.FakeModel{Reply: func(req model.CompletionRequest) (model.CompletionResponse, error) {
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == model.RoleTool {
+			return model.CompletionResponse{Content: "tool_reply: " + last.Content}, nil
+		}
+		step++
+		switch step {
+		case 1:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "c1",
+				Name:      "person_save",
+				Arguments: json.RawMessage(`{"display_name":"Marc","tags":["Lyon"],"note":"Drinks Barolo"}`),
+			}}}, nil
+		case 2:
+			list, err := st.SearchPeople(user1Ctx, 1, store.PersonFilter{})
+			if err != nil || len(list) == 0 {
+				return model.CompletionResponse{Content: "missing"}, nil
+			}
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "c2",
+				Name:      "person_tag",
+				Arguments: json.RawMessage(fmt.Sprintf(`{"person_id":%d,"add":["Wine Lover"]}`, list[0].ID)),
+			}}}, nil
+		case 3:
+			list, err := st.SearchPeople(user1Ctx, 1, store.PersonFilter{})
+			if err != nil || len(list) == 0 {
+				return model.CompletionResponse{Content: "missing"}, nil
+			}
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "c3",
+				Name:      "person_add_note",
+				Arguments: json.RawMessage(fmt.Sprintf(`{"person_id":%d,"note":"Temporary typo note"}`, list[0].ID)),
+			}}}, nil
+		case 4:
+			list, err := st.SearchPeople(user1Ctx, 1, store.PersonFilter{})
+			if err != nil || len(list) == 0 || len(list[0].Notes) == 0 {
+				return model.CompletionResponse{Content: "missing"}, nil
+			}
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "c4",
+				Name:      "person_delete_note",
+				Arguments: json.RawMessage(fmt.Sprintf(`{"note_id":%d}`, list[0].Notes[0].ID)),
+			}}}, nil
+		case 5:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "c5",
+				Name:      "people_search",
+				Arguments: json.RawMessage(`{"query":"Barolo"}`),
+			}}}, nil
+		case 6:
+			// User 2 searches: must see none of user 1's people.
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "c6",
+				Name:      "people_search",
+				Arguments: json.RawMessage(`{}`),
+			}}}, nil
+		case 7:
+			list, err := st.SearchPeople(user1Ctx, 1, store.PersonFilter{})
+			if err != nil || len(list) == 0 {
+				return model.CompletionResponse{Content: "missing"}, nil
+			}
+			// User 1 triggers oversized person_get (>32 KiB) to verify status=truncated in tool_calls.
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "c7",
+				Name:      "person_get",
+				Arguments: json.RawMessage(fmt.Sprintf(`{"id":%d}`, list[0].ID)),
+			}}}, nil
+		case 8:
+			list, err := st.SearchPeople(user1Ctx, 1, store.PersonFilter{})
+			if err != nil || len(list) == 0 {
+				return model.CompletionResponse{Content: "missing"}, nil
+			}
+			// User 1 proposes critical person_delete.
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "c8",
+				Name:      "person_delete",
+				Arguments: json.RawMessage(fmt.Sprintf(`{"id":%d}`, list[0].ID)),
+			}}}, nil
+		default:
+			return model.CompletionResponse{Content: "done"}, nil
+		}
+	}}
+
+	opts := agentOptions(config.Config{
+		LLMModel:          "cheap",
+		HistoryLimit:      20,
+		MaxLoopIterations: 4,
+	}, "test prompt", reg, time.UTC)
+	opts.Approvals = gate
+	opts.Cards = cards
+	a := agent.New(client, st, opts)
+
+	// Steps 1-5 for user 1.
+	for i := range 5 {
+		reply, err := a.HandleMessage(user1Ctx, "msg")
+		if err != nil {
+			t.Fatalf("user 1 turn %d: %v", i+1, err)
+		}
+		if !strings.HasPrefix(reply, "tool_reply: [data]\n") {
+			t.Fatalf("turn %d reply = %q, want [data]-marked tool output", i+1, reply)
+		}
+		if i == 4 && !strings.Contains(reply, "Marc") {
+			t.Errorf("search reply = %q, want Marc", reply)
+		}
+	}
+	if len(cards.cards) != 0 {
+		t.Fatalf("unexpected approval cards for read/reversible tools: %+v", cards.cards)
+	}
+
+	// Step 6: user 2 isolation check.
+	reply2, err := a.HandleMessage(user2Ctx, "who do you know?")
+	if err != nil {
+		t.Fatalf("user 2 search: %v", err)
+	}
+	if !strings.Contains(reply2, "No people found.") || strings.Contains(reply2, "Marc") {
+		t.Errorf("user 2 saw unexpected search result: %q", reply2)
+	}
+
+	// Seed 40 long notes on Marc so step 7 triggers >32 KiB truncation in tool_calls.
+	peopleList, err := st.SearchPeople(user1Ctx, 1, store.PersonFilter{})
+	if err != nil || len(peopleList) != 1 {
+		t.Fatalf("SearchPeople user 1 = (%+v, %v)", peopleList, err)
+	}
+	marcID := peopleList[0].ID
+	longBody := strings.Repeat("é", 900)
+	for range 40 {
+		if _, err := st.AddPersonNote(user1Ctx, 1, marcID, longBody); err != nil {
+			t.Fatalf("AddPersonNote: %v", err)
+		}
+	}
+	truncReply, err := a.HandleMessage(user1Ctx, "show marc")
+	if err != nil {
+		t.Fatalf("user 1 truncated get: %v", err)
+	}
+	if !strings.Contains(truncReply, "[truncated:") {
+		t.Errorf("expected truncation marker in %q", truncReply)
+	}
+	tcalls := st.ToolCalls(1)
+	if last := tcalls[len(tcalls)-1]; last.ToolName != "person_get" || last.Status != store.ToolCallStatusTruncated {
+		t.Errorf("last tool_call = %+v, want person_get status=truncated", last)
+	}
+
+	// Step 8: propose person_delete -> card preview names Marc + counts, record still exists.
+	delReply, err := a.HandleMessage(user1Ctx, "delete marc")
+	if err != nil {
+		t.Fatalf("user 1 delete proposal: %v", err)
+	}
+	if !strings.Contains(delReply, "pending approval") || len(cards.cards) != 1 {
+		t.Fatalf("expected pending approval card, reply=%q cards=%+v", delReply, cards.cards)
+	}
+	card := cards.cards[0]
+	if card.Preview != "Delete person: Marc (2 tags, 41 notes)" {
+		t.Errorf("preview = %q, want %q", card.Preview, "Delete person: Marc (2 tags, 41 notes)")
+	}
+	if _, err := st.GetPerson(user1Ctx, 1, marcID); err != nil {
+		t.Fatalf("Marc deleted before approval: %v", err)
+	}
+
+	// User 2 cannot approve user 1's card.
+	if _, err := gate.Decide(user2Ctx, 2, card.ID, approval.Approve); !errors.Is(err, approval.ErrNoPendingAction) {
+		t.Errorf("user 2 approve err = %v, want ErrNoPendingAction", err)
+	}
+
+	// User 1 approves -> Marc and tags/notes are hard-deleted.
+	decided, err := gate.Decide(user1Ctx, 1, card.ID, approval.Approve)
+	if err != nil || decided.State != store.PendingExecuted {
+		t.Fatalf("user 1 Decide = (%+v, %v), want PendingExecuted", decided, err)
+	}
+	if _, err := st.GetPerson(user1Ctx, 1, marcID); !errors.Is(err, store.ErrPersonNotFound) {
+		t.Errorf("Marc still exists after approval: %v", err)
+	}
+	if tags, _ := st.ListPersonTags(user1Ctx, 1); len(tags) != 0 {
+		t.Errorf("tags remained after cascading delete: %+v", tags)
+	}
 }

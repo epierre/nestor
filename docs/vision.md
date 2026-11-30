@@ -81,7 +81,7 @@ Control and trust
 4. `add-model-routing` (planned): model tiers, fallbacks, cost tracking and budget alerts.
 5. `add-google-workspace-mcp` (replaces planned native `add-calendar`): Google Calendar, Contacts, Docs, Drive, and Universal Search via official remote MCP servers with per-user OAuth 2.0 refresh tokens and approval-gated write tools.
 6. `add-email` (planned): read and summarise mail, draft replies, send via approval.
-7. `add-owner-memory` (planned): profile facts, episodic recall, review/correct/forget commands.
+7. `add-owner-memory` (planned, alongside `add-people-notes`): profile facts, episodic recall, review/correct/forget commands (`add-people-notes` covers user-scoped people profiles, tags, and proactive notes in PostgreSQL).
 8. `add-proactive-briefings` (planned): morning summary and important-mail alerts.
 9. `add-mcp-servers` (done, extended by `add-google-maps-mcp` and `add-google-workspace-mcp`): third-party and remote MCP tools with configured risk levels, per-user enablement and credentials, pinned descriptions.
 10. `add-skills` (done): reviewed, pinned skills loaded on demand, optional sandboxed scripts.
