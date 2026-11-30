@@ -239,6 +239,40 @@ func TestUnscopedCallReturnsError(t *testing.T) {
 				_, err := st.GetIndexedEmailWithAttachments(ctx, user, 1)
 				return err
 			}},
+			{"UpsertTrustedContact", func(ctx context.Context) error {
+				_, err := st.UpsertTrustedContact(ctx, user, store.TrustedEmailContact{Email: "c@example.com"})
+				return err
+			}},
+			{"GetTrustedContact", func(ctx context.Context) error {
+				_, err := st.GetTrustedContact(ctx, user, "c@example.com")
+				return err
+			}},
+			{"ListTrustedContacts", func(ctx context.Context) error {
+				_, err := st.ListTrustedContacts(ctx, user)
+				return err
+			}},
+			{"DeleteTrustedContact", func(ctx context.Context) error {
+				return st.DeleteTrustedContact(ctx, user, "c@example.com")
+			}},
+			{"TrustedEmailThreadConversation", func(ctx context.Context) error {
+				_, err := st.TrustedEmailThreadConversation(ctx, user, "c@example.com", "<t1@example.com>")
+				return err
+			}},
+			{"CountTrustedContactSendsSince", func(ctx context.Context) error {
+				_, err := st.CountTrustedContactSendsSince(ctx, user, "c@example.com", now)
+				return err
+			}},
+			{"CountTrustedThreadReplies", func(ctx context.Context) error {
+				_, err := st.CountTrustedThreadReplies(ctx, user, "c@example.com", "<t1@example.com>")
+				return err
+			}},
+			{"RecordTrustedContactSend", func(ctx context.Context) error {
+				return st.RecordTrustedContactSend(ctx, user, "c@example.com", "<t1@example.com>", now)
+			}},
+			{"ListOpenTrustedIntakeTasks", func(ctx context.Context) error {
+				_, err := st.ListOpenTrustedIntakeTasks(ctx, user, 5)
+				return err
+			}},
 		}
 	}
 

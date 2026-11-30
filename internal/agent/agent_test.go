@@ -2414,3 +2414,37 @@ type recordingCardSender struct {
 func (r *recordingCardSender) SendApprovalCard(ctx context.Context, action store.PendingAction) error {
 	return r.onSend(ctx, action)
 }
+
+func TestAgentSurfacesOpenTrustedIntakeTasksAsData(t *testing.T) {
+	st := testutil.NewFakeStore()
+	const user identity.UserID = 15
+	ctx := identity.WithUser(context.Background(), user)
+	_, err := st.AddTask(ctx, user, store.Task{Title: "[From Alice] Review contract (thread <t1>)"})
+	if err != nil {
+		t.Fatalf("AddTask: %v", err)
+	}
+
+	client := &testutil.FakeModel{Reply: func(model.CompletionRequest) (model.CompletionResponse, error) {
+		return model.CompletionResponse{Content: "You have a pending request from Alice."}, nil
+	}}
+	a := New(client, st, testOptions())
+	if got := send(t, a, user, "hi"); got != "You have a pending request from Alice." {
+		t.Fatalf("reply = %q", got)
+	}
+	reqs := client.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("got %d requests", len(reqs))
+	}
+	sawData := false
+	for _, m := range reqs[0].Messages {
+		if (m.Role == model.RoleSystem || m.Role == model.RoleUser) && strings.Contains(m.Content, "[From Alice]") {
+			t.Errorf("intake task leaked into %s message", m.Role)
+		}
+		if m.Role == model.RoleTool && strings.Contains(m.Content, "[From Alice]") && strings.Contains(m.Content, "[data]") {
+			sawData = true
+		}
+	}
+	if !sawData {
+		t.Error("expected open trusted-contact intake task to be surfaced as [data] RoleTool message")
+	}
+}

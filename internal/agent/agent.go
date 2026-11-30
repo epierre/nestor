@@ -126,22 +126,31 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 // stores ownerText as RoleUser and optional dataPayload strictly as [data]-marked RoleTool, and
 // returns and stores the model's reply.
 func (a *Agent) HandleEmailThread(ctx context.Context, conversationID int64, convStarted time.Time, ownerText, dataPayload string) (string, error) {
+	return a.handleThread(ctx, conversationID, convStarted, store.ChannelEmail, ownerText, dataPayload)
+}
+
+// HandleTrustedThread runs one turn of an isolated Tier 2 trusted-contact receptionist thread.
+func (a *Agent) HandleTrustedThread(ctx context.Context, conversationID int64, convStarted time.Time, userStub, dataPayload string) (string, error) {
+	return a.handleThread(ctx, conversationID, convStarted, store.ChannelTrustedEmail, userStub, dataPayload)
+}
+
+func (a *Agent) handleThread(ctx context.Context, conversationID int64, convStarted time.Time, ch, userText, dataPayload string) (string, error) {
 	user, err := identity.UserFrom(ctx)
 	if err != nil {
-		return "", fmt.Errorf("handle email thread: %w", err)
+		return "", fmt.Errorf("handle thread: %w", err)
 	}
 	a.resendCards(ctx, user)
 	ctx = approval.WithTurn(ctx)
 	ctx = store.WithConversation(ctx, conversationID)
-	if _, err := a.store.AppendMessage(ctx, user, conversationID, model.RoleUser, ownerText); err != nil {
-		return "", fmt.Errorf("store email user message: %w", err)
+	if _, err := a.store.AppendMessage(ctx, user, conversationID, model.RoleUser, userText); err != nil {
+		return "", fmt.Errorf("store thread user message: %w", err)
 	}
 	if dataPayload != "" {
 		if _, err := a.store.AppendMessage(ctx, user, conversationID, model.RoleTool, tools.MarkData(dataPayload)); err != nil {
-			return "", fmt.Errorf("store email data message: %w", err)
+			return "", fmt.Errorf("store thread data message: %w", err)
 		}
 	}
-	return a.runConversation(ctx, user, conversationID, convStarted, store.ChannelEmail)
+	return a.runConversation(ctx, user, conversationID, convStarted, ch)
 }
 
 func (a *Agent) runConversation(ctx context.Context, user identity.UserID, conversationID int64, convStarted time.Time, ch string) (string, error) {
@@ -155,6 +164,9 @@ func (a *Agent) runConversation(ctx context.Context, user identity.UserID, conve
 	}
 
 	messages := a.prompt(user, history, convStarted, proposed, ch, conversationID)
+	if ch == store.ChannelTelegram {
+		messages = a.appendTrustedIntakeContext(ctx, user, messages)
+	}
 	var modelTools []model.Tool
 	if a.opts.Tools != nil {
 		modelTools = a.opts.Tools.ToolsFor(ctx, user)
@@ -552,4 +564,32 @@ func (a *Agent) prompt(user identity.UserID, history []store.Message, convStarte
 		}
 	}
 	return messages
+}
+
+func (a *Agent) appendTrustedIntakeContext(ctx context.Context, user identity.UserID, messages []model.Message) []model.Message {
+	intakeTasks, err := a.store.ListOpenTrustedIntakeTasks(ctx, user, 5)
+	if err != nil || len(intakeTasks) == 0 {
+		return messages
+	}
+	var b strings.Builder
+	b.WriteString("Pending trusted-contact intake tasks awaiting your review:")
+	for _, tk := range intakeTasks {
+		fmt.Fprintf(&b, "\n- #%d: %s", tk.ID, tk.Title)
+	}
+	const callID = "trusted_intake_open"
+	return append(messages,
+		model.Message{
+			Role: model.RoleAssistant,
+			ToolCalls: []model.ToolCall{{
+				ID:        callID,
+				Name:      "trusted_intake_summary",
+				Arguments: json.RawMessage("{}"),
+			}},
+		},
+		model.Message{
+			Role:       model.RoleTool,
+			ToolCallID: callID,
+			Content:    tools.MarkData(b.String()),
+		},
+	)
 }
