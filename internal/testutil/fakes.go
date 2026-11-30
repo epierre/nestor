@@ -136,6 +136,8 @@ type FakeStore struct {
 	people        []store.Person
 	personTags    map[int64]map[string]struct{}
 	personNotes   []store.PersonNote
+	mailAccounts  map[mailAccountKey]store.MailAccount
+	mailSendLog   []mailSendEntry
 	credentials   map[credentialKey]store.Credential
 	identities    map[identityKey]identity.UserID
 	knownUsers    map[identity.UserID]bool

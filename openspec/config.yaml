@@ -18,12 +18,14 @@ context: |
     `strong` = Gemini 4 Hydrogen (planning, drafting outgoing email, hard reasoning; swappable
     in `deploy/litellm.yaml`, e.g. to Claude Opus 5.5).
     Code refers to aliases only, never to provider model IDs.
-  - Mail (planned, `add-email`): the provider will be a per-user setting behind one
-    `mail.Provider` interface. Supported providers: Proton Mail (via Proton Mail Bridge on the
-    host, IMAP/SMTP with a Bridge password, internal Docker network only, one Bridge instance per
-    Proton account) and Gmail (IMAP/SMTP with XOAUTH2 using the user's Google OAuth token). Both
-    go through a single IMAP/SMTP adapter with pluggable authentication; a Gmail API adapter is
-    added only if IMAP proves insufficient.
+  - Mail (`add-email-core`, expanding in `add-email-index` / `add-email-owner-intake` / `add-email-trusted-delegation`):
+    standard TLS-verified IMAP/SMTP behind one `mail.Provider` interface with pluggable auth.
+    Primary provider for the owner is Migadu (`imap.migadu.com:993`, `smtp.migadu.com:465` / `587`),
+    with separate `personal` (`you@<domain>`, dedicated IMAP identity `may_access_imap: true, may_send: false`
+    stored under `mail_imap_<account>` + separate SMTP credential under `mail_smtp_<account>`) and
+    `assistant` (`nestor@<domain>`, Wildcard Sending OFF) mailboxes; no headless Proton Mail Bridge.
+    Future household users on Gmail (XOAUTH2) fit behind the same `mail.Provider` interface, with a
+    Gmail API adapter added only if IMAP proves insufficient.
   - Calendar (via Google Calendar MCP in `add-google-workspace-mcp`, replacing native `add-calendar`):
     Google's official remote Workspace MCP servers (Calendar, Contacts, Docs, Drive, Search) over
     OAuth 2.0. One Google OAuth app for the host; each user's refresh token stored per user,

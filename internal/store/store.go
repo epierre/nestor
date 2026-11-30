@@ -183,6 +183,10 @@ var ErrPersonNoteNotFound = errors.New("person note not found")
 // person owned by the same user.
 var ErrPersonConflict = errors.New("person already linked to that google resource")
 
+// ErrMailAccountNotFound is returned when a mail account does not exist or belongs to another
+// user. The two are not told apart.
+var ErrMailAccountNotFound = errors.New("mail account not found")
+
 // ToolPinState is what is known about one MCP tool: the version an administrator approved, if
 // any, and the latest version seen on connect. NewlySeen is set when the seen version changed with
 // the call that returned it, so the administrator is told once per version.
@@ -278,6 +282,37 @@ type PersonUpdate struct {
 type TagCount struct {
 	Tag   string
 	Count int
+}
+
+// Mail account role, provider, and SMTP TLS constants.
+const (
+	MailRolePersonal     = "personal"
+	MailRoleAssistant    = "assistant"
+	MailProviderIMAPSMTP = "imap_smtp"
+	SMTPTLSImplicit      = "implicit"
+	SMTPTLSStartTLS      = "starttls"
+)
+
+// MailAccount holds non-secret per-user mailbox metadata and send rate limits. Secrets live
+// separately in user_credentials under mail_imap_<account> and mail_smtp_<account>.
+type MailAccount struct {
+	UserID          identity.UserID
+	Account         string
+	Role            string
+	Address         string
+	DisplayName     string
+	Provider        string
+	IMAPHost        string
+	IMAPPort        int
+	IMAPUsername    string
+	SMTPHost        string
+	SMTPPort        int
+	SMTPTLS         string
+	SMTPUsername    string
+	MaxSendsPerHour int
+	MaxSendsPerDay  int
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 // Store persists conversations, messages and model calls. Every user-data method takes the user
@@ -385,6 +420,20 @@ type Store interface {
 	DeletePersonNote(ctx context.Context, user identity.UserID, noteID int64) (PersonNote, error)
 	// DeletePerson permanently deletes one of the user's people and cascades its tags and notes.
 	DeletePerson(ctx context.Context, user identity.UserID, id int64) error
+
+	// UpsertMailAccount creates or updates non-secret metadata for one of the user's mail accounts.
+	UpsertMailAccount(ctx context.Context, user identity.UserID, acct MailAccount) (MailAccount, error)
+	// GetMailAccount returns one of the user's mail accounts, or ErrMailAccountNotFound.
+	GetMailAccount(ctx context.Context, user identity.UserID, account string) (MailAccount, error)
+	// ListMailAccounts returns all of the user's mail accounts ordered by account slug ascending.
+	ListMailAccounts(ctx context.Context, user identity.UserID) ([]MailAccount, error)
+	// DeleteMailAccount atomically removes the user's mail account, its send log, and its
+	// mail_imap_<account> and mail_smtp_<account> credentials.
+	DeleteMailAccount(ctx context.Context, user identity.UserID, account string) error
+	// CountMailSendsSince returns how many successful sends were logged for user's account at or after since.
+	CountMailSendsSince(ctx context.Context, user identity.UserID, account string, since time.Time) (int, error)
+	// RecordMailSend records one successful SMTP submission for user's account at sentAt.
+	RecordMailSend(ctx context.Context, user identity.UserID, account string, sentAt time.Time) error
 }
 
 // RequireUser returns an error unless ctx carries user, so that a call made outside a user's
