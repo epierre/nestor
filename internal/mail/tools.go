@@ -63,6 +63,7 @@ func Tools(st Store, sealer *credentials.Sealer, provider Provider, loc *time.Lo
 		&listAccountsTool{st: st, sealer: sealer},
 		&listTool{st: st, sealer: sealer, provider: provider, loc: loc},
 		&readTool{st: st, sealer: sealer, provider: provider, loc: loc},
+		&searchTool{st: st, sealer: sealer, loc: loc},
 		&updateLabelsTool{st: st, sealer: sealer, provider: provider},
 		&createDraftTool{st: st, sealer: sealer, provider: provider, now: now},
 		&sendTool{st: st, sealer: sealer, provider: provider, now: now, locker: locker},

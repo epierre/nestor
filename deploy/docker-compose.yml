@@ -54,6 +54,35 @@ services:
       - no-new-privileges:true
     mem_limit: 256m
 
+  # Incremental IMAP sync and safe text-only attachment indexer. Runs with a least-privilege
+  # Postgres role and zero Telegram, LLM, OAuth, or SMTP secrets.
+  mail-indexer:
+    build:
+      context: ..
+      dockerfile: deploy/mail-indexer.Dockerfile
+    restart: unless-stopped
+    user: "65534:65534"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://mail_indexer:${MAIL_INDEXER_POSTGRES_PASSWORD:?set it in deploy/.env}@postgres:5432/nestor?sslmode=disable
+      CREDENTIALS_KEY: ${CREDENTIALS_KEY:-}
+      SANDBOXD_URL: http://sandboxd:8080
+      MAIL_SYNC_INTERVAL: ${MAIL_SYNC_INTERVAL:-}
+      MAIL_SYNC_BATCH_SIZE: ${MAIL_SYNC_BATCH_SIZE:-}
+      MAIL_FLAG_REFRESH_INTERVAL: ${MAIL_FLAG_REFRESH_INTERVAL:-}
+    networks:
+      - default
+      - database
+      - sandbox
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
   # Reference MCP server (first-party, read-only, no credentials). It is on the mcp network only:
   # it can answer Nestor and reach nothing else.
   mcp-timezone:
@@ -106,6 +135,16 @@ services:
       dockerfile: deploy/skill-runner/Dockerfile
     network_mode: none
 
+  # Image for isolated PDF text extraction (pdftotext), started only by sandboxd.
+  # Build it with: docker compose --profile build build pdf-extractor
+  pdf-extractor:
+    profiles: ["build"]
+    image: nestor-pdf-extractor
+    build:
+      context: ..
+      dockerfile: deploy/pdf-extractor/Dockerfile
+    network_mode: none
+
   postgres:
     image: pgvector/pgvector:0.8.6-pg17@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f
     restart: unless-stopped
@@ -154,7 +193,7 @@ networks:
   # No route out, and neither Postgres nor LiteLLM is attached: MCP servers can reach only Nestor.
   mcp:
     internal: true
-  # No route out, and only Nestor and sandboxd are attached: Nestor's way to request script runs.
+  # No route out, and only Nestor, mail-indexer, and sandboxd are attached.
   sandbox:
     internal: true
 

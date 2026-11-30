@@ -109,6 +109,14 @@ func (s *FakeStore) DeleteMailAccount(ctx context.Context, user identity.UserID,
 	s.mailSendLog = slices.DeleteFunc(s.mailSendLog, func(e mailSendEntry) bool {
 		return e.user == user && e.account == account
 	})
+	s.indexedMail = slices.DeleteFunc(s.indexedMail, func(m fakeIndexedEmail) bool {
+		return m.user == user && m.msg.Account == account
+	})
+	for sk := range s.emailSyncStates {
+		if sk.user == user && sk.account == account {
+			delete(s.emailSyncStates, sk)
+		}
+	}
 	return nil
 }
 

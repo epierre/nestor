@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -11,18 +12,24 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 )
 
 // Engine is the part of the Docker Engine API sandboxd uses.
 type Engine interface {
 	Create(ctx context.Context, spec ContainerSpec) (id string, err error)
 	Start(ctx context.Context, id string) error
+	// AttachStdin opens a raw stdin stream to container id before Start so bytes can be piped in.
+	AttachStdin(ctx context.Context, id string) (io.WriteCloser, error)
 	// Wait blocks until the container stops and returns its exit code. It returns ctx's error
 	// when ctx ends first; the container keeps running until removed.
 	Wait(ctx context.Context, id string) (exitCode int, err error)
 	// Logs returns up to max bytes of the container's stdout and stderr, and whether there was
 	// more.
 	Logs(ctx context.Context, id string, max int) (out []byte, truncated bool, err error)
+	// StdoutLogs returns up to max bytes of the container's stdout only, and whether there was more.
+	StdoutLogs(ctx context.Context, id string, max int) (out []byte, truncated bool, err error)
 	// Remove kills the container if it runs and deletes it with its anonymous volumes. A container
 	// that is already gone is not an error.
 	Remove(ctx context.Context, id string) error
@@ -35,10 +42,13 @@ type Engine interface {
 type ContainerSpec struct {
 	Image           string            `json:"Image"`
 	Cmd             []string          `json:"Cmd"`
-	Env             []string          `json:"Env"`
+	Env             []string          `json:"Env,omitempty"`
 	User            string            `json:"User"`
 	WorkingDir      string            `json:"WorkingDir"`
 	NetworkDisabled bool              `json:"NetworkDisabled"`
+	AttachStdin     bool              `json:"AttachStdin,omitempty"`
+	OpenStdin       bool              `json:"OpenStdin,omitempty"`
+	StdinOnce       bool              `json:"StdinOnce,omitempty"`
 	Labels          map[string]string `json:"Labels"`
 	HostConfig      HostConfig        `json:"HostConfig"`
 }
@@ -59,6 +69,7 @@ type HostConfig struct {
 
 // Docker talks to the Docker Engine API over a Unix socket.
 type Docker struct {
+	socket string
 	client *http.Client
 }
 
@@ -71,7 +82,7 @@ func NewDocker(socket string) *Docker {
 			return d.DialContext(ctx, "unix", socket)
 		},
 	}
-	return &Docker{client: &http.Client{Transport: transport}}
+	return &Docker{socket: socket, client: &http.Client{Transport: transport}}
 }
 
 // apiError is the error body the Engine API returns.
@@ -153,11 +164,75 @@ func (d *Docker) Wait(ctx context.Context, id string) (int, error) {
 	return out.StatusCode, nil
 }
 
+// AttachStdin upgrades a connection to POST /containers/{id}/attach?stream=1&stdin=1 so the
+// caller can stream stdin bytes and signal EOF on Close.
+func (d *Docker) AttachStdin(ctx context.Context, id string) (io.WriteCloser, error) {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "unix", d.socket)
+	if err != nil {
+		return nil, fmt.Errorf("dial docker socket for attach: %w", err)
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	reqLine := fmt.Sprintf("POST /containers/%s/attach?stream=1&stdin=1 HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n", url.PathEscape(id))
+	if _, err := io.WriteString(conn, reqLine); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("write attach request: %w", err)
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("read attach status: %w", err)
+	}
+	if !strings.Contains(statusLine, " 101 ") && !strings.Contains(statusLine, " 200 ") {
+		_ = conn.Close()
+		return nil, fmt.Errorf("attach rejected: %s", strings.TrimSpace(statusLine))
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("read attach headers: %w", err)
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return &attachWriteCloser{conn: conn}, nil
+}
+
+type attachWriteCloser struct {
+	conn net.Conn
+}
+
+func (a *attachWriteCloser) Write(p []byte) (int, error) {
+	return a.conn.Write(p)
+}
+
+func (a *attachWriteCloser) Close() error {
+	if cw, ok := a.conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	return a.conn.Close()
+}
+
 // Logs reads the multiplexed log stream of a container without a TTY: frames of an 8-byte header
 // (stream type, three zero bytes, big-endian payload size) followed by the payload.
 func (d *Docker) Logs(ctx context.Context, id string, max int) ([]byte, bool, error) {
+	return d.readLogs(ctx, id, "stdout=1&stderr=1", max)
+}
+
+// StdoutLogs reads up to max bytes of stdout only from a container without a TTY.
+func (d *Docker) StdoutLogs(ctx context.Context, id string, max int) ([]byte, bool, error) {
+	return d.readLogs(ctx, id, "stdout=1&stderr=0", max)
+}
+
+func (d *Docker) readLogs(ctx context.Context, id, query string, max int) ([]byte, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"http://docker/containers/"+url.PathEscape(id)+"/logs?stdout=1&stderr=1", nil)
+		"http://docker/containers/"+url.PathEscape(id)+"/logs?"+query, nil)
 	if err != nil {
 		return nil, false, err
 	}

@@ -44,6 +44,8 @@ func main() {
 	switch {
 	case len(os.Args) > 1 && os.Args[1] == "credentials":
 		err = runCredentials(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout)
+	case len(os.Args) > 1 && os.Args[1] == "db":
+		err = runDB(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout)
 	case len(os.Args) > 1 && os.Args[1] == "mcp":
 		err = runMCP(context.Background(), os.Args[2:], os.Getenv, os.Stdout)
 	case len(os.Args) > 1 && os.Args[1] == "skills":

@@ -118,7 +118,7 @@ func TestBuiltInToolsAlwaysRegistered(t *testing.T) {
 		"people_search", "person_get", "people_list_tags",
 		"person_save", "person_add_note", "person_delete_note", "person_tag",
 		"person_delete",
-		"mail_list_accounts", "mail_list", "mail_read",
+		"mail_list_accounts", "mail_list", "mail_read", "mail_search",
 		"mail_update_labels", "mail_create_draft", "mail_send",
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -137,6 +137,7 @@ func TestBuiltInToolsAlwaysRegistered(t *testing.T) {
 		"mail_list_accounts": tools.RiskRead,
 		"mail_list":          tools.RiskRead,
 		"mail_read":          tools.RiskRead,
+		"mail_search":        tools.RiskRead,
 		"mail_update_labels": tools.RiskReversible,
 		"mail_create_draft":  tools.RiskReversible,
 		"mail_send":          tools.RiskCritical,

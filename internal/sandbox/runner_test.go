@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -22,10 +23,13 @@ type fakeEngine struct {
 	specs     []ContainerSpec
 	removed   []string
 	started   []string
+	stdinBuf  bytes.Buffer
 	exitCode  int
 	output    []byte
+	stdoutOut []byte
 	block     bool // Wait blocks until its context ends, like a script that never exits
 	createErr error
+	attachErr error
 }
 
 func (f *fakeEngine) Create(_ context.Context, spec ContainerSpec) (string, error) {
@@ -53,11 +57,44 @@ func (f *fakeEngine) Wait(ctx context.Context, _ string) (int, error) {
 	return f.exitCode, nil
 }
 
+func (f *fakeEngine) AttachStdin(_ context.Context, _ string) (io.WriteCloser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.attachErr != nil {
+		return nil, f.attachErr
+	}
+	return &fakeWriteCloser{mu: &f.mu, buf: &f.stdinBuf}, nil
+}
+
+type fakeWriteCloser struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *fakeWriteCloser) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *fakeWriteCloser) Close() error { return nil }
+
 func (f *fakeEngine) Logs(_ context.Context, _ string, max int) ([]byte, bool, error) {
 	if len(f.output) > max {
 		return f.output[:max], true, nil
 	}
 	return f.output, false, nil
+}
+
+func (f *fakeEngine) StdoutLogs(_ context.Context, _ string, max int) ([]byte, bool, error) {
+	out := f.stdoutOut
+	if out == nil {
+		out = f.output
+	}
+	if len(out) > max {
+		return out[:max], true, nil
+	}
+	return out, false, nil
 }
 
 func (f *fakeEngine) Remove(_ context.Context, id string) error {
