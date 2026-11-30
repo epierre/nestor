@@ -145,6 +145,49 @@ func (r *Registry) Tools() []model.Tool {
 	return out
 }
 
+// InvokeRead looks up a RiskRead tool, verifies it is enabled for the user in ctx, validates
+// args, and executes it. Non-read tools are refused.
+func (r *Registry) InvokeRead(ctx context.Context, name string, args json.RawMessage) (Result, error) {
+	user, err := identity.UserFrom(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	tl, err := r.Lookup(name)
+	if err != nil {
+		return Result{}, err
+	}
+	if tl.Risk() != RiskRead {
+		return Result{}, fmt.Errorf("%w: tool %q is not read-only", ErrCriticalRefusal, name)
+	}
+	if !Enabled(ctx, tl, user) {
+		return Result{}, fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	if err := r.Validate(name, args); err != nil {
+		return Result{}, err
+	}
+	return tl.Execute(ctx, args)
+}
+
+// InvokeApprovedChild executes a tool on behalf of an already-approved RiskCritical parent tool
+// (such as propose_trusted_meeting running inside internal/approval).
+func (r *Registry) InvokeApprovedChild(ctx context.Context, name string, args json.RawMessage) (Result, error) {
+	user, err := identity.UserFrom(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	tl, err := r.Lookup(name)
+	if err != nil {
+		return Result{}, err
+	}
+	if !Enabled(ctx, tl, user) {
+		return Result{}, fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	if err := r.Validate(name, args); err != nil {
+		return Result{}, err
+	}
+	return tl.Execute(ctx, args)
+}
+
 // Validate checks that args are a strict JSON object with no duplicate keys or trailing tokens,
 // and match the registered tool's JSON Schema when one is compiled.
 func (r *Registry) Validate(name string, args json.RawMessage) error {

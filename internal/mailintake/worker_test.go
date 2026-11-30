@@ -287,3 +287,73 @@ func TestIntakeWorkerRecoversMissedNotifyOnSweep(t *testing.T) {
 	cancel()
 	<-done
 }
+
+type fakeTrustedHandler struct {
+	st    store.Store
+	calls int
+	last  store.TrustedEmailContact
+}
+
+func (f *fakeTrustedHandler) HandleTrustedEmail(
+	ctx context.Context,
+	user identity.UserID,
+	ev store.EmailInboxEvent,
+	_ store.MailAccount,
+	contact store.TrustedEmailContact,
+	_ store.IndexedEmailDetail,
+) error {
+	f.calls++
+	f.last = contact
+	if f.st != nil {
+		return f.st.CompleteEmailInboxEvent(ctx, user, ev.ID, store.InboxEventStatusProcessed, "tier2", time.Now())
+	}
+	return nil
+}
+
+func TestTier2TrustedContactDispatchAndIsolation(t *testing.T) {
+	st, idx, sealer, prov, user := setupIntakeTestFixtures(t)
+	ctx := identity.WithUser(context.Background(), user)
+	_, _ = st.UpsertTrustedContact(ctx, user, store.TrustedEmailContact{
+		Email:        "colleague@partner.example",
+		DisplayName:  "Partner",
+		Enabled:      true,
+		Capabilities: []string{store.CapabilityScheduleMeeting},
+	})
+
+	rawTrusted := []byte("From: colleague@partner.example\r\nTo: nestor@example.com\r\nSubject: Meet\r\nDate: Mon, 30 Nov 2026 10:00:00 +0000\r\nMessage-ID: <tr1@partner.example>\r\n\r\nFree Tuesday?\r\n")
+	signedTrusted, txtPartner := signTestEmail(t, "partner.example", "s1", rawTrusted)
+	enqueueSignedEvent(t, idx, user, 1, "<tr1@partner.example>", "", nil, signedTrusted, "Free Tuesday?")
+
+	ag := &fakeThreadAgent{reply: "Should not run owner agent"}
+	del := &fakeTrustedHandler{st: st}
+	w := &Worker{
+		Store: st, Sealer: sealer, Provider: prov, Agent: ag, Delegation: del,
+		LookupTXT: func(_ context.Context, domain string) ([]string, error) {
+			if domain == "s1._domainkey.partner.example" {
+				return []string{txtPartner}, nil
+			}
+			return nil, errors.New("not found")
+		},
+	}
+	if err := w.SweepAll(context.Background()); err != nil {
+		t.Fatalf("SweepAll: %v", err)
+	}
+	if del.calls != 1 || del.last.Email != "colleague@partner.example" {
+		t.Fatalf("expected 1 Tier 2 delegation call, got %+v", del)
+	}
+	if len(ag.calls) != 0 {
+		t.Fatalf("owner agent must not run for Tier 2 trusted contact, got %d calls", len(ag.calls))
+	}
+
+	// Disabled trusted contact falls back to Tier 3 silent rejection.
+	_, _ = st.UpsertTrustedContact(ctx, user, store.TrustedEmailContact{
+		Email: "colleague@partner.example", Enabled: false,
+	})
+	enqueueSignedEvent(t, idx, user, 2, "<tr2@partner.example>", "", nil, signedTrusted, "Again?")
+	if err := w.SweepAll(context.Background()); err != nil {
+		t.Fatalf("SweepAll 2: %v", err)
+	}
+	if del.calls != 1 {
+		t.Fatalf("disabled contact should be rejected silently, got %d calls", del.calls)
+	}
+}

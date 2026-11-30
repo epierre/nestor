@@ -19,7 +19,8 @@ import (
 const credentialsUsage = `usage:
   nestor credentials set <user-id> <key>   (the value is read from stdin)
   nestor credentials google-auth <user-id> [--key google_oauth] [--manual | --listen 127.0.0.1:8085] [--scopes ...]
-  nestor credentials mail <upsert|set-secret|list|test|delete> ...`
+  nestor credentials mail <upsert|set-secret|list|test|delete> ...
+  nestor credentials mail-contacts <upsert|list|disable|delete> ...`
 
 // runCredentials handles "nestor credentials ...". It opens the database named by the environment,
 // so it runs in the same place as the agent.
@@ -34,6 +35,8 @@ func runCredentials(ctx context.Context, args []string, getenv func(string) stri
 		return runGoogleAuth(ctx, args[1:], getenv, stdin, stdout)
 	case "mail":
 		return runMailCredentials(ctx, args[1:], getenv, stdin, stdout)
+	case "mail-contacts":
+		return runMailContacts(ctx, args[1:], getenv, stdout)
 	default:
 		return errors.New(credentialsUsage)
 	}

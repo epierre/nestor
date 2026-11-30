@@ -1,11 +1,13 @@
 package mailintake
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
+	netmail "net/mail"
 	"strings"
 	"time"
 
@@ -39,12 +41,25 @@ type UserNotifier interface {
 // DMContextProvider attaches a user's Telegram DM chat to ctx at the channel boundary.
 type DMContextProvider func(ctx context.Context, user identity.UserID) (context.Context, error)
 
+// TrustedHandler handles Tier 2 DKIM-verified emails from allowlisted external contacts.
+type TrustedHandler interface {
+	HandleTrustedEmail(
+		ctx context.Context,
+		user identity.UserID,
+		ev store.EmailInboxEvent,
+		assistant store.MailAccount,
+		contact store.TrustedEmailContact,
+		detail store.IndexedEmailDetail,
+	) error
+}
+
 // Worker processes queued assistant-mailbox intake events for active users.
 type Worker struct {
 	Store             store.Store
 	Sealer            *credentials.Sealer
 	Provider          mail.Provider
 	Agent             ThreadAgent
+	Delegation        TrustedHandler
 	Notifier          UserNotifier
 	DMContext         DMContextProvider
 	LookupTXT         TXTResolver
@@ -194,6 +209,30 @@ func (w *Worker) processEvent(ctx context.Context, user identity.UserID, ev stor
 		return
 	}
 	if reason != "" {
+		if reason == "sender_not_allowlisted" && w.Delegation != nil {
+			if candidate := singleFromAddress(ev.RawMessage); candidate != "" {
+				if contact, tcErr := w.Store.GetTrustedContact(ctx, user, candidate); tcErr == nil && contact.Enabled {
+					// Re-verify aligned DKIM against the trusted contact's own address.
+					if _, dkimReason, dkimErr := VerifyOwnerDKIM(ctx, ev.RawMessage, assistant.Address, []string{candidate}, w.LookupTXT); dkimErr == nil && dkimReason == "" {
+						detail, detErr := w.loadIndexedDetail(ctx, user, ev)
+						if detErr != nil {
+							w.complete(ctx, user, ev.ID, store.InboxEventStatusFailed, "indexed_email_unavailable", now)
+							return
+						}
+						turnCtx := ctx
+						if w.DMContext != nil {
+							if dmCtx, dmErr := w.DMContext(ctx, user); dmErr == nil {
+								turnCtx = dmCtx
+							}
+						}
+						if delErr := w.Delegation.HandleTrustedEmail(turnCtx, user, ev, *assistant, contact, detail); delErr != nil {
+							w.log().WarnContext(ctx, "trusted delegation failed", "event_id", ev.ID, "error", delErr)
+						}
+						return
+					}
+				}
+			}
+		}
 		w.log().WarnContext(ctx, "rejected unverified/non-owner email", "event_id", ev.ID, "reason", reason)
 		w.complete(ctx, user, ev.ID, store.InboxEventStatusRejected, reason, now)
 		return
@@ -395,6 +434,18 @@ func (w *Worker) notifyUser(ctx context.Context, user identity.UserID, text stri
 	if err := w.Notifier.NotifyUser(ctx, user, text); err != nil {
 		w.log().WarnContext(ctx, "notify user failed", "error", err)
 	}
+}
+
+func singleFromAddress(raw []byte) string {
+	msg, err := netmail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return ""
+	}
+	addrs, err := netmail.ParseAddressList(strings.TrimSpace(msg.Header.Get("From")))
+	if err != nil || len(addrs) != 1 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(addrs[0].Address))
 }
 
 func ensureRePrefix(subject string) string {

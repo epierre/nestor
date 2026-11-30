@@ -22,6 +22,7 @@ import (
 	"github.com/epierre/nestor/internal/credentials"
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/mail"
+	"github.com/epierre/nestor/internal/maildelegation"
 	"github.com/epierre/nestor/internal/mailintake"
 	"github.com/epierre/nestor/internal/mcp"
 	"github.com/epierre/nestor/internal/model"
@@ -146,14 +147,29 @@ func run() error {
 	opts.Notices = bot
 	assistant := agent.New(client, st, opts)
 	if sealer != nil {
+		delegationDeps := maildelegation.ReceptionistDeps{
+			Store:    st,
+			Sealer:   sealer,
+			Provider: mailProvider,
+			Calendar: &maildelegation.MCPCalendarAdapter{Registry: registry},
+			Notifier: bot,
+			Loc:      loc,
+			Now:      time.Now,
+		}
+		_ = registry.Register(maildelegation.NewProposeMeetingTool(delegationDeps))
+		delegationHandler := maildelegation.NewHandler(
+			delegationDeps, client, cfg.LLMModel, cfg.HistoryLimit, cfg.MaxLoopIterations,
+			gate, bot, slog.Default(),
+		)
 		intakeWorker := &mailintake.Worker{
-			Store:     st,
-			Sealer:    sealer,
-			Provider:  mailProvider,
-			Agent:     assistant,
-			Notifier:  bot,
-			DMContext: bot.ContextWithDMChat,
-			Log:       slog.Default(),
+			Store:      st,
+			Sealer:     sealer,
+			Provider:   mailProvider,
+			Agent:      assistant,
+			Delegation: delegationHandler,
+			Notifier:   bot,
+			DMContext:  bot.ContextWithDMChat,
+			Log:        slog.Default(),
 		}
 		go mailintake.RunListenerAndSweeper(ctx, cfg.DatabaseURL, intakeWorker, st, bot, bot.ContextWithDMChat, cfg.MailIntakeSweepInterval, slog.Default())
 	}

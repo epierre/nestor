@@ -35,13 +35,38 @@ var (
 	// ErrIndexedEmailNotFound is returned when an indexed email message does not exist or belongs
 	// to another user.
 	ErrIndexedEmailNotFound = errors.New("indexed email not found")
+	// ErrTrustedContactNotFound is returned when a trusted email contact does not exist or
+	// belongs to another user.
+	ErrTrustedContactNotFound = errors.New("trusted email contact not found")
 )
 
 // Channel constants for conversations.
 const (
-	ChannelTelegram = "telegram"
-	ChannelEmail    = "email"
+	ChannelTelegram     = "telegram"
+	ChannelEmail        = "email"
+	ChannelTrustedEmail = "trusted_email"
 )
+
+// Trusted-contact capability and intake task constants.
+const (
+	CapabilityScheduleMeeting = "schedule_meeting"
+	CapabilityIntakeRequest   = "intake_request"
+	TrustedIntakeTaskPrefix   = "[From "
+)
+
+// TrustedEmailContact configures one allowlisted external contact for isolated Tier 2
+// receptionist delegation on nestor@.
+type TrustedEmailContact struct {
+	ID               int64
+	UserID           identity.UserID
+	Email            string
+	DisplayName      string
+	Enabled          bool
+	Capabilities     []string
+	MaxRepliesPerDay int
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
 
 // Conversation is a sequence of messages owned by one user.
 type Conversation struct {
@@ -669,6 +694,26 @@ type Store interface {
 	CompleteEmailInboxEvent(ctx context.Context, user identity.UserID, eventID int64, status, reason string, at time.Time) error
 	// GetIndexedEmailWithAttachments returns an indexed message and its attachment texts for user.
 	GetIndexedEmailWithAttachments(ctx context.Context, user identity.UserID, emailMessageID int64) (IndexedEmailDetail, error)
+
+	// UpsertTrustedContact creates or updates a trusted external contact for user.
+	UpsertTrustedContact(ctx context.Context, user identity.UserID, contact TrustedEmailContact) (TrustedEmailContact, error)
+	// GetTrustedContact returns one of user's trusted contacts by normalized email, or ErrTrustedContactNotFound.
+	GetTrustedContact(ctx context.Context, user identity.UserID, email string) (TrustedEmailContact, error)
+	// ListTrustedContacts returns all trusted contacts for user ordered by email ascending.
+	ListTrustedContacts(ctx context.Context, user identity.UserID) ([]TrustedEmailContact, error)
+	// DeleteTrustedContact removes one of user's trusted contacts by email.
+	DeleteTrustedContact(ctx context.Context, user identity.UserID, email string) error
+	// TrustedEmailThreadConversation returns or creates an isolated trusted_email conversation
+	// for (user, contactEmail, threadKey).
+	TrustedEmailThreadConversation(ctx context.Context, user identity.UserID, contactEmail, threadKey string) (Conversation, error)
+	// CountTrustedContactSendsSince counts receptionist replies sent to contactEmail at or after since.
+	CountTrustedContactSendsSince(ctx context.Context, user identity.UserID, contactEmail string, since time.Time) (int, error)
+	// CountTrustedThreadReplies counts receptionist replies sent in (contactEmail, threadKey).
+	CountTrustedThreadReplies(ctx context.Context, user identity.UserID, contactEmail, threadKey string) (int, error)
+	// RecordTrustedContactSend logs one receptionist reply to (contactEmail, threadKey).
+	RecordTrustedContactSend(ctx context.Context, user identity.UserID, contactEmail, threadKey string, sentAt time.Time) error
+	// ListOpenTrustedIntakeTasks returns up to limit open tasks prefixed "[From " for user.
+	ListOpenTrustedIntakeTasks(ctx context.Context, user identity.UserID, limit int) ([]Task, error)
 }
 
 // RequireUser returns an error unless ctx carries user, so that a call made outside a user's
