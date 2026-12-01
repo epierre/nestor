@@ -1321,3 +1321,44 @@ type fakeCardSender func(context.Context, store.PendingAction) error
 func (f fakeCardSender) SendApprovalCard(ctx context.Context, action store.PendingAction) error {
 	return f(ctx, action)
 }
+
+func TestGateRunSetsApprovedCriticalExecutionContext(t *testing.T) {
+	if IsApprovedCriticalExecution(context.Background()) {
+		t.Fatal("IsApprovedCriticalExecution(Background) = true, want false")
+	}
+
+	st := testutil.NewFakeStore()
+	reg := tools.NewRegistry()
+	var seenInExecute bool
+	if err := reg.Register(tools.NewNotifySelfTool(func(ctx context.Context, _ identity.UserID, _ string) error {
+		seenInExecute = IsApprovedCriticalExecution(ctx)
+		return nil
+	})); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	gate := New(st, reg, testTTL)
+	ctx := identity.WithUser(context.Background(), testUser)
+	tool, err := reg.Lookup("notify_self")
+	if err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	action, err := gate.Propose(ctx, testUser, tool, testArgs)
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+	if _, err := gate.Decide(ctx, testUser, action.ID, Approve); err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if !seenInExecute {
+		t.Fatal("IsApprovedCriticalExecution inside approved tool.Execute = false, want true")
+	}
+
+	marked := WithApprovedCriticalExecution(context.Background())
+	if !IsApprovedCriticalExecution(marked) {
+		t.Fatal("IsApprovedCriticalExecution(WithApprovedCriticalExecution) = false, want true")
+	}
+	stripped := WithoutApprovedCriticalExecution(marked)
+	if IsApprovedCriticalExecution(stripped) {
+		t.Fatal("IsApprovedCriticalExecution(WithoutApprovedCriticalExecution) = true, want false")
+	}
+}

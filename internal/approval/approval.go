@@ -312,9 +312,32 @@ func (g *Gate) Decide(ctx context.Context, user identity.UserID, actionID string
 	return g.run(ctx, user, claimed)
 }
 
+type approvedCriticalExecutionKey struct{}
+
+// WithApprovedCriticalExecution returns a copy of ctx marked as running an owner-approved
+// critical tool. Only Gate.run sets this during approved execution.
+func WithApprovedCriticalExecution(ctx context.Context) context.Context {
+	return context.WithValue(ctx, approvedCriticalExecutionKey{}, true)
+}
+
+// WithoutApprovedCriticalExecution returns a copy of ctx with any approved-critical-execution
+// marker cleared, used as defense-in-depth before executing non-critical tools.
+func WithoutApprovedCriticalExecution(ctx context.Context) context.Context {
+	return context.WithValue(ctx, approvedCriticalExecutionKey{}, false)
+}
+
+// IsApprovedCriticalExecution reports whether ctx is running an owner-approved critical tool.
+func IsApprovedCriticalExecution(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(approvedCriticalExecutionKey{}).(bool)
+	return v
+}
+
 // run executes an approved action and records the outcome.
 func (g *Gate) run(ctx context.Context, user identity.UserID, action store.PendingAction) (store.PendingAction, error) {
-	userCtx := identity.WithUser(ctx, user)
+	userCtx := WithApprovedCriticalExecution(identity.WithUser(ctx, user))
 	start := time.Now()
 	tool, err := g.tools.Lookup(action.ToolName)
 	if err != nil {

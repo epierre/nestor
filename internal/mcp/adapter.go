@@ -17,6 +17,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/epierre/nestor/internal/approval"
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/mcp/config"
 	"github.com/epierre/nestor/internal/store"
@@ -413,6 +414,9 @@ func (e *toolResultError) LogValue() slog.Value {
 func (t *adapterTool) Execute(ctx context.Context, args json.RawMessage) (tools.Result, error) {
 	callCtx, cancel := context.WithTimeout(ctx, t.timeout)
 	defer cancel()
+	if t.risk != tools.RiskCritical {
+		callCtx = approval.WithoutApprovedCriticalExecution(callCtx)
+	}
 
 	session, err := t.conn.sessionFor(callCtx)
 	if err != nil {

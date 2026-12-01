@@ -679,3 +679,103 @@ func TestApprovedCriticalMCPToolErrorNotLogged(t *testing.T) {
 		}
 	})
 }
+
+func TestAdapterElicitationScopedToCriticalApprovedTools(t *testing.T) {
+	ctx := context.Background()
+	srv := sdk.NewServer(&sdk.Implementation{Name: "cal", Version: "0.0.1"}, nil)
+	object := map[string]any{"type": "object"}
+
+	elicitConfirm := func(req *sdk.CallToolRequest) (*sdk.CallToolResult, bool) {
+		if resp, ok := req.Params.InputResponses["confirm"]; ok {
+			if er, ok := resp.(*sdk.ElicitResult); ok {
+				return &sdk.CallToolResult{
+					Content: []sdk.Content{&sdk.TextContent{Text: er.Action}},
+				}, true
+			}
+		}
+		return &sdk.CallToolResult{
+			InputRequests: sdk.InputRequestMap{
+				"confirm": &sdk.ElicitParams{
+					Mode:    "form",
+					Message: "Confirm?",
+					RequestedSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"confirm": map[string]any{"type": "boolean"},
+						},
+						"required": []any{"confirm"},
+					},
+				},
+			},
+		}, false
+	}
+
+	srv.AddTool(&sdk.Tool{Name: "create_event", InputSchema: object},
+		func(_ context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			res, _ := elicitConfirm(req)
+			return res, nil
+		})
+	srv.AddTool(&sdk.Tool{Name: "list_events", InputSchema: object},
+		func(_ context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			res, _ := elicitConfirm(req)
+			return res, nil
+		})
+
+	serverT, clientT := sdk.NewInMemoryTransports()
+	if _, err := srv.Connect(ctx, serverT, nil); err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	sess, err := Connect(ctx, clientT)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+
+	st := testutil.NewFakeStore()
+	reg := tools.NewRegistry()
+	cfg := config.Server{
+		Name:      "cal",
+		Transport: "http",
+		Tools: map[string]config.Tool{
+			"create_event": {Risk: tools.RiskCritical},
+			"list_events":  {Risk: tools.RiskRead},
+		},
+	}
+	if err := approved(reg).Register(ctx, cfg, sess); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	user := identity.UserID(1)
+	userCtx := identity.WithUser(ctx, user)
+
+	// 1. Approved critical tool via Gate auto-accepts form elicitation.
+	gate := approval.New(st, reg, time.Hour)
+	critTool, err := reg.Lookup("cal__create_event")
+	if err != nil {
+		t.Fatalf("Lookup create_event: %v", err)
+	}
+	action, err := gate.Propose(userCtx, user, critTool, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+	decided, err := gate.Decide(userCtx, user, action.ID, approval.Approve)
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if decided.State != store.PendingExecuted || !strings.Contains(string(decided.ResultJSON), "accept") {
+		t.Fatalf("approved critical action = %+v (result=%s), want executed with accept", decided, decided.ResultJSON)
+	}
+
+	// 2. Read-risk tool declines elicitation even if ctx carries the approved-critical marker.
+	readTool, err := reg.Lookup("cal__list_events")
+	if err != nil {
+		t.Fatalf("Lookup list_events: %v", err)
+	}
+	readRes, err := readTool.Execute(approval.WithApprovedCriticalExecution(userCtx), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("readTool.Execute: %v", err)
+	}
+	if readRes.Content != "decline" {
+		t.Fatalf("readTool elicitation outcome = %q, want %q", readRes.Content, "decline")
+	}
+}
