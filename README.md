@@ -76,20 +76,23 @@ respect it. The principles that shape the system most:
 
 ## Architecture
 
-```
-Telegram ──long poll──▶ channel ──▶ agent ──▶ model client ──▶ LiteLLM ──▶ providers
-                          ▲          │  │
-                          └─ reply ──┘  ├──▶ store (PostgreSQL + unaccent/pg_trgm)
-                                        │        ▲               │
-                                        │   LISTEN/NOTIFY    sync & IDLE
-                                        │        │               ▼
-                                        │   mail-indexer ◀─── IMAP mailboxes
-                                        │        │
-                                        │   PDF extract
-                                        │        ▼
-                                        ├──▶ sandboxd ──▶ skill-runner / pdf-extractor
-                                        ├──▶ tool registry ──▶ approval gate
-                                        └──▶ MCP servers (timezone, Google Maps & Workspace)
+```mermaid
+flowchart LR
+    telegram["Telegram"] -->|long poll| channel["channel"]
+    channel --> agent["agent"]
+    agent -->|reply| channel
+
+    agent --> model_client["model client"] --> litellm["LiteLLM"] --> providers["providers"]
+    agent --> tools["tool registry"] --> approval["approval gate"]
+    agent --> mcp["MCP servers (timezone, Google Maps & Workspace)"]
+
+    agent --> store[("store (PostgreSQL + unaccent/pg_trgm)")]
+    store -.->|LISTEN| agent
+    agent --> sandboxd["sandboxd"] --> runners["skill-runner / pdf-extractor"]
+
+    imap["IMAP mailboxes"] -->|sync & IDLE| mail_indexer["mail-indexer"]
+    mail_indexer -->|index & NOTIFY| store
+    mail_indexer -->|PDF extract| sandboxd
 ```
 
 - **Binaries:** static Go binaries built in Compose: [`cmd/nestor`](cmd/nestor/main.go) (assistant
