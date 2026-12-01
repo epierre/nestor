@@ -18,7 +18,7 @@ context: |
     `strong` = Gemini 4 Hydrogen (planning, drafting outgoing email, hard reasoning; swappable
     in `deploy/litellm.yaml`, e.g. to Claude Opus 5.5).
     Code refers to aliases only, never to provider model IDs.
-  - Mail (`add-email-core`, expanding in `add-email-index` / `add-email-owner-intake` / `add-email-trusted-delegation`):
+  - Mail (`add-email-core`, `add-email-index`, `add-email-owner-intake`, `add-email-trusted-delegation`):
     standard TLS-verified IMAP/SMTP behind one `mail.Provider` interface with pluggable auth.
     Primary provider for the owner is Migadu (`imap.migadu.com:993`, `smtp.migadu.com:465` / `587`),
     with separate `personal` (`you@<domain>`, dedicated IMAP identity `may_access_imap: true, may_send: false`
@@ -31,8 +31,8 @@ context: |
     OAuth 2.0. One Google OAuth app for the host; each user's refresh token stored per user,
     encrypted. Gmail users in `add-email` can reuse the same OAuth app and onboarding flow.
   - Storage: PostgreSQL (with pgvector available for later memory work).
-  - Tools are exposed to the agent through a Go tool registry; external tools (planned,
-    `add-mcp-servers`) may be MCP servers (official MCP Go SDK). Every tool declares a risk level.
+  - Tools are exposed to the agent through a Go tool registry; external tools are integrated as
+    MCP servers (official MCP Go SDK, reviewed in `config/mcp.yaml`). Every tool declares a risk level.
   - User interface: Telegram bot (long polling, no inbound ports). Remote admin via Tailscale.
 
   Constitution (non-negotiable principles every change must respect)
