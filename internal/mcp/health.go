@@ -37,8 +37,13 @@ type Supervisor struct {
 // Run supervises the server until ctx is cancelled.
 func (s *Supervisor) Run(ctx context.Context) {
 	failures := 0
+	startup := true
 	for {
-		if s.serve(ctx) {
+		reached, synced := s.serve(ctx, startup)
+		if synced {
+			startup = false
+		}
+		if reached {
 			failures = 0
 		}
 		if ctx.Err() != nil {
@@ -52,15 +57,15 @@ func (s *Supervisor) Run(ctx context.Context) {
 }
 
 // serve connects once and keeps the tools registered until the server stops answering or ctx is
-// cancelled. It reports whether the server was reached.
-func (s *Supervisor) serve(ctx context.Context) bool {
+// cancelled. It reports whether the server was reached and whether initial registration succeeded.
+func (s *Supervisor) serve(ctx context.Context, startup bool) (reached, synced bool) {
 	log := slog.With("server", s.Server.Name)
 	session, err := s.Dial(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.WarnContext(ctx, "mcp server unavailable", "error", err)
 		}
-		return false
+		return false, false
 	}
 	defer s.drop(session)
 
@@ -68,22 +73,24 @@ func (s *Supervisor) serve(ctx context.Context) bool {
 	if s.Users != nil {
 		conn = s.Users
 	}
-	names, err := s.Registrar.register(ctx, s.Server, session, conn, nil)
+	timeout := orDefault(s.Server.Timeout, defaultTimeout)
+	regCtx, cancelReg := context.WithTimeout(ctx, timeout)
+	active, err := s.Registrar.register(regCtx, s.Server, session, conn, nil, startup)
+	cancelReg()
 	// A closure, so that the tools registered by later refreshes are removed too.
-	defer func() { s.remove(names) }()
+	defer func() { s.removeMap(active) }()
 	if err != nil {
 		log.ErrorContext(ctx, "mcp server tools not registered", "error", err)
-		return false
+		return false, false
 	}
-	log.InfoContext(ctx, "mcp server connected", "tools", len(names))
+	log.InfoContext(ctx, "mcp server connected", "tools", len(active))
 
-	timeout := orDefault(s.Server.Timeout, defaultTimeout)
 	ticker := time.NewTicker(orDefault(s.Interval, defaultHealthInterval))
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return true
+			return true, true
 		case <-ticker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, timeout)
 			err := session.Ping(pingCtx)
@@ -92,37 +99,51 @@ func (s *Supervisor) serve(ctx context.Context) bool {
 				if ctx.Err() == nil {
 					log.WarnContext(ctx, "mcp server stopped answering; its tools are removed", "error", err)
 				}
-				return true
+				return true, true
 			}
-			// Re-check the pins, so an approval takes effect and a changed tool is disabled
-			// without waiting for a reconnect.
-			current := names
-			names, err = s.Registrar.register(ctx, s.Server, session, conn, current)
-			s.remove(without(current, names))
-			if added := without(names, current); len(added) > 0 {
+			// Re-check the pins, so an approval hot-reloads active tools and a revocation removes
+			// disabled tools without waiting for a reconnect.
+			prev := active
+			refreshCtx, cancelRefresh := context.WithTimeout(ctx, timeout)
+			next, err := s.Registrar.register(refreshCtx, s.Server, session, conn, prev, false)
+			cancelRefresh()
+			removed := withoutKeys(prev, next)
+			s.remove(removed)
+			if err == nil && len(removed) > 0 {
+				log.WarnContext(ctx, "mcp tools disabled", "tools", removed)
+			}
+			if added := withoutKeys(next, prev); len(added) > 0 {
 				log.InfoContext(ctx, "mcp tools enabled", "tools", added)
 			}
+			active = next
 			if err != nil {
 				log.ErrorContext(ctx, "mcp server tools not refreshed", "error", err)
-				return true
+				return true, true
 			}
 		}
 	}
 }
 
-// without returns the names in all that are not in keep.
-func without(all, keep []string) []string {
+// withoutKeys returns the sorted keys in all that are not in keep.
+func withoutKeys(all, keep map[string]registeredPin) []string {
 	var out []string
-	for _, name := range all {
-		if !slices.Contains(keep, name) {
+	for name := range all {
+		if _, ok := keep[name]; !ok {
 			out = append(out, name)
 		}
 	}
+	slices.Sort(out)
 	return out
 }
 
 func (s *Supervisor) remove(names []string) {
 	for _, name := range names {
+		s.Registrar.Registry.Unregister(name)
+	}
+}
+
+func (s *Supervisor) removeMap(active map[string]registeredPin) {
+	for name := range active {
 		s.Registrar.Registry.Unregister(name)
 	}
 }
