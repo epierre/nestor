@@ -309,13 +309,14 @@ docker compose -f deploy/docker-compose.yml logs nestor | grep '"request_id":"TH
 9. From an account not on the allowlist, message the bot. Nothing comes back, and the logs show
    `ignored message from unknown sender`.
 10. The logs show `mcp tool waiting for approval` for `get_time` and `convert_time`, and with
-    `ADMIN_USER_ID` set you get a Telegram message for each. Ask "what time is it in Tokyo?".
+    `ADMIN_USER_ID` set you get one batched Telegram summary listing both names. Ask "what time
+    is it in Tokyo?".
     The reply may well be right: every request carries the clock and your time zone, and the
     demo `current_time` tool answers too when enabled. Judge by the tool calls, not the reply:
     `SELECT started_at, tool_name, status FROM tool_calls ORDER BY started_at DESC LIMIT 5;`
     (in the [database shell](#querying-the-call-and-audit-tables)) shows no `timezone__` row.
-11. Approve both tools (see [MCP servers](#mcp-servers)). Within a minute the logs show
-    `mcp tools enabled` with both names. Ask again. The same query now shows a
+11. Review and approve both tools interactively (see [MCP servers](#mcp-servers)). Within a minute
+    the logs show `mcp tools enabled` with both names. Ask again. The same query now shows a
     `timezone__get_time` (or `timezone__convert_time`) row with status `executed`.
 12. `docker compose -f deploy/docker-compose.yml stop mcp-timezone`, then ask "what time is it?".
     Nestor still answers (from the clock in its prompt), and the logs show
@@ -326,18 +327,26 @@ docker compose -f deploy/docker-compose.yml logs nestor | grep '"request_id":"TH
 [`config/mcp.yaml`](config/mcp.yaml) lists the MCP servers Nestor connects to (`timezone`,
 `google-maps`, `google-contacts`, `google-calendar`, `google-docs`, `google-drive`, and
 `google-workspace-search`) and the risk of each tool it may use. Every tool stays disabled until
-you approve it, and is disabled again if its description or input schema changes. Health checks run
-on each server's `health_interval` (default 30s; `5m` for Google servers). Set `ADMIN_USER_ID` to
-your internal user ID (`SELECT id, display_name FROM users;`) to get a Telegram message when a tool
-waits for approval.
+you approve it after reviewing its description and schema; once approved, a tool remains active
+using its previously approved pin if its live definition changes until you re-approve or revoke it.
+Health checks run on each server's `health_interval` (default 30s; `5m` for Google servers). Set
+`ADMIN_USER_ID` to your internal user ID (`SELECT id, display_name FROM users;`) to receive one
+batched Telegram summary per server when tools await initial approval or change (plus a one-time
+startup resend for any unapproved or drifted pins).
 
 ```sh
-docker compose -f deploy/docker-compose.yml exec nestor /nestor mcp approve timezone get_time
-docker compose -f deploy/docker-compose.yml exec nestor /nestor mcp approve timezone convert_time
+# Inspect pin states (approved, drifted, unapproved)
+docker compose -f deploy/docker-compose.yml exec nestor /nestor mcp status
+
+# Review diffs and confirm [y/N] interactively for one or more tools on a server
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor mcp approve timezone get_time convert_time
+
+# Disable one or more approved tools (takes effect at the next health check or restart)
+docker compose -f deploy/docker-compose.yml exec nestor /nestor mcp revoke timezone convert_time
 ```
 
-An approved tool is offered within one health check. For Google Workspace setup, OAuth onboarding
-(`nestor credentials google-auth <user-id>`), and approving Workspace tools, see
+Approved updates hot-reload and revocations unregister at the next `health_interval` tick or
+daemon restart. For Google Workspace setup, OAuth onboarding (`nestor credentials google-auth <user-id>`), and approving Workspace tools, see
 [the Google MCP guide](docs/google_mcps.md) and [the Google OAuth guide](docs/google_oauth.md).
 For any other per-user credential, store each user's secret from stdin (never in shell history or
 logs):
