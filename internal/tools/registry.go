@@ -45,40 +45,68 @@ func NewRegistry() *Registry {
 // Register adds a tool to the registry. It validates and compiles the tool's schema.
 // It returns an error if a tool with the same name exists or if the schema is invalid.
 func (r *Registry) Register(t Tool) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	name := t.Name()
 	if name == "" {
 		return errors.New("tool name cannot be empty")
 	}
+	sch, err := compileToolSchema(name, t.Schema())
+	if err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	if _, exists := r.tools[name]; exists {
 		return fmt.Errorf("%w: %q", ErrAlreadyExists, name)
 	}
-
-	var sch *jsonschema.Schema
-	rawSchema := t.Schema()
-	if len(bytes.TrimSpace(rawSchema)) > 0 {
-		doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(rawSchema))
-		if err != nil {
-			return fmt.Errorf("invalid tool schema: %w", err)
-		}
-		c := jsonschema.NewCompiler()
-		url := fmt.Sprintf("schema://%s.json", name)
-		if err := c.AddResource(url, doc); err != nil {
-			return fmt.Errorf("add schema resource: %w", err)
-		}
-		compiled, err := c.Compile(url)
-		if err != nil {
-			return fmt.Errorf("compile tool schema: %w", err)
-		}
-		sch = compiled
-	}
-
 	r.tools[name] = t
 	r.schemas[name] = sch
 	r.order = append(r.order, name)
 	return nil
+}
+
+// Replace atomically replaces an already-registered tool and its compiled JSON schema in place,
+// preserving registration order. It returns ErrNotFound if no tool with t.Name() is registered.
+func (r *Registry) Replace(t Tool) error {
+	name := t.Name()
+	if name == "" {
+		return errors.New("tool name cannot be empty")
+	}
+	sch, err := compileToolSchema(name, t.Schema())
+	if err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, exists := r.tools[name]; !exists {
+		return fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	r.tools[name] = t
+	r.schemas[name] = sch
+	return nil
+}
+
+func compileToolSchema(name string, rawSchema json.RawMessage) (*jsonschema.Schema, error) {
+	if len(bytes.TrimSpace(rawSchema)) == 0 {
+		return nil, nil
+	}
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(rawSchema))
+	if err != nil {
+		return nil, fmt.Errorf("invalid tool schema: %w", err)
+	}
+	c := jsonschema.NewCompiler()
+	url := fmt.Sprintf("schema://%s.json", name)
+	if err := c.AddResource(url, doc); err != nil {
+		return nil, fmt.Errorf("add schema resource: %w", err)
+	}
+	compiled, err := c.Compile(url)
+	if err != nil {
+		return nil, fmt.Errorf("compile tool schema: %w", err)
+	}
+	return compiled, nil
 }
 
 // Lookup finds a tool by name, or returns ErrNotFound if unknown.
