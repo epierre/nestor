@@ -1201,6 +1201,167 @@ func TestApproveUnknownToolFails(t *testing.T) {
 	}
 }
 
+func TestApproveToolsCASAndAtomicity(t *testing.T) {
+	ctx := context.Background()
+	st := New(migrated(t))
+	record := func(server, tool, desc, hash string) {
+		t.Helper()
+		if _, err := st.RecordToolSeen(ctx, store.ToolPin{
+			Server: server, Tool: tool, Description: desc,
+			SchemaJSON: json.RawMessage(`{"type":"object"}`), Hash: hash,
+		}); err != nil {
+			t.Fatalf("RecordToolSeen %s/%s: %v", server, tool, err)
+		}
+	}
+
+	record("weather", "get_forecast", "Forecast v1", "hash-1")
+	record("weather", "get_tasks", "Tasks v1", "hash-t1")
+
+	approved, err := st.ApproveTools(ctx, "weather", []store.ToolPinApproval{
+		{Tool: "get_forecast", ExpectedSeenHash: "hash-1"},
+		{Tool: "get_tasks", ExpectedSeenHash: "hash-t1"},
+	})
+	if err != nil {
+		t.Fatalf("ApproveTools initial: %v", err)
+	}
+	if len(approved) != 2 || approved[0].Hash != "hash-1" || approved[1].Hash != "hash-t1" {
+		t.Fatalf("ApproveTools = %+v, want hash-1 and hash-t1", approved)
+	}
+
+	// Both tools change; passing stale hash on one must fail with ErrToolPinChanged and roll back all.
+	record("weather", "get_forecast", "Forecast v2", "hash-2")
+	record("weather", "get_tasks", "Tasks v2", "hash-t2")
+
+	_, err = st.ApproveTools(ctx, "weather", []store.ToolPinApproval{
+		{Tool: "get_tasks", ExpectedSeenHash: "hash-t2"},
+		{Tool: "get_forecast", ExpectedSeenHash: "hash-1"},
+	})
+	if !errors.Is(err, store.ErrToolPinChanged) {
+		t.Fatalf("ApproveTools CAS mismatch err = %v, want ErrToolPinChanged", err)
+	}
+	tasksState, err := st.GetToolPin(ctx, "weather", "get_tasks")
+	if err != nil {
+		t.Fatalf("GetToolPin get_tasks: %v", err)
+	}
+	if tasksState.Approved == nil || tasksState.Approved.Hash != "hash-t1" {
+		t.Errorf("get_tasks changed despite rollback: %+v", tasksState.Approved)
+	}
+
+	// Missing tool in batch must fail with ErrToolPinNotFound and roll back all.
+	_, err = st.ApproveTools(ctx, "weather", []store.ToolPinApproval{
+		{Tool: "get_tasks", ExpectedSeenHash: "hash-t2"},
+		{Tool: "nope", ExpectedSeenHash: "hash-x"},
+	})
+	if !errors.Is(err, store.ErrToolPinNotFound) {
+		t.Fatalf("ApproveTools missing tool err = %v, want ErrToolPinNotFound", err)
+	}
+	tasksState, err = st.GetToolPin(ctx, "weather", "get_tasks")
+	if err != nil {
+		t.Fatalf("GetToolPin get_tasks after rollback: %v", err)
+	}
+	if tasksState.Approved == nil || tasksState.Approved.Hash != "hash-t1" {
+		t.Errorf("get_tasks changed after ErrToolPinNotFound rollback: %+v", tasksState.Approved)
+	}
+}
+
+func TestRevokeToolsAndListToolPins(t *testing.T) {
+	ctx := context.Background()
+	st := New(migrated(t))
+	record := func(server, tool, desc, hash string) {
+		t.Helper()
+		if _, err := st.RecordToolSeen(ctx, store.ToolPin{
+			Server: server, Tool: tool, Description: desc,
+			SchemaJSON: json.RawMessage(`{"type":"object"}`), Hash: hash,
+		}); err != nil {
+			t.Fatalf("RecordToolSeen %s/%s: %v", server, tool, err)
+		}
+	}
+
+	record("zeta", "t1", "Zeta tool", "hash-z1")
+	record("weather", "get_tasks", "Tasks v1", "hash-t1")
+	record("weather", "get_forecast", "Forecast v1", "hash-1")
+	if _, err := st.ApproveTools(ctx, "weather", []store.ToolPinApproval{{Tool: "get_forecast", ExpectedSeenHash: "hash-1"}}); err != nil {
+		t.Fatalf("ApproveTools weather: %v", err)
+	}
+	if _, err := st.ApproveTools(ctx, "zeta", []store.ToolPinApproval{{Tool: "t1", ExpectedSeenHash: "hash-z1"}}); err != nil {
+		t.Fatalf("ApproveTools zeta: %v", err)
+	}
+
+	allPins, err := st.ListToolPins(ctx, "")
+	if err != nil {
+		t.Fatalf("ListToolPins all: %v", err)
+	}
+	if len(allPins) != 3 ||
+		allPins[0].Seen.Server != "weather" || allPins[0].Seen.Tool != "get_forecast" ||
+		allPins[1].Seen.Server != "weather" || allPins[1].Seen.Tool != "get_tasks" ||
+		allPins[2].Seen.Server != "zeta" || allPins[2].Seen.Tool != "t1" {
+		t.Fatalf("ListToolPins ordering = %+v", allPins)
+	}
+
+	weatherPins, err := st.ListToolPins(ctx, "weather")
+	if err != nil {
+		t.Fatalf("ListToolPins weather: %v", err)
+	}
+	if len(weatherPins) != 2 || weatherPins[0].Seen.Tool != "get_forecast" || weatherPins[1].Seen.Tool != "get_tasks" {
+		t.Fatalf("ListToolPins weather = %+v", weatherPins)
+	}
+
+	pin, err := st.GetToolPin(ctx, "weather", "get_forecast")
+	if err != nil {
+		t.Fatalf("GetToolPin: %v", err)
+	}
+	if pin.Approved == nil || pin.Approved.Hash != "hash-1" || pin.SeenAt.IsZero() {
+		t.Fatalf("GetToolPin = %+v, want approved hash-1 and non-zero SeenAt", pin)
+	}
+	if _, err := st.GetToolPin(ctx, "weather", "missing"); !errors.Is(err, store.ErrToolPinNotFound) {
+		t.Errorf("GetToolPin missing err = %v, want ErrToolPinNotFound", err)
+	}
+
+	// Revoke one approved tool and one already-unapproved tool; seen_* stays intact.
+	revoked, err := st.RevokeTools(ctx, "weather", []string{"get_forecast", "get_tasks"})
+	if err != nil {
+		t.Fatalf("RevokeTools: %v", err)
+	}
+	if !reflect.DeepEqual(revoked, []bool{true, false}) {
+		t.Errorf("RevokeTools results = %v, want [true false]", revoked)
+	}
+
+	afterRevoke, err := st.GetToolPin(ctx, "weather", "get_forecast")
+	if err != nil {
+		t.Fatalf("GetToolPin after revoke: %v", err)
+	}
+	if afterRevoke.Approved != nil || afterRevoke.Seen.Hash != "hash-1" || afterRevoke.SeenAt.IsZero() {
+		t.Errorf("after revoke = %+v, want Approved=nil and Seen preserved", afterRevoke)
+	}
+
+	// Subsequent RecordToolSeen with same hash must not mark NewlySeen or re-approve.
+	seenState, err := st.RecordToolSeen(ctx, store.ToolPin{
+		Server: "weather", Tool: "get_forecast", Description: "Forecast v1",
+		SchemaJSON: json.RawMessage(`{"type":"object"}`), Hash: "hash-1",
+	})
+	if err != nil {
+		t.Fatalf("RecordToolSeen after revoke: %v", err)
+	}
+	if seenState.NewlySeen || seenState.Approved != nil {
+		t.Errorf("RecordToolSeen after revoke = %+v, want NewlySeen=false and Approved=nil", seenState)
+	}
+
+	// Re-approve, then test rollback when an unknown tool is part of RevokeTools.
+	if _, err := st.ApproveTools(ctx, "weather", []store.ToolPinApproval{{Tool: "get_forecast", ExpectedSeenHash: "hash-1"}}); err != nil {
+		t.Fatalf("re-approve: %v", err)
+	}
+	if _, err := st.RevokeTools(ctx, "weather", []string{"get_forecast", "nope"}); !errors.Is(err, store.ErrToolPinNotFound) {
+		t.Fatalf("RevokeTools unknown tool err = %v, want ErrToolPinNotFound", err)
+	}
+	stillApproved, err := st.GetToolPin(ctx, "weather", "get_forecast")
+	if err != nil {
+		t.Fatalf("GetToolPin after failed revoke: %v", err)
+	}
+	if stillApproved.Approved == nil || stillApproved.Approved.Hash != "hash-1" {
+		t.Errorf("get_forecast revoked despite rollback: %+v", stillApproved.Approved)
+	}
+}
+
 func TestExternalIdentity(t *testing.T) {
 	st, _, a, _, ctxA, _ := twoScoped(t)
 

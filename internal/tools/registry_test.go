@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/epierre/nestor/internal/model"
@@ -328,4 +329,150 @@ func TestValidateStrictJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRegistryReplace(t *testing.T) {
+	t.Run("replaces tool and schema atomically preserving order", func(t *testing.T) {
+		r := tools.NewRegistry()
+		first := &dummyTool{
+			name:        "first",
+			description: "first tool",
+			schema:      json.RawMessage(`{"type":"object"}`),
+			risk:        tools.RiskRead,
+		}
+		v1 := &dummyTool{
+			name:        "weather__get_forecast",
+			description: "Forecast v1",
+			schema:      json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}}}`),
+			risk:        tools.RiskRead,
+		}
+		third := &dummyTool{
+			name:        "third",
+			description: "third tool",
+			schema:      json.RawMessage(`{"type":"object"}`),
+			risk:        tools.RiskRead,
+		}
+		for _, tl := range []tools.Tool{first, v1, third} {
+			if err := r.Register(tl); err != nil {
+				t.Fatalf("Register %s: %v", tl.Name(), err)
+			}
+		}
+
+		v2 := &dummyTool{
+			name:        "weather__get_forecast",
+			description: "Forecast v2",
+			schema:      json.RawMessage(`{"type":"object","properties":{"location":{"type":"string"}},"required":["location"]}`),
+			risk:        tools.RiskRead,
+		}
+		if err := r.Replace(v2); err != nil {
+			t.Fatalf("Replace: %v", err)
+		}
+
+		got, err := r.Lookup("weather__get_forecast")
+		if err != nil {
+			t.Fatalf("Lookup: %v", err)
+		}
+		if got.Description() != "Forecast v2" {
+			t.Errorf("Description = %q, want %q", got.Description(), "Forecast v2")
+		}
+		listed := r.Tools()
+		if len(listed) != 3 || listed[0].Name != "first" || listed[1].Name != "weather__get_forecast" || listed[2].Name != "third" {
+			t.Errorf("Tools order/content changed: %+v", listed)
+		}
+		if listed[1].Description != "Forecast v2" {
+			t.Errorf("Tools()[1].Description = %q, want %q", listed[1].Description, "Forecast v2")
+		}
+		if err := r.Validate("weather__get_forecast", json.RawMessage(`{}`)); !errors.Is(err, tools.ErrValidation) {
+			t.Errorf("Validate({}) = %v, want ErrValidation for new required field", err)
+		}
+		if err := r.Validate("weather__get_forecast", json.RawMessage(`{"location":"Zurich"}`)); err != nil {
+			t.Errorf("Validate valid v2 args: %v", err)
+		}
+	})
+
+	t.Run("unknown tool returns ErrNotFound without inserting", func(t *testing.T) {
+		r := tools.NewRegistry()
+		err := r.Replace(&dummyTool{name: "missing", description: "x", schema: json.RawMessage(`{"type":"object"}`)})
+		if !errors.Is(err, tools.ErrNotFound) {
+			t.Fatalf("Replace err = %v, want ErrNotFound", err)
+		}
+		if _, err := r.Lookup("missing"); !errors.Is(err, tools.ErrNotFound) {
+			t.Errorf("missing tool was inserted: %v", err)
+		}
+	})
+
+	t.Run("empty name or invalid schema keeps previous tool unchanged", func(t *testing.T) {
+		r := tools.NewRegistry()
+		orig := &dummyTool{
+			name:        "weather__get_forecast",
+			description: "original",
+			schema:      json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`),
+		}
+		if err := r.Register(orig); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+
+		if err := r.Replace(&dummyTool{name: "", description: "bad"}); err == nil {
+			t.Error("expected error for empty tool name")
+		}
+		if err := r.Replace(&dummyTool{name: "weather__get_forecast", description: "broken", schema: json.RawMessage(`{invalid`)}); err == nil {
+			t.Error("expected error for invalid schema")
+		}
+
+		got, err := r.Lookup("weather__get_forecast")
+		if err != nil {
+			t.Fatalf("Lookup: %v", err)
+		}
+		if got.Description() != "original" {
+			t.Errorf("Description = %q, want original", got.Description())
+		}
+		if err := r.Validate("weather__get_forecast", json.RawMessage(`{}`)); !errors.Is(err, tools.ErrValidation) {
+			t.Errorf("original schema lost after failed Replace: %v", err)
+		}
+	})
+
+	t.Run("concurrent readers never observe ErrNotFound during Replace", func(t *testing.T) {
+		r := tools.NewRegistry()
+		schema := json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}}}`)
+		if err := r.Register(&dummyTool{name: "weather__get_forecast", description: "v0", schema: schema}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 8)
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 200; i++ {
+					if _, err := r.Lookup("weather__get_forecast"); err != nil {
+						errs <- err
+						return
+					}
+					if err := r.Validate("weather__get_forecast", json.RawMessage(`{"city":"Paris"}`)); err != nil {
+						errs <- err
+						return
+					}
+					if len(r.Tools()) != 1 {
+						errs <- errors.New("Tools() count != 1")
+						return
+					}
+				}
+			}()
+		}
+		for i := 1; i <= 200; i++ {
+			desc := "v1"
+			if i%2 == 0 {
+				desc = "v2"
+			}
+			if err := r.Replace(&dummyTool{name: "weather__get_forecast", description: desc, schema: schema}); err != nil {
+				t.Fatalf("Replace #%d: %v", i, err)
+			}
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Errorf("concurrent reader error: %v", err)
+		}
+	})
 }

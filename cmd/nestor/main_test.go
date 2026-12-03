@@ -515,12 +515,12 @@ func TestAdminSubcommandsRunWithoutSystemPromptFile(t *testing.T) {
 
 	t.Run("mcp", func(t *testing.T) {
 		var out bytes.Buffer
-		err := runMCP(context.Background(), []string{"approve", "srv", "tool"}, getenv, &out)
+		err := runMCP(context.Background(), []string{"approve", "srv", "tool"}, getenv, strings.NewReader(""), &out)
 		if err == nil || strings.Contains(err.Error(), "SYSTEM_PROMPT_FILE") {
 			t.Fatalf("runMCP error = %v, should not require SYSTEM_PROMPT_FILE", err)
 		}
 		if !strings.Contains(err.Error(), "open store") {
-			t.Errorf("runMCP error = %v, want open store error after config.Load", err)
+			t.Errorf("runMCP error = %v, want open store error", err)
 		}
 	})
 
@@ -894,5 +894,33 @@ func TestMailToolsEndToEndWithAgentAndApproval(t *testing.T) {
 	decided, err := gate.Decide(user1Ctx, 1, card.ID, approval.Approve)
 	if err != nil || decided.State != store.PendingExecuted || len(prov.SendCalls()) != 1 {
 		t.Fatalf("user 1 Decide = (%+v, %v) sends=%d", decided, err, len(prov.SendCalls()))
+	}
+}
+
+func TestMCPCLIUsesDatabaseURLWithoutBotEnv(t *testing.T) {
+	err := runMCP(context.Background(), []string{"status"}, func(string) string { return "" }, strings.NewReader(""), &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("missing DATABASE_URL err = %v, want DATABASE_URL error without bot/LLM env check", err)
+	}
+
+	err = runMCP(context.Background(), []string{"unknown"}, func(string) string { return "" }, strings.NewReader(""), &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "usage") {
+		t.Fatalf("invalid subcommand err = %v, want usage error before env check", err)
+	}
+
+	err = runMCP(
+		context.Background(),
+		[]string{"approve", "weather", "get_forecast"},
+		func(k string) string {
+			if k == "DATABASE_URL" {
+				return "postgres://nestor@127.0.0.1:1/nestor"
+			}
+			return ""
+		},
+		strings.NewReader(""),
+		&bytes.Buffer{},
+	)
+	if err == nil || !strings.Contains(err.Error(), "open store") {
+		t.Fatalf("with DATABASE_URL only err = %v, want open store failure (not bot/LLM config error)", err)
 	}
 }

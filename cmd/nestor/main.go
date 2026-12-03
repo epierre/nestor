@@ -49,7 +49,8 @@ func main() {
 	case len(os.Args) > 1 && os.Args[1] == "db":
 		err = runDB(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout)
 	case len(os.Args) > 1 && os.Args[1] == "mcp":
-		err = runMCP(context.Background(), os.Args[2:], os.Getenv, os.Stdout)
+		slog.SetDefault(slog.New(obs.NewHandler(slog.NewJSONHandler(os.Stderr, nil))))
+		err = runMCP(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout)
 	case len(os.Args) > 1 && os.Args[1] == "skills":
 		err = skillsCommand(skillsDir, os.Args[2:], os.Stdout)
 	default:

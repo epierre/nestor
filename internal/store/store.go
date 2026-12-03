@@ -210,8 +210,12 @@ var ErrReminderNotFound = errors.New("reminder not found")
 // ErrCredentialNotFound is returned when user has no stored credential under that key.
 var ErrCredentialNotFound = errors.New("credential not found")
 
-// ErrToolPinNotFound is returned when approving a tool that has never been seen on connect.
+// ErrToolPinNotFound is returned when approving, inspecting, or revoking a tool that has never
+// been seen on connect.
 var ErrToolPinNotFound = errors.New("tool pin not found")
+
+// ErrToolPinChanged is returned when a tool's seen version changes between review and approval.
+var ErrToolPinChanged = errors.New("tool pin changed while awaiting confirmation")
 
 // ErrPersonNotFound is returned when a person does not exist or belongs to another user. The two
 // are not told apart.
@@ -235,7 +239,14 @@ var ErrMailAccountNotFound = errors.New("mail account not found")
 type ToolPinState struct {
 	Approved  *ToolPin
 	Seen      ToolPin
+	SeenAt    time.Time
 	NewlySeen bool
+}
+
+// ToolPinApproval binds a batch approval entry for Tool to the exact seen hash reviewed.
+type ToolPinApproval struct {
+	Tool             string
+	ExpectedSeenHash string
 }
 
 // ToolPin is one version of an MCP tool's description and input schema. It is host-wide
