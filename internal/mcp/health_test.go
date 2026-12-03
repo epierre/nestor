@@ -273,9 +273,9 @@ func TestReApprovalHotReloadsActiveTool(t *testing.T) {
 	if err := reg.Validate("weather__get_forecast", json.RawMessage(`{"location":"Bern"}`)); err != nil {
 		t.Errorf("Validate valid S2 args err = %v", err)
 	}
-	if !strings.Contains(logs.String(), "mcp tool pin updated") {
-		t.Errorf("expected hot-reload log 'mcp tool pin updated', got: %s", logs.String())
-	}
+	waitFor(t, "hot-reload log 'mcp tool pin updated'", func() bool {
+		return strings.Contains(logs.String(), "mcp tool pin updated")
+	})
 	mu.Lock()
 	calls := dialCalls
 	mu.Unlock()
@@ -308,9 +308,9 @@ func TestRevokeRemovesToolOnNextHealthCheck(t *testing.T) {
 	if !registered(reg, "weather__get_tasks") {
 		t.Error("non-revoked tool removed alongside revoked tool")
 	}
-	if !strings.Contains(logs.String(), "mcp tools disabled") {
-		t.Errorf("expected 'mcp tools disabled' log on revoke, got: %s", logs.String())
-	}
+	waitFor(t, "'mcp tools disabled' log on revoke", func() bool {
+		return strings.Contains(logs.String(), "mcp tools disabled")
+	})
 
 	// Wait a couple ticks and simulate a mid-run disconnect/reconnect: zero new Telegram alerts.
 	time.Sleep(40 * time.Millisecond)
