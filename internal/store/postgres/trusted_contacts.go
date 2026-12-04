@@ -242,7 +242,7 @@ func (s *Store) ListOpenTrustedIntakeTasks(ctx context.Context, user identity.Us
 		limit = 5
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, user_id, title, due_day, created_at, done_at
+		SELECT `+taskColumns+`
 		FROM tasks
 		WHERE user_id = $1 AND done_at IS NULL AND title LIKE $2
 		ORDER BY id DESC
@@ -255,13 +255,9 @@ func (s *Store) ListOpenTrustedIntakeTasks(ctx context.Context, user identity.Us
 	defer rows.Close()
 	var out []store.Task
 	for rows.Next() {
-		var t store.Task
-		var dueDay *string
-		if err := rows.Scan(&t.ID, &t.UserID, &t.Title, &dueDay, &t.CreatedAt, &t.DoneAt); err != nil {
+		t, err := scanTask(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan trusted intake task: %w", err)
-		}
-		if dueDay != nil {
-			t.DueDate = *dueDay
 		}
 		out = append(out, t)
 	}

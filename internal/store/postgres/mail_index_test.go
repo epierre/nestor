@@ -388,6 +388,7 @@ func TestMailIndexerRoleLeastPrivilege(t *testing.T) {
 	deniedTables := []string{
 		"user_credentials", "users", "user_identities", "mail_accounts", "mail_send_log",
 		"conversations", "messages", "pending_actions", "tool_calls", "tasks", "reminders", "people",
+		"briefing_schedules", "briefing_runs", "briefing_mail_cursors",
 	}
 	for _, tbl := range deniedTables {
 		_, err := rolePool.Exec(ctx, fmt.Sprintf(`SELECT 1 FROM %s LIMIT 1`, tbl))

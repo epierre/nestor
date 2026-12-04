@@ -568,7 +568,11 @@ func (a *Agent) prompt(user identity.UserID, history []store.Message, convStarte
 
 func (a *Agent) appendTrustedIntakeContext(ctx context.Context, user identity.UserID, messages []model.Message) []model.Message {
 	intakeTasks, err := a.store.ListOpenTrustedIntakeTasks(ctx, user, 5)
-	if err != nil || len(intakeTasks) == 0 {
+	if err != nil {
+		slog.WarnContext(ctx, "list open trusted intake tasks", "user_id", user, "err", err)
+		return messages
+	}
+	if len(intakeTasks) == 0 {
 		return messages
 	}
 	var b strings.Builder

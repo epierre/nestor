@@ -143,6 +143,9 @@ type FakeStore struct {
 	emailInboxEvents      []store.EmailInboxEvent
 	trustedContacts       map[trustedContactKey]store.TrustedEmailContact
 	trustedContactSendLog []trustedSendEntry
+	briefingSchedules     map[briefingScheduleKey]store.BriefingSchedule
+	briefingRuns          []store.BriefingRun
+	briefingMailCursors   map[mailAccountKey]store.BriefingMailCursor
 	nextAttID             int64
 	credentials           map[credentialKey]store.Credential
 	identities            map[identityKey]identity.UserID

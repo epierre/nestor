@@ -273,6 +273,73 @@ func TestUnscopedCallReturnsError(t *testing.T) {
 				_, err := st.ListOpenTrustedIntakeTasks(ctx, user, 5)
 				return err
 			}},
+			{"UpsertBriefingSchedule", func(ctx context.Context) error {
+				_, err := st.UpsertBriefingSchedule(ctx, user, store.BriefingSchedule{Kind: store.BriefingKindMorning, TimeOfDay: "08:00"})
+				return err
+			}},
+			{"GetBriefingSchedule", func(ctx context.Context) error {
+				_, err := st.GetBriefingSchedule(ctx, user, store.BriefingKindMorning)
+				return err
+			}},
+			{"ListBriefingSchedules", func(ctx context.Context) error {
+				_, err := st.ListBriefingSchedules(ctx, user)
+				return err
+			}},
+			{"EnqueueScheduledBriefingRun", func(ctx context.Context) error {
+				_, _, err := st.EnqueueScheduledBriefingRun(ctx, user, nil, store.BriefingKindMorning, nil)
+				return err
+			}},
+			{"EnqueueManualBriefingRun", func(ctx context.Context) error {
+				_, err := st.EnqueueManualBriefingRun(ctx, user, store.BriefingKindMorning)
+				return err
+			}},
+			{"ClaimNextBriefingRun", func(ctx context.Context) error {
+				_, _, err := st.ClaimNextBriefingRun(ctx, user, now, now)
+				return err
+			}},
+			{"MarkBriefingRunGenerated", func(ctx context.Context) error {
+				return st.MarkBriefingRunGenerated(ctx, user, 1, store.BriefingRun{RenderedText: "hi"})
+			}},
+			{"MarkBriefingRunDelivered", func(ctx context.Context) error {
+				return st.MarkBriefingRunDelivered(ctx, user, 1, nil, now)
+			}},
+			{"RequeueBriefingRun", func(ctx context.Context) error {
+				return st.RequeueBriefingRun(ctx, user, 1, store.BriefingStatusRetrying, now, "model", "timeout")
+			}},
+			{"FailBriefingRun", func(ctx context.Context) error {
+				return st.FailBriefingRun(ctx, user, 1, "model", "permanent")
+			}},
+			{"CancelPendingBriefingRetries", func(ctx context.Context) error {
+				_, err := st.CancelPendingBriefingRetries(ctx, user, store.BriefingKindMorning)
+				return err
+			}},
+			{"ListUnnotifiedFailedBriefingRuns", func(ctx context.Context) error {
+				_, err := st.ListUnnotifiedFailedBriefingRuns(ctx, user, now)
+				return err
+			}},
+			{"MarkBriefingFailureNoticed", func(ctx context.Context) error {
+				return st.MarkBriefingFailureNoticed(ctx, user, 1, now)
+			}},
+			{"LatestBriefingRun", func(ctx context.Context) error {
+				_, err := st.LatestBriefingRun(ctx, user, store.BriefingKindMorning)
+				return err
+			}},
+			{"GetBriefingMailCursor", func(ctx context.Context) error {
+				_, err := st.GetBriefingMailCursor(ctx, user, "primary")
+				return err
+			}},
+			{"ListBriefingMailCursors", func(ctx context.Context) error {
+				_, err := st.ListBriefingMailCursors(ctx, user)
+				return err
+			}},
+			{"UpsertBriefingMailCursor", func(ctx context.Context) error {
+				_, err := st.UpsertBriefingMailCursor(ctx, user, store.BriefingMailCursor{Account: "primary", LastScheduledAt: now})
+				return err
+			}},
+			{"GetIndexedEmailsByUIDs", func(ctx context.Context) error {
+				_, err := st.GetIndexedEmailsByUIDs(ctx, user, "primary", "INBOX", 1, []uint32{1})
+				return err
+			}},
 		}
 	}
 

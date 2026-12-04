@@ -105,6 +105,7 @@ func (s *FakeStore) DeleteMailAccount(ctx context.Context, user identity.UserID,
 		return store.ErrMailAccountNotFound
 	}
 	delete(s.mailAccounts, key)
+	delete(s.briefingMailCursors, key)
 	delete(s.credentials, credentialKey{user: user, key: "mail_imap_" + account})
 	delete(s.credentials, credentialKey{user: user, key: "mail_smtp_" + account})
 	s.mailSendLog = slices.DeleteFunc(s.mailSendLog, func(e mailSendEntry) bool {
