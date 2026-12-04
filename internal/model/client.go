@@ -65,22 +65,26 @@ func (c *Client) Complete(ctx context.Context, req CompletionRequest) (Completio
 		return CompletionResponse{}, fmt.Errorf("encode request: %w", err)
 	}
 
-	resp, attempt, err := c.attempt(ctx, body)
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = c.timeout
+	}
+	resp, attempt, err := c.attempt(ctx, body, timeout)
 	attempts := []Attempt{attempt}
 	if isServerError(err) {
 		if waitErr := wait(ctx, c.backoff); waitErr != nil {
 			return CompletionResponse{Attempts: attempts}, fmt.Errorf("wait to retry: %w", waitErr)
 		}
-		resp, attempt, err = c.attempt(ctx, body)
+		resp, attempt, err = c.attempt(ctx, body, timeout)
 		attempts = append(attempts, attempt)
 	}
 	resp.Attempts = attempts
 	return resp, err
 }
 
-func (c *Client) attempt(ctx context.Context, body []byte) (CompletionResponse, Attempt, error) {
+func (c *Client) attempt(ctx context.Context, body []byte, timeout time.Duration) (CompletionResponse, Attempt, error) {
 	start := time.Now()
-	resp, raw, err := c.send(ctx, body)
+	resp, raw, err := c.send(ctx, body, timeout)
 	return resp, Attempt{
 		StartedAt: start,
 		Latency:   time.Since(start),
@@ -92,8 +96,8 @@ func (c *Client) attempt(ctx context.Context, body []byte) (CompletionResponse, 
 
 // send makes one request and returns the parsed response and the raw response body. The body is
 // returned even on failure, so that the call log shows why the endpoint refused a request.
-func (c *Client) send(ctx context.Context, body []byte) (CompletionResponse, []byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+func (c *Client) send(ctx context.Context, body []byte, timeout time.Duration) (CompletionResponse, []byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(body))

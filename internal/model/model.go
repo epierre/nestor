@@ -44,7 +44,8 @@ type CompletionRequest struct {
 	Model     string
 	Messages  []Message
 	Tools     []Tool
-	MaxTokens int // 0 means the provider default
+	MaxTokens int           // 0 means the provider default
+	Timeout   time.Duration // 0 means the client's default timeout
 }
 
 // Usage reports what a call consumed. CostUSD is nil when the proxy reports no cost.

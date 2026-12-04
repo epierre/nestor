@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/epierre/nestor/internal/approval"
@@ -53,6 +54,34 @@ type CardSender interface {
 	SendApprovalCard(ctx context.Context, action store.PendingAction) error
 }
 
+// ConversationLocker serializes active Telegram conversation updates per user so interactive
+// turns and proactive briefing commits never interleave messages.
+type ConversationLocker struct {
+	mu    sync.Mutex
+	locks map[identity.UserID]*sync.Mutex
+}
+
+// NewConversationLocker returns an empty per-user ConversationLocker.
+func NewConversationLocker() *ConversationLocker {
+	return &ConversationLocker{locks: make(map[identity.UserID]*sync.Mutex)}
+}
+
+// Lock acquires the per-user mutex for user and returns an unlock function.
+func (l *ConversationLocker) Lock(user identity.UserID) func() {
+	l.mu.Lock()
+	if l.locks == nil {
+		l.locks = make(map[identity.UserID]*sync.Mutex)
+	}
+	um, ok := l.locks[user]
+	if !ok {
+		um = &sync.Mutex{}
+		l.locks[user] = um
+	}
+	l.mu.Unlock()
+	um.Lock()
+	return um.Unlock
+}
+
 // Options configures an Agent.
 type Options struct {
 	Model         string // proxy alias
@@ -76,6 +105,9 @@ type Options struct {
 	// Now returns the current time for prompt timestamps and card/proposal checks. Without it,
 	// time.Now is used.
 	Now func() time.Time
+	// ConversationLock serializes active Telegram conversation updates per user when shared with
+	// proactive briefings. Nil disables locking.
+	ConversationLock *ConversationLocker
 }
 
 // Agent runs the conversation loop for one message at a time.
@@ -102,6 +134,10 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 	user, err := identity.UserFrom(ctx)
 	if err != nil {
 		return "", fmt.Errorf("handle message: %w", err)
+	}
+	if a.opts.ConversationLock != nil {
+		unlock := a.opts.ConversationLock.Lock(user)
+		defer unlock()
 	}
 	if strings.TrimSpace(text) == commandNew {
 		if err := a.store.CloseConversation(ctx, user); err != nil {
