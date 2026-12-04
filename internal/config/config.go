@@ -15,14 +15,16 @@ import (
 )
 
 const (
-	defaultLLMModel              = "cheap"
-	defaultWebSearchModel        = "web-search"
-	defaultHistoryLimit          = 30
-	defaultMaxLoopIterations     = 8
-	defaultApprovalTTL           = 24 * time.Hour
-	defaultTimezone              = "Europe/Zurich"
-	defaultApprovalStaleAfter    = 5 * time.Minute
-	defaultMailIntakeSweepPeriod = 30 * time.Second
+	defaultLLMModel                 = "cheap"
+	defaultWebSearchModel           = "web-search"
+	defaultHistoryLimit             = 30
+	defaultMaxLoopIterations        = 8
+	defaultApprovalTTL              = 24 * time.Hour
+	defaultTimezone                 = "Europe/Zurich"
+	defaultApprovalStaleAfter       = 5 * time.Minute
+	defaultMailIntakeSweepPeriod    = 30 * time.Second
+	defaultBriefingSynthesisTimeout = 60 * time.Second
+	defaultBriefingTickInterval     = 30 * time.Second
 )
 
 // TelegramUser is one entry of the ALLOWED_TELEGRAM_USERS allowlist.
@@ -71,6 +73,16 @@ type Config struct {
 	SystemPromptPath string
 	// MailIntakeSweepInterval is the fallback sweep period for email_inbox_events (default 30s).
 	MailIntakeSweepInterval time.Duration
+	// BriefingsDir is the directory containing reviewed morning.md and afternoon.md prompts
+	// (BRIEFINGS_DIR). Empty disables the briefing scheduler; CLI subcommands never read it.
+	BriefingsDir string
+	// BriefingModel is the LiteLLM alias used for briefing synthesis (BRIEFING_MODEL).
+	// Defaults to LLMModel when unset.
+	BriefingModel string
+	// BriefingSynthesisTimeout is the per-request timeout for briefing synthesis (default 60s).
+	BriefingSynthesisTimeout time.Duration
+	// BriefingTickInterval is the scheduler evaluation interval for proactive briefings (default 30s).
+	BriefingTickInterval time.Duration
 }
 
 // Load reads the configuration through getenv and reports every invalid or missing variable at
@@ -122,21 +134,28 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		TelegramBotToken:        required("TELEGRAM_BOT_TOKEN"),
-		DatabaseURL:             required("DATABASE_URL"),
-		LLMBaseURL:              required("LLM_BASE_URL"),
-		LLMAPIKey:               required("LLM_API_KEY"),
-		LLMModel:                get("LLM_MODEL"),
-		WebSearchModel:          get("WEB_SEARCH_MODEL"),
-		HistoryLimit:            positiveInt("HISTORY_LIMIT", defaultHistoryLimit),
-		MaxLoopIterations:       positiveInt("MAX_LOOP_ITERATIONS", defaultMaxLoopIterations),
-		EnableDemoTools:         boolean("ENABLE_DEMO_TOOLS", false),
-		ApprovalTTL:             duration("APPROVAL_TTL", defaultApprovalTTL),
-		ApprovalStaleAfter:      duration("APPROVAL_STALE_AFTER", defaultApprovalStaleAfter),
-		MailIntakeSweepInterval: duration("MAIL_INTAKE_SWEEP_INTERVAL", defaultMailIntakeSweepPeriod),
+		TelegramBotToken:         required("TELEGRAM_BOT_TOKEN"),
+		DatabaseURL:              required("DATABASE_URL"),
+		LLMBaseURL:               required("LLM_BASE_URL"),
+		LLMAPIKey:                required("LLM_API_KEY"),
+		LLMModel:                 get("LLM_MODEL"),
+		WebSearchModel:           get("WEB_SEARCH_MODEL"),
+		HistoryLimit:             positiveInt("HISTORY_LIMIT", defaultHistoryLimit),
+		MaxLoopIterations:        positiveInt("MAX_LOOP_ITERATIONS", defaultMaxLoopIterations),
+		EnableDemoTools:          boolean("ENABLE_DEMO_TOOLS", false),
+		ApprovalTTL:              duration("APPROVAL_TTL", defaultApprovalTTL),
+		ApprovalStaleAfter:       duration("APPROVAL_STALE_AFTER", defaultApprovalStaleAfter),
+		MailIntakeSweepInterval:  duration("MAIL_INTAKE_SWEEP_INTERVAL", defaultMailIntakeSweepPeriod),
+		BriefingsDir:             get("BRIEFINGS_DIR"),
+		BriefingModel:            get("BRIEFING_MODEL"),
+		BriefingSynthesisTimeout: duration("BRIEFING_SYNTHESIS_TIMEOUT", defaultBriefingSynthesisTimeout),
+		BriefingTickInterval:     duration("BRIEFING_TICK_INTERVAL", defaultBriefingTickInterval),
 	}
 	if cfg.LLMModel == "" {
 		cfg.LLMModel = defaultLLMModel
+	}
+	if cfg.BriefingModel == "" {
+		cfg.BriefingModel = cfg.LLMModel
 	}
 	if cfg.WebSearchModel == "" {
 		cfg.WebSearchModel = defaultWebSearchModel
