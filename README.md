@@ -17,10 +17,10 @@ hosted and evaluated matters as much as the end result.
 > tags, and notes, full 4-slice email (IMAP/SMTP tools, `mail-indexer` local FR/EN/DE search with
 > attachment extraction, `nestor@` intake, and trusted-contact delegation), MCP servers (local
 > `timezone`, remote Google Maps and Google Workspace over OAuth 2.0, pinned tool descriptions,
-> and scoped form elicitation for approved critical tools), and reviewed/pinned skills with
-> `sandboxd`. Still planned: model routing and budget alerts (`add-model-routing`), general owner
-> memory (`add-owner-memory`), proactive briefings (`add-proactive-briefings`), and multi-user
-> household onboarding (`add-household-users`).
+> and scoped form elicitation for approved critical tools), reviewed/pinned skills with
+> `sandboxd`, and scheduled proactive briefings (Morning Plan + Afternoon Email Digest). Still
+> planned: model routing and budget alerts (`add-model-routing`), general owner memory
+> (`add-owner-memory`), and multi-user household onboarding (`add-household-users`).
 
 ## What it does
 
@@ -42,6 +42,11 @@ hosted and evaluated matters as much as the end result.
   (optionally linked to Google Contacts).
 - **Web search and skills:** run live grounded web searches (`web_search`) and reviewed,
   hash-pinned skills (such as `weekly-review`) with optional sandboxed scripts.
+- **Proactive briefings:** scheduled Morning Plan (all Google calendars, today's reminders,
+  overdue/next-3-days/undated tasks, and trusted-contact intake tasks) and Afternoon Email Digest
+  (live unarchived personal `INBOX` emails addressed to your email addresses), delivered to your
+  active Telegram conversation with zero-tool synthesis, configurable schedules/pauses, and async
+  manual runs (`briefing_list`, `briefing_configure`, `briefing_run`).
 - **Accountability:** inspect every model call, tool call, approval decision, latency, token
   count, and estimated cost in PostgreSQL.
 
@@ -49,7 +54,6 @@ hosted and evaluated matters as much as the end result.
 - **Model routing and budgets:** automatic tier selection, fallbacks, and monthly spend alerts.
 - **General owner memory:** long-term preference learning and episodic recall with review,
   correction, and deletion commands.
-- **Proactive briefings:** scheduled morning summaries and important-mail alerts.
 
 v1 serves one person. The design leaves room for a few trusted people on the same host (a
 household), with their data, approvals, credentials and costs fully separate. A public service
@@ -113,7 +117,8 @@ flowchart LR
   people notes (`people_search`, `person_get`, `people_list_tags`, `person_save`,
   `person_add_note`, `person_delete_note`, `person_tag`, `person_delete`), user-scoped email tools
   (`mail_list_accounts`, `mail_list`, `mail_read`, `mail_search`, `mail_update_labels`,
-  `mail_create_draft`, `mail_send`), and skill tools (`load_skill`, `read_skill_file`,
+  `mail_create_draft`, `mail_send`), proactive-briefing tools (`briefing_list`,
+  `briefing_configure`, `briefing_run`), and skill tools (`load_skill`, `read_skill_file`,
   `run_skill_script`). Isolated Tier 2 receptionist turns get a separate, dedicated registry
   (`calendar_free_busy`, `propose_trusted_meeting`, `intake_add_request`, `nestor_reply_thread`).
   Demo tools (`current_time`, `notify_self`) are gated behind `ENABLE_DEMO_TOOLS`. Reviewed MCP
@@ -230,6 +235,10 @@ Set these in `deploy/.env`, which git ignores (validated by [`internal/config/co
 | `GOOGLE_MAPS_API_KEY` | No | Optional API key for the `google-maps` MCP server in `config/mcp.yaml`. Unset: only `google-maps` is disabled |
 | `GOOGLE_OAUTH_CLIENT_ID` | No | Optional Google OAuth 2.0 client ID for the Google Workspace MCP servers. Unset: Workspace MCP servers are disabled |
 | `GOOGLE_OAUTH_CLIENT_SECRET` | No | Optional Google OAuth 2.0 client secret paired with `GOOGLE_OAUTH_CLIENT_ID` |
+| `BRIEFINGS_DIR` | No | Directory containing reviewed `morning.md` and `afternoon.md` prompts (mounted read-only at `/etc/nestor/briefings` on `nestor` in Compose). Unset: briefing scheduler disabled |
+| `BRIEFING_MODEL` | No | LiteLLM alias used for briefing synthesis (default: `LLM_MODEL` / `cheap`) |
+| `BRIEFING_SYNTHESIS_TIMEOUT` | No | Per-request timeout for briefing synthesis model calls (default `60s`) |
+| `BRIEFING_TICK_INTERVAL` | No | Scheduler tick interval for proactive briefings (default `30s`) |
 
 ### Using the bot
 
@@ -251,7 +260,8 @@ request is two rows), tool dispatches are recorded in `tool_calls`, and approval
 outcomes live in `pending_actions`. User state and integrations are stored in `tasks`,
 `reminders`, `people`, `person_tags`, `person_notes`, `mail_accounts`, `mail_send_log`,
 `email_sync_state`, `email_messages`, `email_attachments`, `email_inbox_events`,
-`trusted_email_contacts`, `trusted_contact_send_log`, `user_credentials`, and `mcp_tool_pins`.
+`trusted_email_contacts`, `trusted_contact_send_log`, `briefing_schedules`, `briefing_runs`,
+`briefing_mail_cursors`, `user_credentials`, and `mcp_tool_pins`.
 Open a database shell with:
 
 ```sh
@@ -279,6 +289,15 @@ Why a call failed:
 ```sql
 SELECT started_at, error, response_json FROM model_calls
 WHERE status = 'error' ORDER BY started_at DESC LIMIT 5;
+```
+
+Recent proactive briefing runs and failures:
+
+```sql
+SELECT id, user_id, kind, trigger, scheduled_local_date, status, attempts,
+       items_scanned, items_included, truncated, failure_stage, error_code,
+       delivered_at, failure_notice_sent_at
+FROM briefing_runs ORDER BY id DESC LIMIT 20;
 ```
 
 ### Reading the logs
