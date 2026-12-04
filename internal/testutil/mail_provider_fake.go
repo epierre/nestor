@@ -38,6 +38,7 @@ type FakeMailProvider struct {
 	OnSend     func(context.Context, mail.SMTPConfig, mail.SendRequest) (mail.SendResult, error)
 	OnTestIMAP func(context.Context, mail.IMAPConfig) (mail.IMAPTestResult, error)
 	OnTestSMTP func(context.Context, mail.SMTPConfig) error
+	OnScan     func(context.Context, mail.IMAPConfig, mail.InboxScanRequest) (mail.InboxScanResult, error)
 
 	mu            sync.Mutex
 	listCalls     []mail.ListRequest
@@ -47,6 +48,7 @@ type FakeMailProvider struct {
 	sendCalls     []FakeMailSend
 	testIMAPCalls []mail.IMAPConfig
 	testSMTPCalls []mail.SMTPConfig
+	scanCalls     []mail.InboxScanRequest
 }
 
 // ListMessages implements mail.Provider.
@@ -131,6 +133,25 @@ func (p *FakeMailProvider) TestSMTP(ctx context.Context, cfg mail.SMTPConfig) er
 		return fn(ctx, cfg)
 	}
 	return nil
+}
+
+// ScanInboxWindow implements mail.Provider.
+func (p *FakeMailProvider) ScanInboxWindow(ctx context.Context, cfg mail.IMAPConfig, req mail.InboxScanRequest) (mail.InboxScanResult, error) {
+	p.mu.Lock()
+	p.scanCalls = append(p.scanCalls, req)
+	fn := p.OnScan
+	p.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, cfg, req)
+	}
+	return mail.InboxScanResult{}, nil
+}
+
+// ScanCalls returns recorded ScanInboxWindow requests.
+func (p *FakeMailProvider) ScanCalls() []mail.InboxScanRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.scanCalls)
 }
 
 // ListCalls returns recorded ListMessages requests.

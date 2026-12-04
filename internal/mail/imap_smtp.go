@@ -119,7 +119,7 @@ func (p *IMAPSMTPProvider) dialIMAP(ctx context.Context, cfg IMAPConfig) (*imapc
 		if err := client.Login(cfg.Username, cfg.Secret).Wait(); err != nil {
 			_ = client.Close()
 			cancel()
-			return nil, nil, errors.New("imap authentication failed")
+			return nil, nil, ErrIMAPAuthFailed
 		}
 	default:
 		sc, err := saslClientFor(cfg.AuthMethod, cfg.Username, cfg.Secret)
@@ -131,7 +131,7 @@ func (p *IMAPSMTPProvider) dialIMAP(ctx context.Context, cfg IMAPConfig) (*imapc
 		if err := client.Authenticate(sc); err != nil {
 			_ = client.Close()
 			cancel()
-			return nil, nil, errors.New("imap authentication failed")
+			return nil, nil, ErrIMAPAuthFailed
 		}
 	}
 	return client, cancel, nil

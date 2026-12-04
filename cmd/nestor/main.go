@@ -164,6 +164,9 @@ func run() error {
 			Locker:           convLocker,
 			DefaultLocation:  loc,
 			Now:              time.Now,
+			AfternoonCollector: func(ctx context.Context, user identity.UserID, conversationID int64, run store.BriefingRun, now time.Time, loc *time.Location) (briefings.CollectedBriefing, error) {
+				return briefings.CollectAfternoon(ctx, st, sealer, mailProvider, user, conversationID, run, now, loc)
+			},
 		})
 		briefingSched = briefings.NewScheduler(briefingRunner, st, cfg.BriefingTickInterval, loc)
 		briefingCtx, stopBriefings := context.WithCancel(ctx)
