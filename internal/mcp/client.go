@@ -19,6 +19,10 @@ import (
 // clientName identifies Nestor to the servers it connects to.
 var clientName = &sdk.Implementation{Name: "nestor", Version: "dev"}
 
+// minStatelessProtocolVersion is the first MCP protocol revision (SEP-2575/SEP-2577) that
+// removed the "ping" method in favor of stateless requests.
+const minStatelessProtocolVersion = "2026-07-28"
+
 // Session is an open connection to one MCP server.
 type Session struct {
 	cs *sdk.ClientSession
@@ -361,6 +365,15 @@ func (s *Session) ListTools(ctx context.Context) ([]*sdk.Tool, error) {
 		tools = append(tools, tool)
 	}
 	return tools, nil
+}
+
+// SupportsPing reports whether the negotiated MCP protocol version supports the "ping" method.
+// MCP protocol revisions >= 2026-07-28 removed "ping"; callers check liveness via ListTools.
+func (s *Session) SupportsPing() bool {
+	if res := s.cs.InitializeResult(); res != nil && res.ProtocolVersion >= minStatelessProtocolVersion {
+		return false
+	}
+	return true
 }
 
 // Ping checks that the server still answers.

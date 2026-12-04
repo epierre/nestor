@@ -1,11 +1,16 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -324,5 +329,127 @@ func TestRevokeRemovesToolOnNextHealthCheck(t *testing.T) {
 	}
 	if got := len(alerts.all()); got != alertsBeforeRevoke {
 		t.Errorf("revoke triggered %d extra alerts: %q", got-alertsBeforeRevoke, alerts.all()[alertsBeforeRevoke:])
+	}
+}
+
+func TestSupervisorHealthCheckProtocolVersions(t *testing.T) {
+	tests := []struct {
+		name      string
+		stateless bool
+	}{
+		{
+			name:      "stateless 2026-07-28",
+			stateless: true,
+		},
+		{
+			name:      "stateful legacy",
+			stateless: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := sdk.NewServer(&sdk.Implementation{Name: "switchable", Version: "0.0.1"}, nil)
+			ok := func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: "ok"}}}, nil
+			}
+			srv.AddTool(&sdk.Tool{Name: "get_forecast", Description: v1, InputSchema: map[string]any{"type": "object"}}, ok)
+			srv.AddTool(&sdk.Tool{Name: "get_tasks", Description: "List tasks.", InputSchema: map[string]any{"type": "object"}}, ok)
+
+			handler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return srv }, &sdk.StreamableHTTPOptions{
+				Stateless: tt.stateless,
+			})
+
+			var mu sync.Mutex
+			var pingCount, listCount int
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Fatalf("read request body: %v", err)
+					}
+					r.Body = io.NopCloser(bytes.NewReader(body))
+
+					var rpc struct {
+						Method string `json:"method"`
+					}
+					if err := json.Unmarshal(body, &rpc); err == nil {
+						mu.Lock()
+						switch rpc.Method {
+						case "ping":
+							pingCount++
+						case "tools/list":
+							listCount++
+						}
+						mu.Unlock()
+					}
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(ts.Close)
+
+			var dials atomic.Int32
+			reg := tools.NewRegistry()
+			sup := &Supervisor{
+				Registrar: &Registrar{Registry: reg, Pins: approvingPins()},
+				Server:    forecastServer(),
+				Dial: func(ctx context.Context) (*Session, error) {
+					dials.Add(1)
+					return DialHTTP(ctx, ts.URL+"/mcp")
+				},
+				Interval:   15 * time.Millisecond,
+				MinBackoff: 10 * time.Millisecond,
+				MaxBackoff: 20 * time.Millisecond,
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				sup.Run(ctx)
+				close(done)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-done
+			})
+
+			waitFor(t, "tools registered", func() bool {
+				return registered(reg, "weather__get_forecast") && registered(reg, "weather__get_tasks")
+			})
+
+			if tt.stateless {
+				waitFor(t, "multiple tools/list ticks", func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					return listCount >= 3
+				})
+				if got := dials.Load(); got != 1 {
+					t.Errorf("server dialled %d times, want 1 (no reconnect churn)", got)
+				}
+				mu.Lock()
+				gotPings := pingCount
+				mu.Unlock()
+				if gotPings != 0 {
+					t.Errorf("pingCount = %d, want 0 for >= 2026-07-28 session", gotPings)
+				}
+
+				ts.Close()
+				waitFor(t, "tools removed after server close", func() bool {
+					return !registered(reg, "weather__get_forecast")
+				})
+			} else {
+				waitFor(t, "multiple ping ticks", func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					return pingCount >= 2
+				})
+				if got := dials.Load(); got != 1 {
+					t.Errorf("server dialled %d times, want 1", got)
+				}
+				if !registered(reg, "weather__get_forecast") {
+					t.Error("weather__get_forecast unexpectedly unregistered")
+				}
+			}
+		})
 	}
 }

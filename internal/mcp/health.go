@@ -92,14 +92,16 @@ func (s *Supervisor) serve(ctx context.Context, startup bool) (reached, synced b
 		case <-ctx.Done():
 			return true, true
 		case <-ticker.C:
-			pingCtx, cancel := context.WithTimeout(ctx, timeout)
-			err := session.Ping(pingCtx)
-			cancel()
-			if err != nil {
-				if ctx.Err() == nil {
-					log.WarnContext(ctx, "mcp server stopped answering; its tools are removed", "error", err)
+			if session.SupportsPing() {
+				pingCtx, cancel := context.WithTimeout(ctx, timeout)
+				err := session.Ping(pingCtx)
+				cancel()
+				if err != nil {
+					if ctx.Err() == nil {
+						log.WarnContext(ctx, "mcp server stopped answering; its tools are removed", "error", err)
+					}
+					return true, true
 				}
-				return true, true
 			}
 			// Re-check the pins, so an approval hot-reloads active tools and a revocation removes
 			// disabled tools without waiting for a reconnect.
