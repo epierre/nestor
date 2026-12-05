@@ -28,10 +28,20 @@ func (a *MCPCalendarAdapter) ListBusyWindows(ctx context.Context, _ identity.Use
 	if a == nil || a.Registry == nil {
 		return nil, fmt.Errorf("calendar registry not configured")
 	}
+	loc := start.Location()
+	tz := ""
+	if loc == nil || loc.String() == "" || loc.String() == "Local" {
+		start = start.UTC()
+		end = end.UTC()
+		tz = "UTC"
+	} else {
+		end = end.In(loc)
+		tz = loc.String()
+	}
 	args, _ := json.Marshal(map[string]any{
-		"timeMin":      start.UTC().Format(time.RFC3339),
-		"timeMax":      end.UTC().Format(time.RFC3339),
-		"singleEvents": true,
+		"startTime": start.Format("2006-01-02T15:04:05"),
+		"endTime":   end.Format("2006-01-02T15:04:05"),
+		"timeZone":  tz,
 	})
 	res, err := a.Registry.InvokeRead(ctx, "google-calendar__list_events", args)
 	if err != nil {
@@ -59,24 +69,31 @@ func (a *MCPCalendarAdapter) CreateEvent(ctx context.Context, _ identity.UserID,
 	return err
 }
 
+type rawMCPBusyEvent struct {
+	Start struct {
+		DateTime string `json:"dateTime"`
+		Date     string `json:"date"`
+	} `json:"start"`
+	End struct {
+		DateTime string `json:"dateTime"`
+		Date     string `json:"date"`
+	} `json:"end"`
+}
+
 func parseBusyWindowsFromMCP(raw string) []BusyWindow {
 	var doc struct {
-		Items []struct {
-			Start struct {
-				DateTime string `json:"dateTime"`
-				Date     string `json:"date"`
-			} `json:"start"`
-			End struct {
-				DateTime string `json:"dateTime"`
-				Date     string `json:"date"`
-			} `json:"end"`
-		} `json:"items"`
+		Events []rawMCPBusyEvent `json:"events"`
+		Items  []rawMCPBusyEvent `json:"items"`
 	}
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		return nil
 	}
+	items := doc.Events
+	if len(items) == 0 {
+		items = doc.Items
+	}
 	var out []BusyWindow
-	for _, it := range doc.Items {
+	for _, it := range items {
 		s, okS := parseEventBound(it.Start.DateTime, it.Start.Date)
 		e, okE := parseEventBound(it.End.DateTime, it.End.Date)
 		if okS && okE && e.After(s) {

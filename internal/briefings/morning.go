@@ -25,6 +25,7 @@ const (
 	maxMorningCalendarBytes  = 16 * 1024
 	maxMorningTasksBytes     = 16 * 1024
 	maxUndatedTasks          = 50
+	mcpLocalDateTimeLayout   = "2006-01-02T15:04:05"
 )
 
 // StageError classifies a briefing pipeline failure by stage, short error code, and whether it is
@@ -396,11 +397,15 @@ func fetchCalendarEvents(
 	)
 	for range maxCalendarPages {
 		argMap := map[string]any{
-			"calendarId":   cal.ID,
-			"timeMin":      todayStart.Format(time.RFC3339),
-			"timeMax":      tomorrowStart.Format(time.RFC3339),
-			"singleEvents": true,
-			"orderBy":      "startTime",
+			"calendarId": cal.ID,
+			"startTime":  todayStart.Format(mcpLocalDateTimeLayout),
+			"endTime":    tomorrowStart.Format(mcpLocalDateTimeLayout),
+			"orderBy":    "startTime",
+		}
+		if loc != nil {
+			if tz := loc.String(); tz != "" && tz != "Local" {
+				argMap["timeZone"] = tz
+			}
 		}
 		if pageToken != "" {
 			argMap["pageToken"] = pageToken

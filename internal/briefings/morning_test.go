@@ -273,3 +273,126 @@ func TestMorningCollectorPayloadCapsAndToolCallLogging(t *testing.T) {
 		}
 	}
 }
+
+func TestMorningCollectorListEventsUsesMCPSchemaParams(t *testing.T) {
+	zurich := mustLoc(t, "Europe/Zurich")
+	nowZurich := time.Date(2026, 12, 7, 8, 0, 0, 0, zurich)
+
+	cases := []struct {
+		name         string
+		now          time.Time
+		loc          *time.Location
+		wantStart    string
+		wantEnd      string
+		wantTimeZone string // empty means omitted
+	}{
+		{
+			name:         "Europe/Zurich",
+			now:          nowZurich,
+			loc:          zurich,
+			wantStart:    "2026-12-07T00:00:00",
+			wantEnd:      "2026-12-08T00:00:00",
+			wantTimeZone: "Europe/Zurich",
+		},
+		{
+			name:         "nil loc falls back to UTC",
+			now:          time.Date(2026, 12, 7, 8, 0, 0, 0, time.UTC),
+			loc:          nil,
+			wantStart:    "2026-12-07T00:00:00",
+			wantEnd:      "2026-12-08T00:00:00",
+			wantTimeZone: "UTC",
+		},
+		{
+			name:         "time.Local omits timeZone",
+			now:          time.Date(2026, 12, 7, 8, 0, 0, 0, time.Local),
+			loc:          time.Local,
+			wantStart:    "2026-12-07T00:00:00",
+			wantEnd:      "2026-12-08T00:00:00",
+			wantTimeZone: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := testutil.NewFakeStore()
+			const user identity.UserID = 1
+			ctx := identity.WithUser(context.Background(), user)
+			conv, err := st.ActiveConversation(ctx, user)
+			if err != nil {
+				t.Fatalf("ActiveConversation: %v", err)
+			}
+			if err := st.SetCredential(ctx, user, "google_oauth", []byte("ct"), []byte("nonce")); err != nil {
+				t.Fatalf("SetCredential: %v", err)
+			}
+
+			var captured []map[string]any
+			inv := &fakeReadInvoker{
+				fn: func(_ context.Context, name string, args json.RawMessage) (tools.Result, error) {
+					switch name {
+					case "google-calendar__list_calendars":
+						return tools.Result{Content: `{"calendars":[{"id":"primary@example.com","summary":"Personal"}]}`}, nil
+					case "google-calendar__list_events":
+						var m map[string]any
+						if err := json.Unmarshal(args, &m); err != nil {
+							t.Fatalf("unmarshal list_events args: %v", err)
+						}
+						captured = append(captured, m)
+						return tools.Result{Content: `{
+							"events": [
+								{
+									"summary": "Morning Sync",
+									"start": {"dateTime": "2026-12-07T09:00:00+01:00"},
+									"end": {"dateTime": "2026-12-07T10:00:00+01:00"}
+								}
+							]
+						}`}, nil
+					default:
+						return tools.Result{}, fmt.Errorf("unexpected tool %s", name)
+					}
+				},
+			}
+
+			got, err := CollectMorning(ctx, st, inv, user, conv.ID, tc.now, tc.loc)
+			if err != nil {
+				t.Fatalf("CollectMorning: %v", err)
+			}
+			if len(captured) != 1 {
+				t.Fatalf("list_events call count = %d, want 1", len(captured))
+			}
+			gotArgs := captured[0]
+
+			if gotArgs["calendarId"] != "primary@example.com" {
+				t.Errorf("calendarId = %v, want primary@example.com", gotArgs["calendarId"])
+			}
+			if gotArgs["startTime"] != tc.wantStart {
+				t.Errorf("startTime = %v, want %s", gotArgs["startTime"], tc.wantStart)
+			}
+			if gotArgs["endTime"] != tc.wantEnd {
+				t.Errorf("endTime = %v, want %s", gotArgs["endTime"], tc.wantEnd)
+			}
+			if gotArgs["orderBy"] != "startTime" {
+				t.Errorf("orderBy = %v, want startTime", gotArgs["orderBy"])
+			}
+			if tc.wantTimeZone == "" {
+				if tz, exists := gotArgs["timeZone"]; exists {
+					t.Errorf("timeZone = %v, want omitted for time.Local", tz)
+				}
+			} else if gotArgs["timeZone"] != tc.wantTimeZone {
+				t.Errorf("timeZone = %v, want %s", gotArgs["timeZone"], tc.wantTimeZone)
+			}
+			for _, forbidden := range []string{"timeMin", "timeMax", "singleEvents"} {
+				if _, exists := gotArgs[forbidden]; exists {
+					t.Errorf("unexpected REST v3 key %q in list_events args: %v", forbidden, gotArgs)
+				}
+			}
+
+			var snap MorningSnapshot
+			if err := json.Unmarshal([]byte(got.SnapshotJSON), &snap); err != nil {
+				t.Fatalf("unmarshal snapshot: %v", err)
+			}
+			if len(snap.Calendar.Events) != 1 || snap.Calendar.Events[0].Summary != "Morning Sync" {
+				t.Errorf("snapshot events = %+v, want Morning Sync", snap.Calendar.Events)
+			}
+		})
+	}
+}
