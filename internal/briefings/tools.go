@@ -50,7 +50,7 @@ type listTool struct {
 
 func (t *listTool) Name() string { return "briefing_list" }
 func (t *listTool) Description() string {
-	return "List the user's morning and afternoon proactive briefing schedules, pause state, next run times, afternoon mail cursors, and latest run status."
+	return "List the user's morning and afternoon proactive briefing schedules, morning calendar_ids allowlist, pause state, next run times, afternoon mail cursors, and latest run status."
 }
 func (t *listTool) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
@@ -92,15 +92,16 @@ func (t *listTool) Execute(ctx context.Context, _ json.RawMessage) (tools.Result
 		ErrorCode    string `json:"error_code,omitempty"`
 	}
 	type schedView struct {
-		Kind       string   `json:"kind"`
-		Configured bool     `json:"configured"`
-		Enabled    bool     `json:"enabled"`
-		DaysOfWeek []string `json:"days_of_week,omitempty"`
-		TimeOfDay  string   `json:"time_of_day,omitempty"`
-		Timezone   string   `json:"timezone"`
-		PauseUntil string   `json:"pause_until,omitempty"`
-		NextRunAt  string   `json:"next_run_at,omitempty"`
-		LatestRun  *runView `json:"latest_run,omitempty"`
+		Kind        string   `json:"kind"`
+		Configured  bool     `json:"configured"`
+		Enabled     bool     `json:"enabled"`
+		DaysOfWeek  []string `json:"days_of_week,omitempty"`
+		TimeOfDay   string   `json:"time_of_day,omitempty"`
+		Timezone    string   `json:"timezone"`
+		PauseUntil  string   `json:"pause_until,omitempty"`
+		CalendarIDs []string `json:"calendar_ids,omitempty"`
+		NextRunAt   string   `json:"next_run_at,omitempty"`
+		LatestRun   *runView `json:"latest_run,omitempty"`
 	}
 	type cursorView struct {
 		Account         string `json:"account"`
@@ -116,12 +117,13 @@ func (t *listTool) Execute(ctx context.Context, _ json.RawMessage) (tools.Result
 			loc = t.defaultLoc
 		}
 		v := schedView{
-			Kind:       kind,
-			Configured: ok,
-			Enabled:    sc.Enabled,
-			TimeOfDay:  sc.TimeOfDay,
-			Timezone:   loc.String(),
-			PauseUntil: sc.PauseUntil,
+			Kind:        kind,
+			Configured:  ok,
+			Enabled:     sc.Enabled,
+			TimeOfDay:   sc.TimeOfDay,
+			Timezone:    loc.String(),
+			PauseUntil:  sc.PauseUntil,
+			CalendarIDs: sc.CalendarIDs,
 		}
 		if ok {
 			v.DaysOfWeek = formatWeekdays(sc.DaysOfWeek)
@@ -174,7 +176,7 @@ type configureTool struct {
 
 func (t *configureTool) Name() string { return "briefing_configure" }
 func (t *configureTool) Description() string {
-	return "Enable, disable, reschedule, or pause/unpause the user's morning or afternoon proactive briefing. pause_until is an exclusive YYYY-MM-DD date (empty string clears pause)."
+	return "Enable, disable, reschedule, pause/unpause, or set morning calendar_ids for the user's proactive briefing. pause_until is an exclusive YYYY-MM-DD date (empty string clears pause). calendar_ids applies only to morning briefings (empty array clears back to all calendars)."
 }
 func (t *configureTool) Schema() json.RawMessage {
 	return json.RawMessage(`{
@@ -187,7 +189,12 @@ func (t *configureTool) Schema() json.RawMessage {
 				"items": {"type": "string", "enum": ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]}
 			},
 			"time_of_day": {"type": "string", "description": "24-hour local time HH:MM"},
-			"pause_until": {"type": "string", "description": "Exclusive YYYY-MM-DD resume date, or empty string to clear pause"}
+			"pause_until": {"type": "string", "description": "Exclusive YYYY-MM-DD resume date, or empty string to clear pause"},
+			"calendar_ids": {
+				"type": "array",
+				"items": {"type": "string"},
+				"description": "Optional list of Google Calendar IDs for morning briefings (empty array clears back to all calendars)"
+			}
 		},
 		"required": ["kind"],
 		"additionalProperties": false
@@ -212,11 +219,12 @@ func (t *configureTool) Execute(ctx context.Context, args json.RawMessage) (tool
 	}
 
 	var p struct {
-		Kind       string    `json:"kind"`
-		Enabled    *bool     `json:"enabled"`
-		DaysOfWeek *[]string `json:"days_of_week"`
-		TimeOfDay  *string   `json:"time_of_day"`
-		PauseUntil *string   `json:"pause_until"`
+		Kind        string    `json:"kind"`
+		Enabled     *bool     `json:"enabled"`
+		DaysOfWeek  *[]string `json:"days_of_week"`
+		TimeOfDay   *string   `json:"time_of_day"`
+		PauseUntil  *string   `json:"pause_until"`
+		CalendarIDs *[]string `json:"calendar_ids"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
 		return tools.Result{}, fmt.Errorf("parse arguments: %w", err)
@@ -224,8 +232,8 @@ func (t *configureTool) Execute(ctx context.Context, args json.RawMessage) (tool
 	if p.Kind != store.BriefingKindMorning && p.Kind != store.BriefingKindAfternoon {
 		return tools.Result{}, fmt.Errorf("invalid kind %q: must be morning or afternoon", p.Kind)
 	}
-	if p.Enabled == nil && p.DaysOfWeek == nil && p.TimeOfDay == nil && p.PauseUntil == nil {
-		return tools.Result{}, errors.New("at least one of enabled, days_of_week, time_of_day, or pause_until must be provided")
+	if p.Enabled == nil && p.DaysOfWeek == nil && p.TimeOfDay == nil && p.PauseUntil == nil && p.CalendarIDs == nil {
+		return tools.Result{}, errors.New("at least one of enabled, days_of_week, time_of_day, pause_until, or calendar_ids must be provided")
 	}
 
 	// Load existing schedule or initialize sensible defaults.
@@ -286,6 +294,13 @@ func (t *configureTool) Execute(ctx context.Context, args json.RawMessage) (tool
 		}
 		sched.PauseUntil = pu
 	}
+	if p.CalendarIDs != nil {
+		calIDs, err := store.NormalizeBriefingCalendarIDs(p.Kind, *p.CalendarIDs)
+		if err != nil {
+			return tools.Result{}, err
+		}
+		sched.CalendarIDs = calIDs
+	}
 
 	if sched.Enabled {
 		next, err := NextRunAfter(sched, now, t.defaultLoc)
@@ -314,6 +329,9 @@ func (t *configureTool) Execute(ctx context.Context, args json.RawMessage) (tool
 		"time_of_day":  saved.TimeOfDay,
 		"timezone":     loc.String(),
 		"pause_until":  saved.PauseUntil,
+	}
+	if len(saved.CalendarIDs) > 0 {
+		resp["calendar_ids"] = saved.CalendarIDs
 	}
 	if saved.NextRunAt != nil {
 		resp["next_run_at"] = saved.NextRunAt.In(loc).Format(time.RFC3339)
