@@ -36,8 +36,9 @@ servers:
 
   - name: google-contacts
     transport: http
-    url: https://people.googleapis.com/mcp/v1
-    remote: true
+    url: http://mcp-google-contacts:8080/mcp
+    image: nestor-mcp-google-contacts   # built from deploy/mcp-google-contacts.Dockerfile
+    remote: false
     credentials: per_user
     credential_key: google_oauth
     credential_delivery: oauth2
@@ -49,8 +50,11 @@ servers:
     health_interval: 5m
     max_result_bytes: 65536
     tools:
-      search_contacts:  { risk: read }
-      get_user_profile: { risk: read }
+      search_contacts:        { risk: read }
+      get_contact:            { risk: read }
+      list_contact_groups:    { risk: read }
+      list_contacts_by_group: { risk: read }
+      get_user_profile:       { risk: read }
 
   - name: google-calendar
     transport: http
