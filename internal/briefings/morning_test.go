@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -395,4 +397,333 @@ func TestMorningCollectorListEventsUsesMCPSchemaParams(t *testing.T) {
 			}
 		})
 	}
+}
+
+type failingScheduleStore struct {
+	*testutil.FakeStore
+	err error
+}
+
+func (f *failingScheduleStore) GetBriefingSchedule(context.Context, identity.UserID, string) (store.BriefingSchedule, error) {
+	return store.BriefingSchedule{}, f.err
+}
+
+func TestMorningCollectorExplicitCalendarIDsBypassesListCalendars(t *testing.T) {
+	zurich := mustLoc(t, "Europe/Zurich")
+	now := time.Date(2026, 12, 7, 8, 0, 0, 0, zurich)
+
+	t.Run("explicit_calendar_ids_bypasses_list_calendars_and_uses_summary", func(t *testing.T) {
+		st := testutil.NewFakeStore()
+		const user identity.UserID = 1
+		ctx := identity.WithUser(context.Background(), user)
+		conv, _ := st.ActiveConversation(ctx, user)
+		_ = st.SetCredential(ctx, user, "google_oauth", []byte("ct"), []byte("nonce"))
+		if _, err := st.UpsertBriefingSchedule(ctx, user, store.BriefingSchedule{
+			Kind:        store.BriefingKindMorning,
+			Enabled:     true,
+			DaysOfWeek:  []int{1, 2, 3, 4, 5},
+			TimeOfDay:   "08:00",
+			CalendarIDs: []string{"primary", "family@group.calendar.google.com"},
+		}); err != nil {
+			t.Fatalf("UpsertBriefingSchedule: %v", err)
+		}
+
+		var (
+			mu                 sync.Mutex
+			listCalendarsCalls int
+			queriedIDs         []string
+		)
+		inv := &fakeReadInvoker{
+			fn: func(_ context.Context, name string, args json.RawMessage) (tools.Result, error) {
+				switch name {
+				case "google-calendar__list_calendars":
+					mu.Lock()
+					listCalendarsCalls++
+					mu.Unlock()
+					return tools.Result{}, errors.New("Cannot complete request because one or more calendars are restricted by DLP or grounding policies")
+				case "google-calendar__list_events":
+					var p struct {
+						CalendarID string `json:"calendarId"`
+					}
+					_ = json.Unmarshal(args, &p)
+					mu.Lock()
+					queriedIDs = append(queriedIDs, p.CalendarID)
+					mu.Unlock()
+					switch p.CalendarID {
+					case "primary":
+						return tools.Result{Content: `{
+							"summary": "Personal",
+							"items": [
+								{"summary": "Dentist", "start": {"dateTime": "2026-12-07T10:00:00+01:00"}, "end": {"dateTime": "2026-12-07T10:30:00+01:00"}}
+							]
+						}`}, nil
+					case "family@group.calendar.google.com":
+						return tools.Result{Content: `{
+							"events": [
+								{"summary": "School pickup", "start": {"dateTime": "2026-12-07T16:00:00+01:00"}, "end": {"dateTime": "2026-12-07T16:30:00+01:00"}}
+							]
+						}`}, nil
+					default:
+						return tools.Result{}, fmt.Errorf("unexpected calendarId %q", p.CalendarID)
+					}
+				default:
+					return tools.Result{}, fmt.Errorf("unexpected tool %s", name)
+				}
+			},
+		}
+
+		got, err := CollectMorning(ctx, st, inv, user, conv.ID, now, zurich)
+		if err != nil {
+			t.Fatalf("CollectMorning: %v", err)
+		}
+		if got.Empty {
+			t.Fatal("expected non-empty morning briefing")
+		}
+		if listCalendarsCalls != 0 {
+			t.Errorf("list_calendars calls = %d, want 0", listCalendarsCalls)
+		}
+		slices.Sort(queriedIDs)
+		wantIDs := []string{"family@group.calendar.google.com", "primary"}
+		if !slices.Equal(queriedIDs, wantIDs) {
+			t.Errorf("queried calendarIds = %v, want %v", queriedIDs, wantIDs)
+		}
+
+		var snap MorningSnapshot
+		if err := json.Unmarshal([]byte(got.SnapshotJSON), &snap); err != nil {
+			t.Fatalf("unmarshal snapshot: %v", err)
+		}
+		if !snap.Calendar.Configured || snap.Calendar.CalendarsScanned != 2 || len(snap.Calendar.Events) != 2 {
+			t.Fatalf("calendar section = %+v", snap.Calendar)
+		}
+		bySummary := make(map[string]MorningEvent, len(snap.Calendar.Events))
+		for _, ev := range snap.Calendar.Events {
+			bySummary[ev.Summary] = ev
+		}
+		if bySummary["Dentist"].Calendar != "Personal" {
+			t.Errorf("Dentist calendar = %q, want Personal", bySummary["Dentist"].Calendar)
+		}
+		if bySummary["School pickup"].Calendar != "family@group.calendar.google.com" {
+			t.Errorf("School pickup calendar = %q, want family@group.calendar.google.com", bySummary["School pickup"].Calendar)
+		}
+
+		calls := st.ToolCalls(user)
+		listCalLogged := 0
+		listEvLogged := 0
+		for _, c := range calls {
+			switch c.ToolName {
+			case "google-calendar__list_calendars":
+				listCalLogged++
+			case "google-calendar__list_events":
+				if c.Status != store.ToolCallStatusExecuted {
+					t.Errorf("list_events tool call status = %q, want executed", c.Status)
+				}
+				listEvLogged++
+			}
+		}
+		if listCalLogged != 0 {
+			t.Errorf("logged list_calendars calls = %d, want 0", listCalLogged)
+		}
+		if listEvLogged != 2 {
+			t.Errorf("logged list_events calls = %d, want 2", listEvLogged)
+		}
+	})
+
+	t.Run("empty_calendar_ids_preserves_list_calendars", func(t *testing.T) {
+		st := testutil.NewFakeStore()
+		const user identity.UserID = 1
+		ctx := identity.WithUser(context.Background(), user)
+		conv, _ := st.ActiveConversation(ctx, user)
+		_ = st.SetCredential(ctx, user, "google_oauth", []byte("ct"), []byte("nonce"))
+		if _, err := st.UpsertBriefingSchedule(ctx, user, store.BriefingSchedule{
+			Kind:        store.BriefingKindMorning,
+			Enabled:     true,
+			DaysOfWeek:  []int{1, 2, 3, 4, 5},
+			TimeOfDay:   "08:00",
+			CalendarIDs: []string{},
+		}); err != nil {
+			t.Fatalf("UpsertBriefingSchedule: %v", err)
+		}
+
+		listCalendarsCalls := 0
+		inv := &fakeReadInvoker{
+			fn: func(_ context.Context, name string, _ json.RawMessage) (tools.Result, error) {
+				if name == "google-calendar__list_calendars" {
+					listCalendarsCalls++
+					return tools.Result{Content: `{"items":[{"id":"primary","summary":"Main"}]}`}, nil
+				}
+				return tools.Result{Content: `{"items":[{"summary":"Standup","start":{"dateTime":"2026-12-07T09:00:00+01:00"}}]}`}, nil
+			},
+		}
+
+		got, err := CollectMorning(ctx, st, inv, user, conv.ID, now, zurich)
+		if err != nil {
+			t.Fatalf("CollectMorning: %v", err)
+		}
+		if listCalendarsCalls != 1 {
+			t.Errorf("list_calendars calls = %d, want 1", listCalendarsCalls)
+		}
+		var snap MorningSnapshot
+		if err := json.Unmarshal([]byte(got.SnapshotJSON), &snap); err != nil {
+			t.Fatalf("unmarshal snapshot: %v", err)
+		}
+		if len(snap.Calendar.Events) != 1 || snap.Calendar.Events[0].Calendar != "Main" {
+			t.Errorf("events = %+v, want Calendar=Main", snap.Calendar.Events)
+		}
+	})
+
+	t.Run("schedule_store_error_fails_loudly", func(t *testing.T) {
+		base := testutil.NewFakeStore()
+		const user identity.UserID = 1
+		ctx := identity.WithUser(context.Background(), user)
+		conv, _ := base.ActiveConversation(ctx, user)
+		_ = base.SetCredential(ctx, user, "google_oauth", []byte("ct"), []byte("nonce"))
+		st := &failingScheduleStore{FakeStore: base, err: errors.New("db down")}
+
+		listCalendarsCalls := 0
+		inv := &fakeReadInvoker{
+			fn: func(_ context.Context, name string, _ json.RawMessage) (tools.Result, error) {
+				if name == "google-calendar__list_calendars" {
+					listCalendarsCalls++
+				}
+				return tools.Result{}, errors.New("should not call MCP")
+			},
+		}
+
+		_, err := CollectMorning(ctx, st, inv, user, conv.ID, now, zurich)
+		var se *StageError
+		if !errors.As(err, &se) {
+			t.Fatalf("err = %v, want *StageError", err)
+		}
+		if se.Stage != "store" || se.Code != "schedule_error" || se.Permanent {
+			t.Errorf("StageError = %+v, want stage=store code=schedule_error permanent=false", se)
+		}
+		if listCalendarsCalls != 0 {
+			t.Errorf("list_calendars calls = %d, want 0", listCalendarsCalls)
+		}
+	})
+
+	t.Run("mcp_error_on_configured_calendar_fails_loudly", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			calErr        error
+			wantCode      string
+			wantPermanent bool
+		}{
+			{"upstream error", errors.New("DLP policy restricted"), "upstream_error", false},
+			{"invalid_grant", errors.New("oauth2: invalid_grant"), "invalid_grant", true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				st := testutil.NewFakeStore()
+				const user identity.UserID = 1
+				ctx := identity.WithUser(context.Background(), user)
+				conv, _ := st.ActiveConversation(ctx, user)
+				_ = st.SetCredential(ctx, user, "google_oauth", []byte("ct"), []byte("nonce"))
+				_, _ = st.UpsertBriefingSchedule(ctx, user, store.BriefingSchedule{
+					Kind:        store.BriefingKindMorning,
+					Enabled:     true,
+					DaysOfWeek:  []int{1, 2, 3, 4, 5},
+					TimeOfDay:   "08:00",
+					CalendarIDs: []string{"primary", "restricted@group.calendar.google.com"},
+				})
+
+				var (
+					mu                 sync.Mutex
+					listCalendarsCalls int
+				)
+				inv := &fakeReadInvoker{
+					fn: func(_ context.Context, name string, args json.RawMessage) (tools.Result, error) {
+						if name == "google-calendar__list_calendars" {
+							mu.Lock()
+							listCalendarsCalls++
+							mu.Unlock()
+							return tools.Result{}, errors.New("unexpected list_calendars")
+						}
+						var p struct {
+							CalendarID string `json:"calendarId"`
+						}
+						_ = json.Unmarshal(args, &p)
+						if p.CalendarID == "restricted@group.calendar.google.com" {
+							return tools.Result{}, tc.calErr
+						}
+						return tools.Result{Content: `{"summary":"Personal","items":[]}`}, nil
+					},
+				}
+
+				_, err := CollectMorning(ctx, st, inv, user, conv.ID, now, zurich)
+				var se *StageError
+				if !errors.As(err, &se) {
+					t.Fatalf("err = %v, want *StageError", err)
+				}
+				if se.Stage != "calendar" || se.Code != tc.wantCode || se.Permanent != tc.wantPermanent {
+					t.Errorf("StageError = %+v, want stage=calendar code=%s permanent=%v", se, tc.wantCode, tc.wantPermanent)
+				}
+				if listCalendarsCalls != 0 {
+					t.Errorf("list_calendars calls = %d, want 0", listCalendarsCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("two_user_isolation", func(t *testing.T) {
+		st := testutil.NewFakeStore()
+		const userA identity.UserID = 1
+		const userB identity.UserID = 2
+		ctxA := identity.WithUser(context.Background(), userA)
+		ctxB := identity.WithUser(context.Background(), userB)
+		convA, _ := st.ActiveConversation(ctxA, userA)
+		convB, _ := st.ActiveConversation(ctxB, userB)
+		_ = st.SetCredential(ctxA, userA, "google_oauth", []byte("ct"), []byte("nonce"))
+		_ = st.SetCredential(ctxB, userB, "google_oauth", []byte("ct"), []byte("nonce"))
+
+		_, _ = st.UpsertBriefingSchedule(ctxA, userA, store.BriefingSchedule{
+			Kind:        store.BriefingKindMorning,
+			Enabled:     true,
+			DaysOfWeek:  []int{1, 2, 3, 4, 5},
+			TimeOfDay:   "08:00",
+			CalendarIDs: []string{"primary"},
+		})
+		_, _ = st.UpsertBriefingSchedule(ctxB, userB, store.BriefingSchedule{
+			Kind:        store.BriefingKindMorning,
+			Enabled:     true,
+			DaysOfWeek:  []int{1, 2, 3, 4, 5},
+			TimeOfDay:   "08:00",
+			CalendarIDs: []string{"work@example.com"},
+		})
+
+		var (
+			mu  sync.Mutex
+			ids []string
+		)
+		inv := &fakeReadInvoker{
+			fn: func(_ context.Context, name string, args json.RawMessage) (tools.Result, error) {
+				if name != "google-calendar__list_events" {
+					return tools.Result{}, fmt.Errorf("unexpected tool %s", name)
+				}
+				var p struct {
+					CalendarID string `json:"calendarId"`
+				}
+				_ = json.Unmarshal(args, &p)
+				mu.Lock()
+				ids = append(ids, p.CalendarID)
+				mu.Unlock()
+				return tools.Result{Content: fmt.Sprintf(`{"summary":%q,"items":[{"summary":"Event","start":{"dateTime":"2026-12-07T09:00:00+01:00"}}]}`, p.CalendarID)}, nil
+			},
+		}
+
+		if _, err := CollectMorning(ctxA, st, inv, userA, convA.ID, now, zurich); err != nil {
+			t.Fatalf("CollectMorning A: %v", err)
+		}
+		if !slices.Equal(ids, []string{"primary"}) {
+			t.Fatalf("user A queried %v, want [primary]", ids)
+		}
+
+		ids = nil
+		if _, err := CollectMorning(ctxB, st, inv, userB, convB.ID, now, zurich); err != nil {
+			t.Fatalf("CollectMorning B: %v", err)
+		}
+		if !slices.Equal(ids, []string{"work@example.com"}) {
+			t.Fatalf("user B queried %v, want [work@example.com]", ids)
+		}
+	})
 }

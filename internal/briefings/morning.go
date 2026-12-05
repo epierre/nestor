@@ -209,6 +209,7 @@ type rawCalendar struct {
 }
 
 type rawEventList struct {
+	Summary       string     `json:"summary"`
 	Items         []rawEvent `json:"items"`
 	Events        []rawEvent `json:"events"`
 	NextPageToken string     `json:"nextPageToken"`
@@ -259,43 +260,61 @@ func collectMorningCalendars(
 		}
 	}
 
-	// 1. Enumerate all non-deleted, non-hidden calendars (handling pagination).
+	sched, err := st.GetBriefingSchedule(ctx, user, store.BriefingKindMorning)
+	if err != nil && !errors.Is(err, store.ErrBriefingScheduleNotFound) {
+		return MorningCalendarSection{}, 0, false, &StageError{
+			Stage: "store", Code: "schedule_error", Err: err,
+		}
+	}
+
+	// 1. Use explicit morning calendar_ids if configured; otherwise enumerate all non-deleted, non-hidden calendars.
 	var calendars []rawCalendar
-	pageToken := ""
-	for range maxCalendarPages {
-		argMap := map[string]any{}
-		if pageToken != "" {
-			argMap["pageToken"] = pageToken
-		}
-		res, err := loggedInvokeRead(ctx, st, invoker, user, conversationID, "google-calendar__list_calendars", argMap)
-		if err != nil {
-			return MorningCalendarSection{}, 0, false, classifyCalendarError(err)
-		}
-		if res.Truncated {
-			return MorningCalendarSection{}, 0, false, &StageError{
-				Stage: "calendar", Code: "truncated_response", Err: errors.New("list_calendars response was truncated"),
-			}
-		}
-		var page rawCalendarList
-		if err := json.Unmarshal([]byte(res.Content), &page); err != nil {
-			return MorningCalendarSection{}, 0, false, &StageError{
-				Stage: "calendar", Code: "invalid_json", Err: fmt.Errorf("decode list_calendars: %w", err),
-			}
-		}
-		items := page.Items
-		if len(items) == 0 {
-			items = page.Calendars
-		}
-		for _, c := range items {
-			if c.Deleted || c.Hidden || strings.TrimSpace(c.ID) == "" {
+	if len(sched.CalendarIDs) > 0 {
+		calendars = make([]rawCalendar, 0, len(sched.CalendarIDs))
+		for _, id := range sched.CalendarIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed == "" {
 				continue
 			}
-			calendars = append(calendars, c)
+			calendars = append(calendars, rawCalendar{ID: trimmed})
 		}
-		if page.NextPageToken == "" {
-			break
+	} else {
+		pageToken := ""
+		for range maxCalendarPages {
+			argMap := map[string]any{}
+			if pageToken != "" {
+				argMap["pageToken"] = pageToken
+			}
+			res, err := loggedInvokeRead(ctx, st, invoker, user, conversationID, "google-calendar__list_calendars", argMap)
+			if err != nil {
+				return MorningCalendarSection{}, 0, false, classifyCalendarError(err)
+			}
+			if res.Truncated {
+				return MorningCalendarSection{}, 0, false, &StageError{
+					Stage: "calendar", Code: "truncated_response", Err: errors.New("list_calendars response was truncated"),
+				}
+			}
+			var page rawCalendarList
+			if err := json.Unmarshal([]byte(res.Content), &page); err != nil {
+				return MorningCalendarSection{}, 0, false, &StageError{
+					Stage: "calendar", Code: "invalid_json", Err: fmt.Errorf("decode list_calendars: %w", err),
+				}
+			}
+			items := page.Items
+			if len(items) == 0 {
+				items = page.Calendars
+			}
+			for _, c := range items {
+				if c.Deleted || c.Hidden || strings.TrimSpace(c.ID) == "" {
+					continue
+				}
+				calendars = append(calendars, c)
+			}
+			if page.NextPageToken == "" {
+				break
+			}
+			pageToken = page.NextPageToken
 		}
-		pageToken = page.NextPageToken
 	}
 
 	calsOmitted := 0
@@ -387,6 +406,7 @@ func fetchCalendarEvents(
 	loc *time.Location,
 ) ([]MorningEvent, int, error) {
 	calName := strings.TrimSpace(cal.Summary)
+	usePageSummary := calName == ""
 	if calName == "" {
 		calName = cal.ID
 	}
@@ -423,6 +443,12 @@ func fetchCalendarEvents(
 		if err := json.Unmarshal([]byte(res.Content), &page); err != nil {
 			return nil, 0, &StageError{
 				Stage: "calendar", Code: "invalid_json", Err: fmt.Errorf("decode list_events for %q: %w", calName, err),
+			}
+		}
+		if usePageSummary {
+			if pageSummary := strings.TrimSpace(page.Summary); pageSummary != "" {
+				calName = pageSummary
+				usePageSummary = false
 			}
 		}
 		items := page.Items
