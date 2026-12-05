@@ -40,7 +40,7 @@ The system MUST NOT include any data belonging to one user in a model request, r
 - **THEN** it returns an error and performs no query
 
 #### Scenario: Background sweep scopes user-table queries per user
-- **WHEN** the stale-approval sweep or reminder scheduler runs with two active users
+- **WHEN** the stale-approval sweep, reminder scheduler, or proactive briefing scheduler runs with two active users
 - **THEN** it lists active users first and calls user-data store methods separately for each user with only that user's ID in context
 
 ### Requirement: Provider-agnostic model access
