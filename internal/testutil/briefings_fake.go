@@ -33,6 +33,10 @@ func cloneInt64Ptr(v *int64) *int64 {
 
 func cloneBriefingSchedule(s store.BriefingSchedule) store.BriefingSchedule {
 	s.DaysOfWeek = slices.Clone(s.DaysOfWeek)
+	s.CalendarIDs = slices.Clone(s.CalendarIDs)
+	if s.CalendarIDs == nil {
+		s.CalendarIDs = []string{}
+	}
 	s.NextRunAt = cloneTimePtr(s.NextRunAt)
 	return s
 }
@@ -52,6 +56,10 @@ func cloneBriefingRun(r store.BriefingRun) store.BriefingRun {
 // UpsertBriefingSchedule implements store.Store.
 func (s *FakeStore) UpsertBriefingSchedule(ctx context.Context, user identity.UserID, sched store.BriefingSchedule) (store.BriefingSchedule, error) {
 	if err := store.RequireUser(ctx, user); err != nil {
+		return store.BriefingSchedule{}, err
+	}
+	calIDs, err := store.NormalizeBriefingCalendarIDs(sched.Kind, sched.CalendarIDs)
+	if err != nil {
 		return store.BriefingSchedule{}, err
 	}
 	s.mu.Lock()
@@ -74,6 +82,7 @@ func (s *FakeStore) UpsertBriefingSchedule(ctx context.Context, user identity.Us
 		slices.Sort(cp)
 		sched.DaysOfWeek = slices.Compact(cp)
 	}
+	sched.CalendarIDs = calIDs
 	sched.NextRunAt = cloneTimePtr(sched.NextRunAt)
 	sched.UpdatedAt = now
 	s.briefingSchedules[key] = sched

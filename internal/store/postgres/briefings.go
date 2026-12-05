@@ -14,7 +14,7 @@ import (
 	"github.com/epierre/nestor/internal/store"
 )
 
-const briefingScheduleColumns = `user_id, kind, enabled, days_of_week, time_of_day, timezone, COALESCE(to_char(pause_until, 'YYYY-MM-DD'), ''), next_run_at, created_at, updated_at`
+const briefingScheduleColumns = `user_id, kind, enabled, days_of_week, time_of_day, timezone, COALESCE(to_char(pause_until, 'YYYY-MM-DD'), ''), calendar_ids, next_run_at, created_at, updated_at`
 
 const briefingRunColumns = `id, user_id, kind, trigger, COALESCE(to_char(scheduled_local_date, 'YYYY-MM-DD'), ''), scheduled_at, advances_cursor, status, attempts, next_retry_at, started_at, window_start, window_end, rendered_text, conversation_id, items_scanned, items_included, truncated, failure_stage, error_code, created_at, delivered_at, failure_notice_sent_at`
 
@@ -41,10 +41,13 @@ func scanBriefingSchedule(row pgx.Row) (store.BriefingSchedule, error) {
 	)
 	err := row.Scan(
 		&s.UserID, &s.Kind, &s.Enabled, &days, &s.TimeOfDay, &s.Timezone,
-		&s.PauseUntil, &s.NextRunAt, &s.CreatedAt, &s.UpdatedAt,
+		&s.PauseUntil, &s.CalendarIDs, &s.NextRunAt, &s.CreatedAt, &s.UpdatedAt,
 	)
 	if err != nil {
 		return store.BriefingSchedule{}, err
+	}
+	if s.CalendarIDs == nil {
+		s.CalendarIDs = []string{}
 	}
 	s.DaysOfWeek = make([]int, len(days))
 	for i, d := range days {
@@ -85,10 +88,14 @@ func (s *Store) UpsertBriefingSchedule(ctx context.Context, user identity.UserID
 	if err := store.RequireUser(ctx, user); err != nil {
 		return store.BriefingSchedule{}, err
 	}
+	calIDs, err := store.NormalizeBriefingCalendarIDs(sched.Kind, sched.CalendarIDs)
+	if err != nil {
+		return store.BriefingSchedule{}, fmt.Errorf("upsert briefing schedule: %w", err)
+	}
 	days := normalizeDaysOfWeek(sched.DaysOfWeek)
 	got, err := scanBriefingSchedule(s.pool.QueryRow(ctx, `
-		INSERT INTO briefing_schedules (user_id, kind, enabled, days_of_week, time_of_day, timezone, pause_until, next_run_at)
-		VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::date, $8)
+		INSERT INTO briefing_schedules (user_id, kind, enabled, days_of_week, time_of_day, timezone, pause_until, next_run_at, calendar_ids)
+		VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::date, $8, $9)
 		ON CONFLICT (user_id, kind) DO UPDATE SET
 			enabled = EXCLUDED.enabled,
 			days_of_week = EXCLUDED.days_of_week,
@@ -96,9 +103,10 @@ func (s *Store) UpsertBriefingSchedule(ctx context.Context, user identity.UserID
 			timezone = EXCLUDED.timezone,
 			pause_until = EXCLUDED.pause_until,
 			next_run_at = EXCLUDED.next_run_at,
+			calendar_ids = EXCLUDED.calendar_ids,
 			updated_at = now()
 		RETURNING `+briefingScheduleColumns,
-		user, sched.Kind, sched.Enabled, days, sched.TimeOfDay, sched.Timezone, sched.PauseUntil, sched.NextRunAt,
+		user, sched.Kind, sched.Enabled, days, sched.TimeOfDay, sched.Timezone, sched.PauseUntil, sched.NextRunAt, calIDs,
 	))
 	if err != nil {
 		return store.BriefingSchedule{}, fmt.Errorf("upsert briefing schedule: %w", err)

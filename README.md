@@ -42,11 +42,14 @@ hosted and evaluated matters as much as the end result.
   (optionally linked to Google Contacts).
 - **Web search and skills:** run live grounded web searches (`web_search`) and reviewed,
   hash-pinned skills (such as `weekly-review`) with optional sandboxed scripts.
-- **Proactive briefings:** scheduled Morning Plan (all Google calendars, today's reminders,
+- **Proactive briefings:** scheduled Morning Plan (Google calendars—all calendars by default, or
+  an explicit per-user morning `calendar_ids` allowlist configured via `briefing_configure` to
+  bypass `list_calendars` when specific calendars are wanted or other calendars have
+  DLP/grounding restrictions; clear back to all calendars with `[]`—today's reminders,
   overdue/next-3-days/undated tasks, and trusted-contact intake tasks) and Afternoon Email Digest
   (live unarchived personal `INBOX` emails addressed to your email addresses), delivered to your
-  active Telegram conversation with zero-tool synthesis, configurable schedules/pauses, and async
-  manual runs (`briefing_list`, `briefing_configure`, `briefing_run`).
+  active Telegram conversation with zero-tool synthesis, configurable schedules/pauses/calendar
+  filters, and async manual runs (`briefing_list`, `briefing_configure`, `briefing_run`).
 - **Accountability:** inspect every model call, tool call, approval decision, latency, token
   count, and estimated cost in PostgreSQL.
 

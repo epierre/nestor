@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/model"
@@ -598,20 +601,59 @@ const (
 	BriefingStatusDelivered    = "delivered"
 	BriefingStatusFailed       = "failed"
 	BriefingStatusSkippedStale = "skipped_stale"
+
+	// MaxBriefingCalendarIDs is the maximum number of explicit calendar IDs allowed on a morning
+	// briefing schedule.
+	MaxBriefingCalendarIDs = 25
 )
 
 // BriefingSchedule configures one recurring proactive briefing for a user.
 type BriefingSchedule struct {
-	UserID     identity.UserID
-	Kind       string
-	Enabled    bool
-	DaysOfWeek []int      // 0=Sun..6=Sat, sorted and deduplicated
-	TimeOfDay  string     // "HH:MM"
-	Timezone   string     // optional IANA timezone; "" falls back to host TIMEZONE
-	PauseUntil string     // optional exclusive "YYYY-MM-DD"; "" means not paused
-	NextRunAt  *time.Time // nil when disabled
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	UserID      identity.UserID
+	Kind        string
+	Enabled     bool
+	DaysOfWeek  []int      // 0=Sun..6=Sat, sorted and deduplicated
+	TimeOfDay   string     // "HH:MM"
+	Timezone    string     // optional IANA timezone; "" falls back to host TIMEZONE
+	PauseUntil  string     // optional exclusive "YYYY-MM-DD"; "" means not paused
+	CalendarIDs []string   // optional morning calendar ID allowlist; empty means all calendars
+	NextRunAt   *time.Time // nil when disabled
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+// NormalizeBriefingCalendarIDs validates, trims, and deduplicates an explicit briefing calendar_ids
+// list while preserving order. An empty list is returned as a non-nil empty slice for any kind;
+// non-empty lists are permitted only for morning briefings.
+func NormalizeBriefingCalendarIDs(kind string, ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return []string{}, nil
+	}
+	if kind != BriefingKindMorning {
+		return nil, errors.New("calendar_ids is only supported for morning briefings")
+	}
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		for _, r := range raw {
+			if unicode.IsControl(r) {
+				return nil, errors.New("calendar_ids entries must not contain control characters")
+			}
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, errors.New("calendar_ids entries must not be blank")
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) > MaxBriefingCalendarIDs {
+		return nil, fmt.Errorf("calendar_ids supports at most %d entries", MaxBriefingCalendarIDs)
+	}
+	return out, nil
 }
 
 // BriefingRun tracks one scheduled, catch-up, or manual proactive briefing execution.
