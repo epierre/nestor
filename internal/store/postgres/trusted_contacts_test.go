@@ -77,3 +77,46 @@ func TestTrustedContactsTwoUserIsolation(t *testing.T) {
 		t.Fatalf("user B contact affected by user A delete: %v", err)
 	}
 }
+
+func TestListOpenTrustedIntakeTasks(t *testing.T) {
+	st, _, a, b, ctxA, ctxB := twoScoped(t)
+
+	// Seed open intake tasks (dated and undated), a completed intake task, a non-intake task,
+	// and an intake task belonging to user B.
+	t1, err := st.AddTask(ctxA, a, store.Task{Title: "[From Alice] Follow up on contract", DueDate: "2026-12-10"})
+	if err != nil {
+		t.Fatalf("AddTask t1: %v", err)
+	}
+	t2, err := st.AddTask(ctxA, a, store.Task{Title: "[From Bob] Send invoice"})
+	if err != nil {
+		t.Fatalf("AddTask t2: %v", err)
+	}
+	tDone, err := st.AddTask(ctxA, a, store.Task{Title: "[From Carol] Already done"})
+	if err != nil {
+		t.Fatalf("AddTask tDone: %v", err)
+	}
+	if err := st.CompleteTask(ctxA, a, tDone.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("CompleteTask: %v", err)
+	}
+	if _, err := st.AddTask(ctxA, a, store.Task{Title: "Regular task"}); err != nil {
+		t.Fatalf("AddTask regular: %v", err)
+	}
+	if _, err := st.AddTask(ctxB, b, store.Task{Title: "[From Dan] Other user intake"}); err != nil {
+		t.Fatalf("AddTask B: %v", err)
+	}
+
+	got, err := st.ListOpenTrustedIntakeTasks(ctxA, a, 10)
+	if err != nil {
+		t.Fatalf("ListOpenTrustedIntakeTasks: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d tasks, want 2: %+v", len(got), got)
+	}
+	// Ordered by id DESC: t2 then t1.
+	if got[0].ID != t2.ID || got[0].DueDate != "" {
+		t.Errorf("got[0] = %+v, want id=%d due=''", got[0], t2.ID)
+	}
+	if got[1].ID != t1.ID || got[1].DueDate != "2026-12-10" {
+		t.Errorf("got[1] = %+v, want id=%d due=2026-12-10", got[1], t1.ID)
+	}
+}

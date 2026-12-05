@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 	// The runtime image has no zoneinfo files, so the time zone database is compiled in.
@@ -16,6 +17,7 @@ import (
 
 	"github.com/epierre/nestor/internal/agent"
 	"github.com/epierre/nestor/internal/approval"
+	"github.com/epierre/nestor/internal/briefings"
 	"github.com/epierre/nestor/internal/channel"
 	"github.com/epierre/nestor/internal/channel/telegram"
 	"github.com/epierre/nestor/internal/config"
@@ -71,6 +73,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load system prompt: %w", err)
 	}
+	briefingPrompts, briefingsEnabled, err := loadBriefingPrompts(cfg)
+	if err != nil {
+		return fmt.Errorf("load briefing prompts: %w", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -101,7 +107,14 @@ func run() error {
 		}
 	}
 	mailProvider := mail.NewIMAPSMTPProvider()
-	registry := toolRegistry(cfg.EnableDemoTools, bot, st, client, cfg.WebSearchModel, loc, sealer, mailProvider)
+	convLocker := agent.NewConversationLocker()
+	var briefingSched *briefings.Scheduler
+	briefingWake := func() {
+		if briefingSched != nil {
+			briefingSched.Wake()
+		}
+	}
+	registry := toolRegistry(cfg.EnableDemoTools, bot, st, client, cfg.WebSearchModel, loc, sealer, mailProvider, briefingWake, briefingsEnabled)
 	active, err := st.ListActiveUsers(ctx)
 	if err != nil {
 		return fmt.Errorf("list users: %w", err)
@@ -138,6 +151,46 @@ func run() error {
 		stopMCP()
 		waitMCP()
 	}()
+	if briefingsEnabled {
+		briefingRunner := briefings.NewRunner(briefings.RunnerOptions{
+			Store:            st,
+			Model:            client,
+			ModelAlias:       cfg.BriefingModel,
+			SynthesisTimeout: cfg.BriefingSynthesisTimeout,
+			BaseSystemPrompt: loadedPrompt.Text,
+			BriefingPrompts:  briefingPrompts,
+			ReadTools:        registry,
+			Notifier:         bot,
+			Locker:           convLocker,
+			DefaultLocation:  loc,
+			Now:              time.Now,
+			AfternoonCollector: func(ctx context.Context, user identity.UserID, conversationID int64, run store.BriefingRun, now time.Time, loc *time.Location) (briefings.CollectedBriefing, error) {
+				return briefings.CollectAfternoon(ctx, st, sealer, mailProvider, user, conversationID, run, now, loc)
+			},
+		})
+		briefingSched = briefings.NewScheduler(briefingRunner, st, cfg.BriefingTickInterval, loc)
+		briefingCtx, stopBriefings := context.WithCancel(ctx)
+		var briefingWG sync.WaitGroup
+		briefingWG.Add(1)
+		go func() {
+			defer briefingWG.Done()
+			briefingSched.Run(briefingCtx)
+		}()
+		// Deferred after stopMCP so LIFO stops and drains the briefing scheduler BEFORE stopMCP.
+		defer func() {
+			stopBriefings()
+			done := make(chan struct{})
+			go func() {
+				briefingWG.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				slog.Warn("briefing scheduler drain timed out")
+			}
+		}()
+	}
 	gate := approval.New(st, registry, cfg.ApprovalTTL)
 	bot.SetDecider(gate)
 	go reminders.Run(ctx, st, bot, reminderTick)
@@ -146,6 +199,7 @@ func run() error {
 	opts.Approvals = gate
 	opts.Cards = bot
 	opts.Notices = bot
+	opts.ConversationLock = convLocker
 	assistant := agent.New(client, st, opts)
 	if sealer != nil {
 		delegationDeps := maildelegation.ReceptionistDeps{
@@ -190,8 +244,8 @@ type chatNotifier interface {
 const reminderTick = 30 * time.Second
 
 // toolRegistry returns the tools the agent may call: the built-in task, reminder, web_search,
-// people, and user-scoped mail tools always, and the demo tools when enabled.
-func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client model.ModelClient, webSearchModel string, loc *time.Location, sealer *credentials.Sealer, mailProvider mail.Provider) *tools.Registry {
+// people, user-scoped mail, and proactive-briefing tools always, and the demo tools when enabled.
+func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client model.ModelClient, webSearchModel string, loc *time.Location, sealer *credentials.Sealer, mailProvider mail.Provider, briefingWake func(), briefingsEnabled bool) *tools.Registry {
 	reg := tools.NewRegistry()
 	// Each name is registered once, so registration cannot fail.
 	for _, tool := range tasks.Tools(st) {
@@ -205,6 +259,9 @@ func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client
 		_ = reg.Register(tool)
 	}
 	for _, tool := range mail.Tools(st, sealer, mailProvider, loc, time.Now) {
+		_ = reg.Register(tool)
+	}
+	for _, tool := range briefings.Tools(st, loc, time.Now, briefingWake, briefingsEnabled) {
 		_ = reg.Register(tool)
 	}
 	_ = tools.RegisterDemoTools(reg, enableDemo, notifySelf(notifier))
@@ -234,6 +291,20 @@ func loadSystemPrompt(cfg config.Config) (prompt.Loaded, error) {
 	}
 	slog.Info("system prompt loaded", "path", cfg.SystemPromptPath, "bytes", loaded.Bytes, "sha256", loaded.SHA256)
 	return loaded, nil
+}
+
+// loadBriefingPrompts validates BRIEFINGS_DIR when set and logs content-free provenance metadata.
+func loadBriefingPrompts(cfg config.Config) (prompt.BriefingPrompts, bool, error) {
+	if cfg.BriefingsDir == "" {
+		return prompt.BriefingPrompts{}, false, nil
+	}
+	loaded, err := prompt.LoadBriefingPrompts(cfg.BriefingsDir)
+	if err != nil {
+		return prompt.BriefingPrompts{}, false, err
+	}
+	slog.Info("briefing prompt loaded", "kind", "morning", "path", loaded.Morning.Path, "bytes", loaded.Morning.Bytes, "sha256", loaded.Morning.SHA256)
+	slog.Info("briefing prompt loaded", "kind", "afternoon", "path", loaded.Afternoon.Path, "bytes", loaded.Afternoon.Bytes, "sha256", loaded.Afternoon.SHA256)
+	return loaded, true, nil
 }
 
 // agentOptions turns the configuration into agent options, offering the model the registry and

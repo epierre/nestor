@@ -38,6 +38,18 @@ var (
 	// ErrTrustedContactNotFound is returned when a trusted email contact does not exist or
 	// belongs to another user.
 	ErrTrustedContactNotFound = errors.New("trusted email contact not found")
+	// ErrBriefingScheduleNotFound is returned when a briefing schedule does not exist or belongs
+	// to another user.
+	ErrBriefingScheduleNotFound = errors.New("briefing schedule not found")
+	// ErrBriefingRunNotFound is returned when a briefing run does not exist or belongs to another
+	// user.
+	ErrBriefingRunNotFound = errors.New("briefing run not found")
+	// ErrBriefingRunAlreadyActive is returned when a manual briefing run is already in flight for
+	// the same user and kind.
+	ErrBriefingRunAlreadyActive = errors.New("briefing run already in flight")
+	// ErrBriefingCursorNotFound is returned when no afternoon mail cursor exists yet for a user's
+	// mail account.
+	ErrBriefingCursorNotFound = errors.New("briefing mail cursor not found")
 )
 
 // Channel constants for conversations.
@@ -570,6 +582,75 @@ type PendingAttachment struct {
 	SizeBytes   int64
 }
 
+// Briefing kind, trigger, and run status constants.
+const (
+	BriefingKindMorning   = "morning"
+	BriefingKindAfternoon = "afternoon"
+
+	BriefingTriggerScheduled = "scheduled"
+	BriefingTriggerCatchup   = "catchup"
+	BriefingTriggerManual    = "manual"
+
+	BriefingStatusPending      = "pending"
+	BriefingStatusRunning      = "running"
+	BriefingStatusRetrying     = "retrying"
+	BriefingStatusGenerated    = "generated"
+	BriefingStatusDelivered    = "delivered"
+	BriefingStatusFailed       = "failed"
+	BriefingStatusSkippedStale = "skipped_stale"
+)
+
+// BriefingSchedule configures one recurring proactive briefing for a user.
+type BriefingSchedule struct {
+	UserID     identity.UserID
+	Kind       string
+	Enabled    bool
+	DaysOfWeek []int      // 0=Sun..6=Sat, sorted and deduplicated
+	TimeOfDay  string     // "HH:MM"
+	Timezone   string     // optional IANA timezone; "" falls back to host TIMEZONE
+	PauseUntil string     // optional exclusive "YYYY-MM-DD"; "" means not paused
+	NextRunAt  *time.Time // nil when disabled
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// BriefingRun tracks one scheduled, catch-up, or manual proactive briefing execution.
+type BriefingRun struct {
+	ID                  int64
+	UserID              identity.UserID
+	Kind                string
+	Trigger             string
+	ScheduledLocalDate  string     // "YYYY-MM-DD" for scheduled/catchup, "" for manual
+	ScheduledAt         *time.Time // nil for manual
+	AdvancesCursor      bool
+	Status              string
+	Attempts            int
+	NextRetryAt         *time.Time
+	StartedAt           *time.Time
+	WindowStart         *time.Time
+	WindowEnd           *time.Time
+	RenderedText        string
+	ConversationID      *int64
+	ItemsScanned        int
+	ItemsIncluded       int
+	Truncated           bool
+	FailureStage        string
+	ErrorCode           string
+	CreatedAt           time.Time
+	DeliveredAt         *time.Time
+	FailureNoticeSentAt *time.Time
+}
+
+// BriefingMailCursor tracks the scheduled afternoon digest watermark for one (user, account).
+type BriefingMailCursor struct {
+	UserID          identity.UserID
+	Account         string
+	UIDValidity     uint32
+	LastUID         uint32
+	LastScheduledAt time.Time
+	UpdatedAt       time.Time
+}
+
 // Store persists conversations, messages and model calls. Every user-data method takes the user
 // ID explicitly and must call RequireUser before doing any work; ListActiveUsers reads only the
 // identity directory so background loops can visit active users one by one.
@@ -725,6 +806,53 @@ type Store interface {
 	RecordTrustedContactSend(ctx context.Context, user identity.UserID, contactEmail, threadKey string, sentAt time.Time) error
 	// ListOpenTrustedIntakeTasks returns up to limit open tasks prefixed "[From " for user.
 	ListOpenTrustedIntakeTasks(ctx context.Context, user identity.UserID, limit int) ([]Task, error)
+
+	// UpsertBriefingSchedule creates or updates one briefing schedule for user.
+	UpsertBriefingSchedule(ctx context.Context, user identity.UserID, sched BriefingSchedule) (BriefingSchedule, error)
+	// GetBriefingSchedule returns one briefing schedule for user, or ErrBriefingScheduleNotFound.
+	GetBriefingSchedule(ctx context.Context, user identity.UserID, kind string) (BriefingSchedule, error)
+	// ListBriefingSchedules returns all configured briefing schedules for user ordered by kind.
+	ListBriefingSchedules(ctx context.Context, user identity.UserID) ([]BriefingSchedule, error)
+	// EnqueueScheduledBriefingRun atomically inserts an optional scheduled/catch-up run (with
+	// ON CONFLICT DO NOTHING on (user_id, kind, scheduled_local_date)) and advances the
+	// schedule's next_run_at. Returns inserted=true when a new run row was created.
+	EnqueueScheduledBriefingRun(ctx context.Context, user identity.UserID, run *BriefingRun, kind string, nextRunAt *time.Time) (BriefingRun, bool, error)
+	// EnqueueManualBriefingRun inserts a manual briefing run (advances_cursor=false, status=pending),
+	// or returns ErrBriefingRunAlreadyActive when a manual run for (user, kind) is already in flight.
+	EnqueueManualBriefingRun(ctx context.Context, user identity.UserID, kind string) (BriefingRun, error)
+	// ClaimNextBriefingRun claims one ready run for user (pending, retryable/generated with
+	// next_retry_at <= now, or stale running with started_at <= staleRunningBefore), marking it
+	// running with started_at=now while preserving rendered_text.
+	ClaimNextBriefingRun(ctx context.Context, user identity.UserID, now, staleRunningBefore time.Time) (BriefingRun, bool, error)
+	// MarkBriefingRunGenerated persists rendered_text and collection metadata on a run and sets
+	// status='generated' before Telegram delivery.
+	MarkBriefingRunGenerated(ctx context.Context, user identity.UserID, runID int64, update BriefingRun) error
+	// MarkBriefingRunDelivered marks a briefing run delivered at deliveredAt.
+	MarkBriefingRunDelivered(ctx context.Context, user identity.UserID, runID int64, conversationID *int64, deliveredAt time.Time) error
+	// RequeueBriefingRun increments attempts and schedules nextRetryAt with the given status
+	// ('retrying' or 'generated'), failure stage, and error code.
+	RequeueBriefingRun(ctx context.Context, user identity.UserID, runID int64, status string, nextRetryAt time.Time, failureStage, errorCode string) error
+	// FailBriefingRun transitions a briefing run to terminal status='failed'.
+	FailBriefingRun(ctx context.Context, user identity.UserID, runID int64, failureStage, errorCode string) error
+	// CancelPendingBriefingRetries marks pending/retrying scheduled or catch-up runs for (user, kind)
+	// as skipped_stale and returns how many rows were updated.
+	CancelPendingBriefingRetries(ctx context.Context, user identity.UserID, kind string) (int64, error)
+	// ListUnnotifiedFailedBriefingRuns returns failed runs for user created at or after since
+	// whose failure_notice_sent_at is NULL, oldest first.
+	ListUnnotifiedFailedBriefingRuns(ctx context.Context, user identity.UserID, since time.Time) ([]BriefingRun, error)
+	// MarkBriefingFailureNoticed latches failure_notice_sent_at on a failed briefing run.
+	MarkBriefingFailureNoticed(ctx context.Context, user identity.UserID, runID int64, at time.Time) error
+	// LatestBriefingRun returns the most recent run for (user, kind), or ErrBriefingRunNotFound.
+	LatestBriefingRun(ctx context.Context, user identity.UserID, kind string) (BriefingRun, error)
+	// GetBriefingMailCursor returns the afternoon mail cursor for (user, account), or ErrBriefingCursorNotFound.
+	GetBriefingMailCursor(ctx context.Context, user identity.UserID, account string) (BriefingMailCursor, error)
+	// ListBriefingMailCursors returns all afternoon mail cursors for user ordered by account.
+	ListBriefingMailCursors(ctx context.Context, user identity.UserID) ([]BriefingMailCursor, error)
+	// UpsertBriefingMailCursor creates or updates the afternoon mail cursor for (user, account).
+	UpsertBriefingMailCursor(ctx context.Context, user identity.UserID, cursor BriefingMailCursor) (BriefingMailCursor, error)
+	// GetIndexedEmailsByUIDs batch-loads indexed messages and attachment metadata for
+	// (user, account, folder, uidvalidity, uid IN uids).
+	GetIndexedEmailsByUIDs(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, uids []uint32) ([]IndexedEmailDetail, error)
 }
 
 // RequireUser returns an error unless ctx carries user, so that a call made outside a user's

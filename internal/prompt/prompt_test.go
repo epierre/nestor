@@ -237,3 +237,112 @@ func TestLoadForEval(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadBriefingPromptsValidation(t *testing.T) {
+	t.Run("repo config/briefings prompts are valid and comment-free", func(t *testing.T) {
+		dir, err := RepoBriefingsDir()
+		if err != nil {
+			t.Fatalf("RepoBriefingsDir: %v", err)
+		}
+		got, err := LoadBriefingPrompts(dir)
+		if err != nil {
+			t.Fatalf("LoadBriefingPrompts(%q): %v", dir, err)
+		}
+		for name, p := range map[string]Loaded{"morning.md": got.Morning, "afternoon.md": got.Afternoon} {
+			if p.Bytes <= 0 || p.Bytes > MaxBytes {
+				t.Errorf("%s bytes = %d, want 1..%d", name, p.Bytes, MaxBytes)
+			}
+			if !strings.HasPrefix(p.SHA256, "sha256:") {
+				t.Errorf("%s sha256 = %q, want sha256: prefix", name, p.SHA256)
+			}
+			if strings.Contains(p.Text, "<!--") {
+				t.Errorf("%s must not contain HTML comments", name)
+			}
+		}
+	})
+
+	writePair := func(t *testing.T, morning, afternoon []byte) string {
+		t.Helper()
+		dir := t.TempDir()
+		if morning != nil {
+			if err := os.WriteFile(filepath.Join(dir, "morning.md"), morning, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if afternoon != nil {
+			if err := os.WriteFile(filepath.Join(dir, "afternoon.md"), afternoon, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+
+	tests := []struct {
+		name        string
+		setup       func(t *testing.T) string
+		wantErrSubs []string
+	}{
+		{
+			name:        "empty dir rejected",
+			setup:       func(*testing.T) string { return "  " },
+			wantErrSubs: []string{"BRIEFINGS_DIR"},
+		},
+		{
+			name:        "missing morning.md rejected",
+			setup:       func(t *testing.T) string { return writePair(t, nil, []byte("Afternoon")) },
+			wantErrSubs: []string{"BRIEFINGS_DIR", "morning.md"},
+		},
+		{
+			name:        "missing afternoon.md rejected",
+			setup:       func(t *testing.T) string { return writePair(t, []byte("Morning"), nil) },
+			wantErrSubs: []string{"BRIEFINGS_DIR", "afternoon.md"},
+		},
+		{
+			name: "directory as morning.md rejected",
+			setup: func(t *testing.T) string {
+				dir := writePair(t, nil, []byte("Afternoon"))
+				if err := os.Mkdir(filepath.Join(dir, "morning.md"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return dir
+			},
+			wantErrSubs: []string{"BRIEFINGS_DIR", "morning.md", "regular"},
+		},
+		{
+			name:        "empty afternoon.md rejected",
+			setup:       func(t *testing.T) string { return writePair(t, []byte("Morning"), []byte(" \n\t ")) },
+			wantErrSubs: []string{"BRIEFINGS_DIR", "afternoon.md", "empty"},
+		},
+		{
+			name:        "NUL byte rejected",
+			setup:       func(t *testing.T) string { return writePair(t, []byte("Morn\x00ing"), []byte("Afternoon")) },
+			wantErrSubs: []string{"BRIEFINGS_DIR", "morning.md", "NUL"},
+		},
+		{
+			name:        "invalid UTF-8 rejected",
+			setup:       func(t *testing.T) string { return writePair(t, []byte("Morning"), []byte{0xff, 0xfe}) },
+			wantErrSubs: []string{"BRIEFINGS_DIR", "afternoon.md", "UTF-8"},
+		},
+		{
+			name: "oversized prompt rejected",
+			setup: func(t *testing.T) string {
+				return writePair(t, []byte(strings.Repeat("a", MaxBytes+1)), []byte("Afternoon"))
+			},
+			wantErrSubs: []string{"BRIEFINGS_DIR", "morning.md", "4096"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := LoadBriefingPrompts(tt.setup(t))
+			if err == nil {
+				t.Fatal("LoadBriefingPrompts succeeded, want error")
+			}
+			for _, sub := range tt.wantErrSubs {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error %q does not contain %q", err, sub)
+				}
+			}
+		})
+	}
+}

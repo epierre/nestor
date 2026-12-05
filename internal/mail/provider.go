@@ -51,6 +51,7 @@ var (
 	ErrCustomKeywordsUnsupported = errors.New("imap server does not allow custom keywords (PERMANENTFLAGS lacks \\*)")
 	ErrDraftsFolderNotFound      = errors.New("drafts folder not found")
 	ErrMessageNotFound           = errors.New("message not found")
+	ErrIMAPAuthFailed            = errors.New("imap authentication failed")
 )
 
 // IMAPConfig configures one IMAP connection. Secret must never be logged.
@@ -157,6 +158,39 @@ type SendResult struct {
 	MessageID string
 }
 
+// InboxScanRequest configures a read-only EXAMINE INBOX window scan for proactive briefings.
+type InboxScanRequest struct {
+	Folder string    // defaults to "INBOX"
+	Since  time.Time // padded back by 24h for IMAP SEARCH SINCE
+	// SelectBodiesFor is called while the read-only IMAP session is open, receiving UIDVALIDITY
+	// and all fetched headers, and returns UIDs whose bodies should be fetched via BODY.PEEK on
+	// the same session without modifying \Seen.
+	SelectBodiesFor func(uidvalidity uint32, headers []InboxMessageHeader) []uint32
+}
+
+// InboxMessageHeader carries live INBOX metadata fetched under EXAMINE without altering \Seen.
+type InboxMessageHeader struct {
+	UID          uint32
+	InternalDate time.Time
+	Date         time.Time
+	From         string
+	To           []string
+	Cc           []string
+	Subject      string
+	MessageID    string
+	Unread       bool
+	Keywords     []string
+	Attachments  []AttachmentMeta
+	Body         string // populated only for UIDs returned by SelectBodiesFor
+}
+
+// InboxScanResult holds the live read-only EXAMINE INBOX snapshot.
+type InboxScanResult struct {
+	UIDValidity uint32
+	MaxUID      uint32
+	Messages    []InboxMessageHeader
+}
+
 // IMAPTestResult summarizes an IMAP connectivity and capability check.
 type IMAPTestResult struct {
 	DraftsFolder   string
@@ -172,6 +206,7 @@ type Provider interface {
 	SendMessage(ctx context.Context, cfg SMTPConfig, req SendRequest) (SendResult, error)
 	TestIMAP(ctx context.Context, cfg IMAPConfig) (IMAPTestResult, error)
 	TestSMTP(ctx context.Context, cfg SMTPConfig) error
+	ScanInboxWindow(ctx context.Context, cfg IMAPConfig, req InboxScanRequest) (InboxScanResult, error)
 }
 
 func fmtPortAddr(host string, port int) string {
