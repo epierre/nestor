@@ -45,40 +45,68 @@ func NewRegistry() *Registry {
 // Register adds a tool to the registry. It validates and compiles the tool's schema.
 // It returns an error if a tool with the same name exists or if the schema is invalid.
 func (r *Registry) Register(t Tool) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	name := t.Name()
 	if name == "" {
 		return errors.New("tool name cannot be empty")
 	}
+	sch, err := compileToolSchema(name, t.Schema())
+	if err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	if _, exists := r.tools[name]; exists {
 		return fmt.Errorf("%w: %q", ErrAlreadyExists, name)
 	}
-
-	var sch *jsonschema.Schema
-	rawSchema := t.Schema()
-	if len(bytes.TrimSpace(rawSchema)) > 0 {
-		doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(rawSchema))
-		if err != nil {
-			return fmt.Errorf("invalid tool schema: %w", err)
-		}
-		c := jsonschema.NewCompiler()
-		url := fmt.Sprintf("schema://%s.json", name)
-		if err := c.AddResource(url, doc); err != nil {
-			return fmt.Errorf("add schema resource: %w", err)
-		}
-		compiled, err := c.Compile(url)
-		if err != nil {
-			return fmt.Errorf("compile tool schema: %w", err)
-		}
-		sch = compiled
-	}
-
 	r.tools[name] = t
 	r.schemas[name] = sch
 	r.order = append(r.order, name)
 	return nil
+}
+
+// Replace atomically replaces an already-registered tool and its compiled JSON schema in place,
+// preserving registration order. It returns ErrNotFound if no tool with t.Name() is registered.
+func (r *Registry) Replace(t Tool) error {
+	name := t.Name()
+	if name == "" {
+		return errors.New("tool name cannot be empty")
+	}
+	sch, err := compileToolSchema(name, t.Schema())
+	if err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, exists := r.tools[name]; !exists {
+		return fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	r.tools[name] = t
+	r.schemas[name] = sch
+	return nil
+}
+
+func compileToolSchema(name string, rawSchema json.RawMessage) (*jsonschema.Schema, error) {
+	if len(bytes.TrimSpace(rawSchema)) == 0 {
+		return nil, nil
+	}
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(rawSchema))
+	if err != nil {
+		return nil, fmt.Errorf("invalid tool schema: %w", err)
+	}
+	c := jsonschema.NewCompiler()
+	url := fmt.Sprintf("schema://%s.json", name)
+	if err := c.AddResource(url, doc); err != nil {
+		return nil, fmt.Errorf("add schema resource: %w", err)
+	}
+	compiled, err := c.Compile(url)
+	if err != nil {
+		return nil, fmt.Errorf("compile tool schema: %w", err)
+	}
+	return compiled, nil
 }
 
 // Lookup finds a tool by name, or returns ErrNotFound if unknown.
@@ -143,6 +171,49 @@ func (r *Registry) Tools() []model.Tool {
 		})
 	}
 	return out
+}
+
+// InvokeRead looks up a RiskRead tool, verifies it is enabled for the user in ctx, validates
+// args, and executes it. Non-read tools are refused.
+func (r *Registry) InvokeRead(ctx context.Context, name string, args json.RawMessage) (Result, error) {
+	user, err := identity.UserFrom(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	tl, err := r.Lookup(name)
+	if err != nil {
+		return Result{}, err
+	}
+	if tl.Risk() != RiskRead {
+		return Result{}, fmt.Errorf("%w: tool %q is not read-only", ErrCriticalRefusal, name)
+	}
+	if !Enabled(ctx, tl, user) {
+		return Result{}, fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	if err := r.Validate(name, args); err != nil {
+		return Result{}, err
+	}
+	return tl.Execute(ctx, args)
+}
+
+// InvokeApprovedChild executes a tool on behalf of an already-approved RiskCritical parent tool
+// (such as propose_trusted_meeting running inside internal/approval).
+func (r *Registry) InvokeApprovedChild(ctx context.Context, name string, args json.RawMessage) (Result, error) {
+	user, err := identity.UserFrom(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	tl, err := r.Lookup(name)
+	if err != nil {
+		return Result{}, err
+	}
+	if !Enabled(ctx, tl, user) {
+		return Result{}, fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	if err := r.Validate(name, args); err != nil {
+		return Result{}, err
+	}
+	return tl.Execute(ctx, args)
 }
 
 // Validate checks that args are a strict JSON object with no duplicate keys or trailing tokens,

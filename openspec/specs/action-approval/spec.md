@@ -90,11 +90,15 @@ The system SHALL identify pending actions with random identifiers that do not re
 - **THEN** their identifiers are not sequential numbers
 
 ### Requirement: Execute at most once
-The system SHALL execute an approved action at most once regardless of how many times Approve is activated.
+The system SHALL execute an approved action at most once regardless of how many times Approve is activated, and SHALL pass an approved-critical-execution marker in context to `tool.Execute`.
 
 #### Scenario: Double tap
 - **WHEN** the user taps Approve twice in quick succession
 - **THEN** the tool executes exactly once and the second tap yields "This action is no longer pending"
+
+#### Scenario: Approved execution carries the approved-critical-execution marker
+- **WHEN** the gate executes an approved critical tool
+- **THEN** the context passed to `tool.Execute` reports true for `IsApprovedCriticalExecution(ctx)`
 
 ### Requirement: Rejection
 The system SHALL mark an action rejected when its user taps Reject, never execute it, and inform the model in that user's conversation that it was rejected.
@@ -183,3 +187,29 @@ The system SHALL report an approved action whose outcome is unknown to its owner
 #### Scenario: Notice not shown to another user
 - **WHEN** another user sends a message while the owner's notice is undelivered
 - **THEN** the other user receives nothing about the owner's action
+
+### Requirement: Telegram-only approval routing for email-originated critical actions
+Any `RiskCritical` tool call proposed during an `'email'` conversation SHALL scope its `pending_actions` row to that conversation, MUST send its approval card solely to the owning user's Telegram DM (via channel-boundary resolution), and MUST execute exclusively in response to a Telegram button callback from that user—never from an email reply.
+
+#### Scenario: Critical tool proposed during email turn sends approval card to owner Telegram DM and never executes on email reply
+- **WHEN** the model proposes `mail_send` during user A's `'email'` thread turn, and user A later replies by email saying `"Yes, approve and send it"` without tapping Approve in Telegram
+- **THEN** the approval card is delivered to user A's Telegram DM with Approve and Reject controls, the email reply triggers zero `RiskCritical` execution, and the action executes only once user A taps Approve in Telegram
+
+#### Scenario: Undelivered approval card from email turn when Telegram is unreachable is retried on next owner message or sweep
+- **WHEN** an approval card proposed during an email turn fails to send because Telegram is temporarily unreachable
+- **THEN** the action stays `proposed` with `card_sent_at IS NULL`, and a subsequent owner message or periodic approval sweep retries delivery to user A's Telegram DM once
+
+#### Scenario: Open pending actions stay scoped to their originating conversation
+- **WHEN** user A has an open `proposed` action originating from email thread `<t1@example.com>` and sends a message in Telegram or in email thread `<t2@example.com>`
+- **THEN** model requests in Telegram and `<t2@example.com>` do not reconstruct or supersede `<t1@example.com>`'s pending proposal
+
+### Requirement: Telegram approval gate for trusted-contact meeting bookings
+`propose_trusted_meeting` (`risk: critical`, Decision B1) SHALL propose a pending action whose approval card is delivered to the owning user's Telegram DM showing the trusted contact's name/email, proposed start/end time, meeting title, and confirmation reply summary, and MUST execute calendar event creation and the confirmation email to the contact's thread ONLY when the owner taps Approve in Telegram.
+
+#### Scenario: Owner approves trusted-contact meeting card in Telegram
+- **WHEN** a Tier 2 receptionist turn calls `propose_trusted_meeting` and the owner taps Approve on the Telegram DM card
+- **THEN** no calendar event or confirmation email is sent during the email turn, and upon approval `nestor` creates the calendar event and sends the confirmation reply to the contact's thread once
+
+#### Scenario: Owner rejects or expires trusted-contact meeting card
+- **WHEN** the owner taps Reject on a `propose_trusted_meeting` card or the card expires
+- **THEN** zero calendar events are created and zero confirmation emails are sent to the trusted contact

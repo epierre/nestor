@@ -327,6 +327,20 @@ func (c *Channel) notifyPart(ctx context.Context, chatID int64, text string) err
 	return nil
 }
 
+// ContextWithDMChat returns a copy of ctx carrying user's Telegram DM chat routing address
+// without exposing the Telegram identity outside this package.
+func (c *Channel) ContextWithDMChat(ctx context.Context, user identity.UserID) (context.Context, error) {
+	external, err := c.identities.ExternalIdentity(identity.WithUser(ctx, user), user, platform)
+	if err != nil {
+		return ctx, fmt.Errorf("resolve dm chat for user %d: %w", user, err)
+	}
+	chatID, err := strconv.ParseInt(external, 10, 64)
+	if err != nil {
+		return ctx, fmt.Errorf("resolve dm chat for user %d: telegram identity is not numeric", user)
+	}
+	return channel.WithChat(identity.WithUser(ctx, user), chatID), nil
+}
+
 // NotifyUser sends text to user's private chat in one attempt, like Notify. A private chat's ID is
 // the user's Telegram ID, so that ID is looked up here and never leaves the channel.
 func (c *Channel) NotifyUser(ctx context.Context, user identity.UserID, text string) error {
@@ -472,6 +486,12 @@ type apiError struct {
 
 func (e *apiError) Error() string {
 	return fmt.Sprintf("telegram %s: status %d: %s", e.Method, e.Code, e.Description)
+}
+
+// IsPermanentError reports a Telegram Bot API refusal that retrying cannot fix, such as a user
+// who blocked the bot (HTTP 4xx other than 429).
+func IsPermanentError(err error) bool {
+	return isPermanent(err)
 }
 
 // isPermanent reports a refusal that retrying cannot fix, such as a user who blocked the bot.

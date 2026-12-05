@@ -46,16 +46,20 @@ func TestLoadValid(t *testing.T) {
 			{ID: 123, DisplayName: "Owner"},
 			{ID: 456, DisplayName: "Ana: the second"},
 		},
-		DatabaseURL:        env["DATABASE_URL"],
-		LLMBaseURL:         "http://litellm:4000/v1",
-		LLMAPIKey:          testAPIKey,
-		LLMModel:           "strong",
-		WebSearchModel:     "web-search",
-		HistoryLimit:       12,
-		MaxLoopIterations:  3,
-		ApprovalTTL:        24 * time.Hour,
-		ApprovalStaleAfter: 5 * time.Minute,
-		Timezone:           "Europe/Zurich",
+		DatabaseURL:              env["DATABASE_URL"],
+		LLMBaseURL:               "http://litellm:4000/v1",
+		LLMAPIKey:                testAPIKey,
+		LLMModel:                 "strong",
+		WebSearchModel:           "web-search",
+		HistoryLimit:             12,
+		MaxLoopIterations:        3,
+		ApprovalTTL:              24 * time.Hour,
+		ApprovalStaleAfter:       5 * time.Minute,
+		MailIntakeSweepInterval:  30 * time.Second,
+		BriefingModel:            "strong",
+		BriefingSynthesisTimeout: 60 * time.Second,
+		BriefingTickInterval:     30 * time.Second,
+		Timezone:                 "Europe/Zurich",
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("got %+v, want %+v", cfg, want)
@@ -528,5 +532,50 @@ func TestSystemPromptFileOptionalInLoad(t *testing.T) {
 				t.Errorf("SystemPromptPath = %q, want %q", cfg.SystemPromptPath, tt.want)
 			}
 		})
+	}
+}
+
+func TestAdminSubcommandsRunWithoutBriefingsDir(t *testing.T) {
+	// Administrative CLI subcommands (credentials, db, mcp, skills) load configuration without
+	// BRIEFINGS_DIR set and without touching briefing prompt files on disk.
+	env := validEnv()
+	cfg, err := load(env)
+	if err != nil {
+		t.Fatalf("Load without BRIEFINGS_DIR: %v", err)
+	}
+	if cfg.BriefingsDir != "" {
+		t.Errorf("BriefingsDir = %q, want empty", cfg.BriefingsDir)
+	}
+	if cfg.BriefingModel != "cheap" {
+		t.Errorf("BriefingModel = %q, want cheap", cfg.BriefingModel)
+	}
+	if cfg.BriefingSynthesisTimeout != 60*time.Second {
+		t.Errorf("BriefingSynthesisTimeout = %v, want 60s", cfg.BriefingSynthesisTimeout)
+	}
+	if cfg.BriefingTickInterval != 30*time.Second {
+		t.Errorf("BriefingTickInterval = %v, want 30s", cfg.BriefingTickInterval)
+	}
+
+	// Non-existent BRIEFINGS_DIR also does no disk I/O in config.Load; daemon run() validates it.
+	env["BRIEFINGS_DIR"] = "  /nonexistent/briefings  "
+	env["BRIEFING_MODEL"] = "strong"
+	env["BRIEFING_SYNTHESIS_TIMEOUT"] = "90s"
+	env["BRIEFING_TICK_INTERVAL"] = "15s"
+	cfg, err = load(env)
+	if err != nil {
+		t.Fatalf("Load with BRIEFINGS_DIR: %v", err)
+	}
+	if cfg.BriefingsDir != "/nonexistent/briefings" || cfg.BriefingModel != "strong" ||
+		cfg.BriefingSynthesisTimeout != 90*time.Second || cfg.BriefingTickInterval != 15*time.Second {
+		t.Errorf("unexpected briefing config: %+v", cfg)
+	}
+
+	// Invalid durations are rejected.
+	for _, key := range []string{"BRIEFING_SYNTHESIS_TIMEOUT", "BRIEFING_TICK_INTERVAL"} {
+		bad := validEnv()
+		bad[key] = "-5s"
+		if _, err := load(bad); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("Load(%s=-5s) err = %v, want error naming %s", key, err, key)
+		}
 	}
 }

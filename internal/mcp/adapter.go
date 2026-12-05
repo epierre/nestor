@@ -17,6 +17,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/epierre/nestor/internal/approval"
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/mcp/config"
 	"github.com/epierre/nestor/internal/store"
@@ -78,20 +79,25 @@ type fixedSession struct{ s *Session }
 func (f fixedSession) sessionFor(context.Context) (*Session, error) { return f.s, nil }
 
 // Registrar adds the allowlisted tools of MCP servers to Registry, named <server>__<tool>. A tool
-// is registered only while the version it is served with is the one an administrator approved;
-// the model is sent the approved description and schema. Risk comes from the configuration, and
-// annotations the server sends are ignored. Alerts may be nil, in which case alerts are only
-// logged.
+// is registered only after an administrator approves its description and schema; once approved, it
+// stays active using its approved description and schema even if the live server changes, until
+// re-approved or revoked. Risk comes from the configuration, and annotations the server sends are
+// ignored. Alerts may be nil, in which case alerts are only logged.
 type Registrar struct {
 	Registry *tools.Registry
 	Pins     PinStore
 	Alerts   Alerter
 }
 
+type registeredPin struct {
+	hash    string
+	drifted bool
+}
+
 // Register adds server's approved tools, with every call running on s. A tool that the server
 // does not offer, or whose name is already registered, is an error.
 func (r *Registrar) Register(ctx context.Context, server config.Server, s *Session) error {
-	_, err := r.register(ctx, server, s, fixedSession{s}, nil)
+	_, err := r.register(ctx, server, s, fixedSession{s}, nil, false)
 	return err
 }
 
@@ -103,14 +109,27 @@ func (r *Registrar) RegisterUser(ctx context.Context, server config.Server, user
 	if err != nil {
 		return fmt.Errorf("server %q: %w", server.Name, err)
 	}
-	_, err = r.register(ctx, server, listing, users, nil)
+	_, err = r.register(ctx, server, listing, users, nil, false)
 	return err
 }
 
-// register adds server's approved tools and returns the names of all its tools now registered,
-// also on error, so a caller can remove them again. Tools named in current were registered by an
-// earlier call: those still approved are kept as they are rather than registered again.
-func (r *Registrar) register(ctx context.Context, server config.Server, listing *Session, conn connector, current []string) (names []string, err error) {
+type changedToolSummary struct {
+	name string
+	kind string
+}
+
+// register reconciles server's allowlisted tools against Registry and returns all tools now
+// registered keyed by <server>__<tool> (also on error, so a caller can remove them cleanly).
+// Pre-existing tools in current whose approved pin hash and drift state changed are replaced
+// atomically in place.
+func (r *Registrar) register(
+	ctx context.Context,
+	server config.Server,
+	listing *Session,
+	conn connector,
+	current map[string]registeredPin,
+	startup bool,
+) (next map[string]registeredPin, err error) {
 	offered, err := listing.ListTools(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("server %q: %w", server.Name, err)
@@ -120,64 +139,116 @@ func (r *Registrar) register(ctx context.Context, server config.Server, listing 
 		byName[t.Name] = t
 	}
 
-	for name, cfg := range server.Tools {
+	toolNames := make([]string, 0, len(server.Tools))
+	for name := range server.Tools {
+		toolNames = append(toolNames, name)
+	}
+	slices.Sort(toolNames)
+
+	type liveTool struct {
+		name string
+		cfg  config.Tool
+		pin  store.ToolPin
+	}
+	liveTools := make([]liveTool, 0, len(toolNames))
+	for _, name := range toolNames {
 		remote, ok := byName[name]
 		if !ok {
-			return names, fmt.Errorf("server %q does not offer allowlisted tool %q", server.Name, name)
+			return nil, fmt.Errorf("server %q does not offer allowlisted tool %q", server.Name, name)
 		}
 		schema, err := json.Marshal(remote.InputSchema)
 		if err != nil {
-			return names, fmt.Errorf("server %q tool %q: marshal input schema: %w", server.Name, name, err)
+			return nil, fmt.Errorf("server %q tool %q: marshal input schema: %w", server.Name, name, err)
 		}
-		live := store.ToolPin{
-			Server:      server.Name,
-			Tool:        name,
-			Description: remote.Description,
-			SchemaJSON:  schema,
-			Hash:        pinHash(remote.Description, schema),
+		liveTools = append(liveTools, liveTool{
+			name: name,
+			cfg:  server.Tools[name],
+			pin: store.ToolPin{
+				Server:      server.Name,
+				Tool:        name,
+				Description: remote.Description,
+				SchemaJSON:  schema,
+				Hash:        pinHash(remote.Description, schema),
+			},
+		})
+	}
+
+	var (
+		newTools     []string
+		changedTools []changedToolSummary
+	)
+	defer func() {
+		if len(newTools) > 0 || len(changedTools) > 0 {
+			r.sendSummaryAlert(ctx, server.Name, newTools, changedTools)
 		}
-		state, err := r.Pins.RecordToolSeen(ctx, live)
+	}()
+
+	next = make(map[string]registeredPin, len(liveTools))
+	for _, lt := range liveTools {
+		state, err := r.Pins.RecordToolSeen(ctx, lt.pin)
 		if err != nil {
-			return names, fmt.Errorf("server %q tool %q: record pin: %w", server.Name, name, err)
+			return next, fmt.Errorf("server %q tool %q: record pin: %w", server.Name, lt.name, err)
 		}
 		pin := state.Approved
-		switch {
-		case pin == nil:
-			slog.WarnContext(ctx, "mcp tool waiting for approval", "server", server.Name, "tool", name)
-			if state.NewlySeen {
-				r.alert(ctx, newToolText(live))
-			}
-			continue
-		case pin.Hash != live.Hash:
-			slog.ErrorContext(ctx, "mcp tool pin mismatch: tool disabled until re-approved",
-				"server", server.Name, "tool", name, "pinned_hash", pin.Hash, "live_hash", live.Hash)
-			if state.NewlySeen {
-				r.alert(ctx, changedToolText(*pin, live))
+		if pin == nil {
+			slog.WarnContext(ctx, "mcp tool waiting for approval", "server", server.Name, "tool", lt.name)
+			if startup || state.NewlySeen {
+				newTools = append(newTools, lt.name)
 			}
 			continue
 		}
-		if fullName := server.Name + namespaceSep + name; slices.Contains(current, fullName) {
-			names = append(names, fullName)
-			continue
+
+		drifted := pin.Hash != lt.pin.Hash
+		if drifted {
+			slog.WarnContext(ctx, "mcp tool pin mismatch: keeping approved pin active",
+				"server", server.Name, "tool", lt.name, "pinned_hash", pin.Hash, "live_hash", lt.pin.Hash)
+			if startup || state.NewlySeen {
+				changedTools = append(changedTools, changedToolSummary{
+					name: lt.name,
+					kind: driftKind(*pin, lt.pin),
+				})
+			}
+		} else if state.NewlySeen {
+			slog.InfoContext(ctx, "mcp tool matches approved pin again",
+				"server", server.Name, "tool", lt.name, "pinned_hash", pin.Hash)
 		}
+
+		fullName := server.Name + namespaceSep + lt.name
+		desired := registeredPin{hash: pin.Hash, drifted: drifted}
 		adapted := &adapterTool{
 			server:      server.Name,
-			remote:      name,
-			name:        server.Name + namespaceSep + name,
-			risk:        cfg.Risk,
+			remote:      lt.name,
+			name:        fullName,
+			risk:        lt.cfg.Risk,
 			description: pin.Description,
 			schema:      pin.SchemaJSON,
+			pinHash:     pin.Hash,
+			drifted:     drifted,
 			conn:        conn,
 			timeout:     orDefault(server.Timeout, defaultTimeout),
 			maxBytes:    orDefault(server.MaxResultBytes, defaultMaxResultBytes),
 			users:       server.Users,
 		}
-		if err := r.Registry.Register(adapted); err != nil {
-			return names, fmt.Errorf("register %q: %w", adapted.name, err)
+		if prev, ok := current[fullName]; ok {
+			if prev != desired {
+				if err := r.Registry.Replace(adapted); err != nil {
+					return next, fmt.Errorf("replace %q: %w", adapted.name, err)
+				}
+				if prev.hash != desired.hash {
+					slog.InfoContext(ctx, "mcp tool pin updated",
+						"server", server.Name, "tool", lt.name,
+						"old_hash", prev.hash, "new_hash", desired.hash)
+				}
+			}
+			next[fullName] = desired
+			continue
 		}
-		names = append(names, adapted.name)
+		if err := r.Registry.Register(adapted); err != nil {
+			return next, fmt.Errorf("register %q: %w", adapted.name, err)
+		}
+		next[fullName] = desired
 	}
-	return names, nil
+	return next, nil
 }
 
 // adapterTool exposes one allowlisted MCP tool as a registry tool.
@@ -189,6 +260,8 @@ type adapterTool struct {
 	// description and schema are the pinned ones; the live text is never sent to the model.
 	description string
 	schema      json.RawMessage
+	pinHash     string
+	drifted     bool
 	conn        connector
 	timeout     time.Duration
 	maxBytes    int
@@ -413,6 +486,9 @@ func (e *toolResultError) LogValue() slog.Value {
 func (t *adapterTool) Execute(ctx context.Context, args json.RawMessage) (tools.Result, error) {
 	callCtx, cancel := context.WithTimeout(ctx, t.timeout)
 	defer cancel()
+	if t.risk != tools.RiskCritical {
+		callCtx = approval.WithoutApprovedCriticalExecution(callCtx)
+	}
 
 	session, err := t.conn.sessionFor(callCtx)
 	if err != nil {
@@ -420,6 +496,13 @@ func (t *adapterTool) Execute(ctx context.Context, args json.RawMessage) (tools.
 	}
 	res, err := session.CallTool(callCtx, t.remote, args)
 	if err != nil {
+		reason := "transport_error"
+		if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			reason = "timeout"
+		}
+		slog.WarnContext(ctx, "mcp tool call failed",
+			"server", t.server, "tool", t.name,
+			"pin_hash", t.pinHash, "pin_drifted", t.drifted, "reason", reason)
 		if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 			return tools.Result{}, fmt.Errorf("mcp tool %s timed out after %s: %w", t.name, t.timeout, context.DeadlineExceeded)
 		}
@@ -427,6 +510,9 @@ func (t *adapterTool) Execute(ctx context.Context, args json.RawMessage) (tools.
 	}
 	text := resultText(res)
 	if res.IsError {
+		slog.WarnContext(ctx, "mcp tool returned error",
+			"server", t.server, "tool", t.name,
+			"pin_hash", t.pinHash, "pin_drifted", t.drifted, "reason", "is_error")
 		return tools.Result{}, &toolResultError{text: text}
 	}
 	content, truncated := capResult(text, t.maxBytes)
@@ -447,33 +533,153 @@ func capResult(text string, max int) (string, bool) {
 	return fmt.Sprintf("%s\n[truncated: %d bytes omitted]", text[:cut], len(text)-cut), true
 }
 
-func (r *Registrar) alert(ctx context.Context, text string) {
+const maxAlertUTF16 = 3800
+
+func (r *Registrar) sendSummaryAlert(ctx context.Context, server string, newTools []string, changedTools []changedToolSummary) {
 	if r.Alerts == nil {
+		changedNames := make([]string, 0, len(changedTools))
+		for _, c := range changedTools {
+			changedNames = append(changedNames, c.name)
+		}
+		slog.InfoContext(ctx, "mcp tool summary pending",
+			"server", server, "new_tools", newTools, "changed_tools", changedNames)
 		return
 	}
-	if err := r.Alerts.AlertAdmin(ctx, text); err != nil {
-		slog.ErrorContext(ctx, "mcp admin alert not sent", "error", err)
+	msg := formatServerSummaryAlert(server, newTools, changedTools)
+	for _, chunk := range splitAlertChunks(msg, maxAlertUTF16) {
+		if err := r.Alerts.AlertAdmin(ctx, chunk); err != nil {
+			slog.ErrorContext(ctx, "mcp admin alert not sent",
+				"server", server, "new_tools", len(newTools), "changed_tools", len(changedTools), "error", err)
+			return
+		}
 	}
 }
 
-// newToolText asks the administrator to review a tool seen for the first time.
-func newToolText(live store.ToolPin) string {
-	return fmt.Sprintf("New MCP tool %s%s%s is waiting for approval.\n\nDescription:\n%s\n\n%s",
-		live.Server, namespaceSep, live.Tool, live.Description, approveHint(live))
-}
-
-// changedToolText shows the administrator what changed in a tool that is now disabled.
-func changedToolText(approved, live store.ToolPin) string {
-	text := fmt.Sprintf("MCP tool %s%s%s changed and is disabled until re-approved.\n\nOld description:\n%s\n\nNew description:\n%s\n\n",
-		live.Server, namespaceSep, live.Tool, approved.Description, live.Description)
-	if approved.Description == live.Description {
-		text += "Only the input schema changed.\n\n"
+func formatServerSummaryAlert(server string, newTools []string, changedTools []changedToolSummary) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "MCP server %s:\n", server)
+	allTools := make([]string, 0, len(newTools)+len(changedTools))
+	if len(newTools) > 0 {
+		fmt.Fprintf(&b, "- Awaiting approval (disabled): %s\n", strings.Join(newTools, ", "))
+		allTools = append(allTools, newTools...)
 	}
-	return text + approveHint(live)
+	changedNames := make([]string, 0, len(changedTools))
+	if len(changedTools) > 0 {
+		labels := make([]string, 0, len(changedTools))
+		for _, c := range changedTools {
+			labels = append(labels, fmt.Sprintf("%s (%s)", c.name, c.kind))
+			changedNames = append(changedNames, c.name)
+		}
+		fmt.Fprintf(&b, "- Changed (active using previous pin): %s\n", strings.Join(labels, ", "))
+		allTools = append(allTools, changedNames...)
+	}
+	slices.Sort(allTools)
+	b.WriteByte('\n')
+	fmt.Fprintf(&b, "Inspect: nestor mcp status %s\n", server)
+	fmt.Fprintf(&b, "Review & approve: nestor mcp approve %s %s", server, strings.Join(allTools, " "))
+	if len(changedNames) > 0 {
+		fmt.Fprintf(&b, "\nDisable changed: nestor mcp revoke %s %s", server, strings.Join(changedNames, " "))
+	}
+	return b.String()
 }
 
-func approveHint(live store.ToolPin) string {
-	return fmt.Sprintf("Approve after review with: nestor mcp approve %s %s", live.Server, live.Tool)
+func splitAlertChunks(text string, maxUTF16 int) []string {
+	if utf16RuneLen(text) <= maxUTF16 {
+		return []string{text}
+	}
+	lines := strings.Split(text, "\n")
+	var (
+		chunks []string
+		cur    strings.Builder
+	)
+	flush := func() {
+		if cur.Len() > 0 {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, line := range lines {
+		add := line
+		if cur.Len() > 0 {
+			add = "\n" + line
+		}
+		if cur.Len() > 0 && utf16RuneLen(cur.String())+utf16RuneLen(add) > maxUTF16 {
+			flush()
+			add = line
+		}
+		if utf16RuneLen(add) > maxUTF16 {
+			flush()
+			chunks = append(chunks, splitLongUTF16(add, maxUTF16)...)
+			continue
+		}
+		cur.WriteString(add)
+	}
+	flush()
+	return chunks
+}
+
+func splitLongUTF16(s string, maxUTF16 int) []string {
+	var (
+		out   []string
+		b     strings.Builder
+		units int
+	)
+	for _, r := range s {
+		n := utf16.RuneLen(r)
+		if units+n > maxUTF16 && b.Len() > 0 {
+			out = append(out, b.String())
+			b.Reset()
+			units = 0
+		}
+		b.WriteRune(r)
+		units += n
+	}
+	if b.Len() > 0 {
+		out = append(out, b.String())
+	}
+	return out
+}
+
+func utf16RuneLen(s string) int {
+	n := 0
+	for _, r := range s {
+		n += utf16.RuneLen(r)
+	}
+	return n
+}
+
+func driftKind(approved, live store.ToolPin) string {
+	descChanged := approved.Description != live.Description
+	schemaChanged := !schemasEqual(approved.SchemaJSON, live.SchemaJSON)
+	switch {
+	case descChanged && schemaChanged:
+		return "description + schema"
+	case descChanged:
+		return "description"
+	case schemaChanged:
+		return "schema"
+	default:
+		return "definition"
+	}
+}
+
+func schemasEqual(a, b []byte) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	var va, vb any
+	if err := json.Unmarshal(a, &va); err != nil {
+		return false
+	}
+	if err := json.Unmarshal(b, &vb); err != nil {
+		return false
+	}
+	ca, errA := json.Marshal(va)
+	cb, errB := json.Marshal(vb)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(ca, cb)
 }
 
 // pinHash identifies a tool's description and schema together.

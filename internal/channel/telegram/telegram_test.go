@@ -1005,3 +1005,23 @@ func TestApprovalMaxPreviewFitsAllTemplates(t *testing.T) {
 		})
 	}
 }
+
+func TestTelegramContextWithDMChat(t *testing.T) {
+	st := testutil.NewFakeStore()
+	const user identity.UserID = 42
+	st.AddIdentity(platform, "777888999", user)
+
+	ch := New("test-token", st)
+	dmCtx, err := ch.ContextWithDMChat(context.Background(), user)
+	if err != nil {
+		t.Fatalf("ContextWithDMChat: %v", err)
+	}
+	gotChat, ok := channel.ChatFrom(dmCtx)
+	if !ok || gotChat != 777888999 {
+		t.Fatalf("ChatFrom = (%d, %v), want (777888999, true)", gotChat, ok)
+	}
+	gotUser, err := identity.UserFrom(dmCtx)
+	if err != nil || gotUser != user {
+		t.Fatalf("UserFrom = (%d, %v), want (%d, nil)", gotUser, err, user)
+	}
+}

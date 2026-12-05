@@ -1,7 +1,9 @@
 # MCP servers Nestor may use. Reviewed in git; Nestor reads it from MCP_CONFIG at startup, and an
 # invalid file stops it. Every tool stays disabled until approved after review with
-#   nestor mcp approve <server> <tool>
-# and a changed description or schema disables it again. Risk levels come from here only.
+#   nestor mcp approve <server> <tool>...
+# Once approved, a tool stays active using its last approved pin if live definitions change, until
+# re-approved or disabled with `nestor mcp revoke <server> <tool>...` (`nestor mcp status` inspects
+# pin states). Risk levels come from here only.
 servers:
   - name: timezone
     transport: http

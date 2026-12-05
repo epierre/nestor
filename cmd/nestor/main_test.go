@@ -20,9 +20,13 @@ import (
 
 	"github.com/epierre/nestor/internal/agent"
 	"github.com/epierre/nestor/internal/approval"
+	"github.com/epierre/nestor/internal/briefings"
 	"github.com/epierre/nestor/internal/channel"
 	"github.com/epierre/nestor/internal/config"
+	"github.com/epierre/nestor/internal/credentials"
 	"github.com/epierre/nestor/internal/identity"
+	"github.com/epierre/nestor/internal/mail"
+	"github.com/epierre/nestor/internal/maildelegation"
 	"github.com/epierre/nestor/internal/model"
 	"github.com/epierre/nestor/internal/prompt"
 	"github.com/epierre/nestor/internal/store"
@@ -104,7 +108,7 @@ func TestAllowedIdentities(t *testing.T) {
 
 func TestBuiltInToolsAlwaysRegistered(t *testing.T) {
 	st := testutil.NewFakeStore()
-	reg := toolRegistry(false, &fakeNotifier{}, st, &testutil.FakeModel{}, "web-search", time.UTC)
+	reg := toolRegistry(false, &fakeNotifier{}, st, &testutil.FakeModel{}, "web-search", time.UTC, nil, &testutil.FakeMailProvider{}, nil, true)
 	var got []string
 	for _, def := range reg.Tools() {
 		got = append(got, def.Name)
@@ -116,6 +120,9 @@ func TestBuiltInToolsAlwaysRegistered(t *testing.T) {
 		"people_search", "person_get", "people_list_tags",
 		"person_save", "person_add_note", "person_delete_note", "person_tag",
 		"person_delete",
+		"mail_list_accounts", "mail_list", "mail_read", "mail_search",
+		"mail_update_labels", "mail_create_draft", "mail_send",
+		"briefing_list", "briefing_configure", "briefing_run",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("tools %v, want %v", got, want)
@@ -130,6 +137,16 @@ func TestBuiltInToolsAlwaysRegistered(t *testing.T) {
 		"person_delete_note": tools.RiskReversible,
 		"person_tag":         tools.RiskReversible,
 		"person_delete":      tools.RiskCritical,
+		"mail_list_accounts": tools.RiskRead,
+		"mail_list":          tools.RiskRead,
+		"mail_read":          tools.RiskRead,
+		"mail_search":        tools.RiskRead,
+		"mail_update_labels": tools.RiskReversible,
+		"mail_create_draft":  tools.RiskReversible,
+		"mail_send":          tools.RiskCritical,
+		"briefing_list":      tools.RiskRead,
+		"briefing_configure": tools.RiskReversible,
+		"briefing_run":       tools.RiskReversible,
 	}
 	for name, wantRisk := range wantRisks {
 		tl, err := reg.Lookup(name)
@@ -152,7 +169,7 @@ func TestDemoToolsOfferedOnlyWhenEnabled(t *testing.T) {
 	}
 
 	st := testutil.NewFakeStore()
-	on := toolRegistry(true, &fakeNotifier{}, st, &testutil.FakeModel{}, "web-search", time.UTC)
+	on := toolRegistry(true, &fakeNotifier{}, st, &testutil.FakeModel{}, "web-search", time.UTC, nil, &testutil.FakeMailProvider{}, nil, true)
 	if got := names(on); !slices.Contains(got, "current_time") || !slices.Contains(got, "notify_self") {
 		t.Errorf("enabled: tools %v, want current_time and notify_self", got)
 	}
@@ -164,7 +181,7 @@ func TestDemoToolsOfferedOnlyWhenEnabled(t *testing.T) {
 		t.Errorf("notify_self risk %v, want critical", notify.Risk())
 	}
 
-	if got := names(toolRegistry(false, &fakeNotifier{}, st, &testutil.FakeModel{}, "web-search", time.UTC)); slices.Contains(got, "notify_self") || slices.Contains(got, "current_time") {
+	if got := names(toolRegistry(false, &fakeNotifier{}, st, &testutil.FakeModel{}, "web-search", time.UTC, nil, &testutil.FakeMailProvider{}, nil, true)); slices.Contains(got, "notify_self") || slices.Contains(got, "current_time") {
 		t.Errorf("disabled: tools %v, want no demo tools", got)
 	}
 }
@@ -175,7 +192,7 @@ func TestDemoToolsReachTheModel(t *testing.T) {
 	client := &testutil.FakeModel{Reply: func(model.CompletionRequest) (model.CompletionResponse, error) {
 		return model.CompletionResponse{Content: "ok"}, nil
 	}}
-	reg := toolRegistry(true, &fakeNotifier{}, st, client, cfg.WebSearchModel, time.UTC)
+	reg := toolRegistry(true, &fakeNotifier{}, st, client, cfg.WebSearchModel, time.UTC, nil, &testutil.FakeMailProvider{}, nil, true)
 	a := agent.New(client, st, agentOptions(cfg, "test prompt", reg, time.UTC))
 
 	if _, err := a.HandleMessage(identity.WithUser(context.Background(), 1), "hello"); err != nil {
@@ -192,7 +209,7 @@ func TestDemoToolsReachTheModel(t *testing.T) {
 
 func TestNotifySelfSendsToTheRequestChat(t *testing.T) {
 	notifier := &fakeNotifier{}
-	reg := toolRegistry(true, notifier, testutil.NewFakeStore(), &testutil.FakeModel{}, "web-search", time.UTC)
+	reg := toolRegistry(true, notifier, testutil.NewFakeStore(), &testutil.FakeModel{}, "web-search", time.UTC, nil, &testutil.FakeMailProvider{}, nil, true)
 	tool, err := reg.Lookup("notify_self")
 	if err != nil {
 		t.Fatalf("Lookup: %v", err)
@@ -248,7 +265,7 @@ func TestWebSearchEndToEndWithAgent(t *testing.T) {
 		}, nil
 	}}
 
-	reg := toolRegistry(false, &fakeNotifier{}, st, client, cfg.WebSearchModel, time.UTC)
+	reg := toolRegistry(false, &fakeNotifier{}, st, client, cfg.WebSearchModel, time.UTC, nil, &testutil.FakeMailProvider{}, nil, true)
 	a := agent.New(client, st, agentOptions(cfg, "test prompt", reg, time.UTC))
 
 	reply1, err := a.HandleMessage(identity.WithUser(context.Background(), 1), "alpha")
@@ -504,12 +521,12 @@ func TestAdminSubcommandsRunWithoutSystemPromptFile(t *testing.T) {
 
 	t.Run("mcp", func(t *testing.T) {
 		var out bytes.Buffer
-		err := runMCP(context.Background(), []string{"approve", "srv", "tool"}, getenv, &out)
+		err := runMCP(context.Background(), []string{"approve", "srv", "tool"}, getenv, strings.NewReader(""), &out)
 		if err == nil || strings.Contains(err.Error(), "SYSTEM_PROMPT_FILE") {
 			t.Fatalf("runMCP error = %v, should not require SYSTEM_PROMPT_FILE", err)
 		}
 		if !strings.Contains(err.Error(), "open store") {
-			t.Errorf("runMCP error = %v, want open store error after config.Load", err)
+			t.Errorf("runMCP error = %v, want open store error", err)
 		}
 	})
 
@@ -543,7 +560,7 @@ func (f *fakeCardSender) SendApprovalCard(_ context.Context, action store.Pendin
 
 func TestPeopleToolsEndToEndWithAgentAndApproval(t *testing.T) {
 	st := testutil.NewFakeStore()
-	reg := toolRegistry(false, &fakeNotifier{}, st, &testutil.FakeModel{}, "web-search", time.UTC)
+	reg := toolRegistry(false, &fakeNotifier{}, st, &testutil.FakeModel{}, "web-search", time.UTC, nil, &testutil.FakeMailProvider{}, nil, true)
 	gate := approval.New(st, reg, time.Hour)
 	cards := &fakeCardSender{}
 
@@ -725,5 +742,266 @@ func TestPeopleToolsEndToEndWithAgentAndApproval(t *testing.T) {
 	}
 	if tags, _ := st.ListPersonTags(user1Ctx, 1); len(tags) != 0 {
 		t.Errorf("tags remained after cascading delete: %+v", tags)
+	}
+}
+
+func TestMailToolsEndToEndWithAgentAndApproval(t *testing.T) {
+	st := testutil.NewFakeStore()
+	sealer, err := credentials.NewSealer(bytes.Repeat([]byte{3}, credentials.KeySize))
+	if err != nil {
+		t.Fatalf("NewSealer: %v", err)
+	}
+	prov := &testutil.FakeMailProvider{
+		OnList: func(_ context.Context, _ mail.IMAPConfig, _ mail.ListRequest) ([]mail.MessageSummary, error) {
+			return []mail.MessageSummary{{
+				UID:     11,
+				Date:    time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC),
+				From:    "bob@example.com",
+				Subject: "Dinner",
+				Unread:  true,
+			}}, nil
+		},
+		OnRead: func(_ context.Context, _ mail.IMAPConfig, _ mail.ReadRequest) (mail.MessageDetail, error) {
+			return mail.MessageDetail{
+				UID:       11,
+				From:      "bob@example.com",
+				To:        []string{"alice@example.com"},
+				Subject:   "Dinner",
+				MessageID: "<msg-11@example.com>",
+				Body:      "Friday at 19:00?",
+			}, nil
+		},
+	}
+
+	user1Ctx := channel.WithChat(identity.WithUser(context.Background(), 1), 101)
+	user2Ctx := channel.WithChat(identity.WithUser(context.Background(), 2), 202)
+
+	// Configure mail for user 1 only; user 2 has no mail credentials.
+	if _, err := st.UpsertMailAccount(user1Ctx, 1, store.MailAccount{
+		Account:      "primary",
+		Role:         store.MailRolePersonal,
+		Address:      "alice@example.com",
+		DisplayName:  "Alice",
+		IMAPHost:     "imap.migadu.com",
+		IMAPPort:     993,
+		IMAPUsername: "alice+imap@example.com",
+		SMTPHost:     "smtp.migadu.com",
+		SMTPPort:     465,
+		SMTPTLS:      store.SMTPTLSImplicit,
+		SMTPUsername: "alice@example.com",
+	}); err != nil {
+		t.Fatalf("UpsertMailAccount: %v", err)
+	}
+	ctIMAP, nIMAP, _ := sealer.Seal(1, mail.IMAPCredentialKey("primary"), []byte("imap-pw"))
+	_ = st.SetCredential(user1Ctx, 1, mail.IMAPCredentialKey("primary"), ctIMAP, nIMAP)
+	ctSMTP, nSMTP, _ := sealer.Seal(1, mail.SMTPCredentialKey("primary"), []byte("smtp-pw"))
+	_ = st.SetCredential(user1Ctx, 1, mail.SMTPCredentialKey("primary"), ctSMTP, nSMTP)
+
+	reg := toolRegistry(false, &fakeNotifier{}, st, &testutil.FakeModel{}, "web-search", time.UTC, sealer, prov, nil, true)
+	gate := approval.New(st, reg, time.Hour)
+	cards := &fakeCardSender{}
+
+	var (
+		turn           int
+		seenUser2Tools []string
+	)
+	client := &testutil.FakeModel{Reply: func(req model.CompletionRequest) (model.CompletionResponse, error) {
+		if len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Role == model.RoleTool {
+			return model.CompletionResponse{Content: "tool_reply: " + req.Messages[len(req.Messages)-1].Content}, nil
+		}
+		turn++
+		switch turn {
+		case 1:
+			// User 2 has no mail tools offered.
+			for _, tl := range req.Tools {
+				seenUser2Tools = append(seenUser2Tools, tl.Name)
+			}
+			return model.CompletionResponse{Content: "no mail"}, nil
+		case 2:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID: "m1", Name: "mail_list_accounts", Arguments: json.RawMessage(`{}`),
+			}}}, nil
+		case 3:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID: "m2", Name: "mail_list", Arguments: json.RawMessage(`{}`),
+			}}}, nil
+		case 4:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID: "m3", Name: "mail_read", Arguments: json.RawMessage(`{"uid":11}`),
+			}}}, nil
+		case 5:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID: "m4", Name: "mail_update_labels", Arguments: json.RawMessage(`{"uid":11,"add":["dinner"]}`),
+			}}}, nil
+		case 6:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID: "m5", Name: "mail_create_draft", Arguments: json.RawMessage(`{"to":["bob@example.com"],"subject":"Re: Dinner","body":"Sounds good","in_reply_to":"<msg-11@example.com>"}`),
+			}}}, nil
+		case 7:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID: "m6", Name: "mail_send", Arguments: json.RawMessage(`{"to":["bob@example.com"],"subject":"Re: Dinner","body":"See you at 19:00","in_reply_to":"<msg-11@example.com>"}`),
+			}}}, nil
+		default:
+			return model.CompletionResponse{Content: "done"}, nil
+		}
+	}}
+
+	opts := agentOptions(config.Config{LLMModel: "cheap", HistoryLimit: 20, MaxLoopIterations: 4}, "test prompt", reg, time.UTC)
+	opts.Approvals = gate
+	opts.Cards = cards
+	a := agent.New(client, st, opts)
+
+	// Turn 1 (user 2): no mail tools offered.
+	if _, err := a.HandleMessage(user2Ctx, "check mail"); err != nil {
+		t.Fatalf("user 2 turn: %v", err)
+	}
+	for _, name := range seenUser2Tools {
+		if strings.HasPrefix(name, "mail_") {
+			t.Errorf("user 2 offered mail tool %s without credentials", name)
+		}
+	}
+
+	// Turns 2-6 (user 1): read, label, and draft tools execute directly without cards.
+	for i := range 5 {
+		reply, err := a.HandleMessage(user1Ctx, "mail step")
+		if err != nil {
+			t.Fatalf("user 1 mail turn %d: %v", i+1, err)
+		}
+		if !strings.HasPrefix(reply, "tool_reply: [data]\n") {
+			t.Fatalf("turn %d reply = %q, want [data]", i+1, reply)
+		}
+	}
+	if len(cards.cards) != 0 || len(prov.SendCalls()) != 0 {
+		t.Fatalf("unexpected cards=%d or sends=%d during read/label/draft", len(cards.cards), len(prov.SendCalls()))
+	}
+
+	// Turn 7 (user 1): mail_send proposes an approval card without sending yet.
+	sendReply, err := a.HandleMessage(user1Ctx, "send it")
+	if err != nil {
+		t.Fatalf("user 1 send proposal: %v", err)
+	}
+	if !strings.Contains(sendReply, "pending approval") || len(cards.cards) != 1 || len(prov.SendCalls()) != 0 {
+		t.Fatalf("expected 1 card and 0 sends, reply=%q cards=%d sends=%d", sendReply, len(cards.cards), len(prov.SendCalls()))
+	}
+	card := cards.cards[0]
+	if !strings.Contains(card.Preview, "From: Alice <alice@example.com>") || !strings.Contains(card.Preview, "See you at 19:00") {
+		t.Errorf("unexpected mail_send preview: %q", card.Preview)
+	}
+
+	// User 2 cannot approve user 1's send card.
+	if _, err := gate.Decide(user2Ctx, 2, card.ID, approval.Approve); !errors.Is(err, approval.ErrNoPendingAction) {
+		t.Errorf("user 2 approve err = %v, want ErrNoPendingAction", err)
+	}
+	if len(prov.SendCalls()) != 0 {
+		t.Fatal("user 2 approval executed send")
+	}
+
+	// User 1 approves -> SMTP send executes once.
+	decided, err := gate.Decide(user1Ctx, 1, card.ID, approval.Approve)
+	if err != nil || decided.State != store.PendingExecuted || len(prov.SendCalls()) != 1 {
+		t.Fatalf("user 1 Decide = (%+v, %v) sends=%d", decided, err, len(prov.SendCalls()))
+	}
+}
+
+func TestMCPCLIUsesDatabaseURLWithoutBotEnv(t *testing.T) {
+	err := runMCP(context.Background(), []string{"status"}, func(string) string { return "" }, strings.NewReader(""), &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("missing DATABASE_URL err = %v, want DATABASE_URL error without bot/LLM env check", err)
+	}
+
+	err = runMCP(context.Background(), []string{"unknown"}, func(string) string { return "" }, strings.NewReader(""), &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "usage") {
+		t.Fatalf("invalid subcommand err = %v, want usage error before env check", err)
+	}
+
+	err = runMCP(
+		context.Background(),
+		[]string{"approve", "weather", "get_forecast"},
+		func(k string) string {
+			if k == "DATABASE_URL" {
+				return "postgres://nestor@127.0.0.1:1/nestor"
+			}
+			return ""
+		},
+		strings.NewReader(""),
+		&bytes.Buffer{},
+	)
+	if err == nil || !strings.Contains(err.Error(), "open store") {
+		t.Fatalf("with DATABASE_URL only err = %v, want open store failure (not bot/LLM config error)", err)
+	}
+}
+
+type fakeBriefingNotifier struct {
+	sent []string
+}
+
+func (f *fakeBriefingNotifier) NotifyUser(_ context.Context, _ identity.UserID, text string) error {
+	f.sent = append(f.sent, text)
+	return nil
+}
+
+func TestBriefingToolsExcludedFromReceptionistAndBriefingRuns(t *testing.T) {
+	st := testutil.NewFakeStore()
+	// 1. Tier 2 maildelegation receptionist registry must never include briefing tools.
+	recReg := maildelegation.NewReceptionistRegistry(maildelegation.ReceptionistDeps{
+		Store: st,
+		Loc:   time.UTC,
+		Now:   time.Now,
+	})
+	for _, def := range recReg.Tools() {
+		if strings.HasPrefix(def.Name, "briefing_") {
+			t.Errorf("maildelegation receptionist registry must not include %s", def.Name)
+		}
+	}
+
+	// 2. Briefing synthesis runner must send Tools: nil even when registry has briefing tools.
+	const user identity.UserID = 1
+	st.AddIdentity("telegram", "1001", user)
+	ctx := identity.WithUser(context.Background(), user)
+	_, _ = st.AddTask(ctx, user, store.Task{Title: "Check dentist"})
+
+	fm := &testutil.FakeModel{
+		Reply: func(req model.CompletionRequest) (model.CompletionResponse, error) {
+			if len(req.Tools) != 0 {
+				t.Errorf("briefing synthesis received %d tools, want 0", len(req.Tools))
+			}
+			return model.CompletionResponse{Content: "Morning plan ready."}, nil
+		},
+	}
+	reg := toolRegistry(false, &fakeNotifier{}, st, fm, "web-search", time.UTC, nil, &testutil.FakeMailProvider{}, nil, true)
+	notifier := &fakeBriefingNotifier{}
+	runner := briefings.NewRunner(briefings.RunnerOptions{
+		Store:            st,
+		Model:            fm,
+		ModelAlias:       "cheap",
+		BaseSystemPrompt: "You are Nestor.",
+		BriefingPrompts: prompt.BriefingPrompts{
+			Morning:   prompt.Loaded{Text: "Morning."},
+			Afternoon: prompt.Loaded{Text: "Afternoon."},
+		},
+		ReadTools:       reg,
+		Notifier:        notifier,
+		Locker:          agent.NewConversationLocker(),
+		DefaultLocation: time.UTC,
+	})
+	run, err := st.EnqueueManualBriefingRun(ctx, user, store.BriefingKindMorning)
+	if err != nil {
+		t.Fatalf("EnqueueManualBriefingRun: %v", err)
+	}
+	claimed, ok, err := st.ClaimNextBriefingRun(ctx, user, time.Now(), time.Now().Add(-time.Minute))
+	if err != nil || !ok || claimed.ID != run.ID {
+		t.Fatalf("ClaimNextBriefingRun = (%+v, %v, %v)", claimed, ok, err)
+	}
+	runner.ExecuteRun(ctx, user, claimed)
+	if len(notifier.sent) != 1 || notifier.sent[0] != "Morning plan ready." {
+		t.Fatalf("notifier.sent = %v", notifier.sent)
+	}
+
+	// 3. loadBriefingPrompts fails fast when BRIEFINGS_DIR is invalid and skips when empty.
+	if _, enabled, err := loadBriefingPrompts(config.Config{}); err != nil || enabled {
+		t.Errorf("empty BRIEFINGS_DIR = (enabled=%v, err=%v), want (false, nil)", enabled, err)
+	}
+	if _, _, err := loadBriefingPrompts(config.Config{BriefingsDir: t.TempDir()}); err == nil {
+		t.Error("invalid BRIEFINGS_DIR succeeded, want error")
 	}
 }

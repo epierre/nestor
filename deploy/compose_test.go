@@ -170,7 +170,7 @@ func TestSandboxdIsolated(t *testing.T) {
 	}
 	for name, s := range c.Services {
 		onSandbox := slices.Contains(s.Networks, "sandbox")
-		if onSandbox && name != "nestor" && name != "sandboxd" {
+		if onSandbox && name != "nestor" && name != "sandboxd" && name != "mail-indexer" {
 			t.Errorf("%s is on the sandbox network", name)
 		}
 		for _, v := range s.Volumes {
@@ -215,6 +215,76 @@ func TestSandboxdIsolated(t *testing.T) {
 	if !slices.Equal(r.Profiles, []string{"build"}) || r.NetworkMode != "none" || len(r.Networks) != 0 {
 		t.Errorf("skill-runner: profiles %v, network_mode %q, networks %v; want build-only with no network",
 			r.Profiles, r.NetworkMode, r.Networks)
+	}
+
+	pdf, ok := c.Services["pdf-extractor"]
+	if !ok {
+		t.Fatal("no pdf-extractor service to build the pdf-extractor image")
+	}
+	if !slices.Equal(pdf.Profiles, []string{"build"}) || pdf.NetworkMode != "none" || len(pdf.Networks) != 0 {
+		t.Errorf("pdf-extractor: profiles %v, network_mode %q, networks %v; want build-only with no network",
+			pdf.Profiles, pdf.NetworkMode, pdf.Networks)
+	}
+}
+
+func TestMailIndexerIsolated(t *testing.T) {
+	raw, err := os.ReadFile("docker-compose.yml")
+	if err != nil {
+		t.Fatalf("read compose file: %v", err)
+	}
+	var c compose
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatalf("parse compose file: %v", err)
+	}
+
+	s, ok := c.Services["mail-indexer"]
+	if !ok {
+		t.Fatal("missing mail-indexer service")
+	}
+	if !s.ReadOnly {
+		t.Error("mail-indexer: root filesystem is writable")
+	}
+	if s.User == "" || s.User == "0" || s.User == "root" || strings.HasPrefix(s.User, "0:") {
+		t.Errorf("mail-indexer: user %q, want non-root", s.User)
+	}
+	if !slices.Contains(s.CapDrop, "ALL") {
+		t.Error("mail-indexer: capabilities not dropped")
+	}
+	if !slices.Contains(s.SecurityOpt, "no-new-privileges:true") {
+		t.Error("mail-indexer: no-new-privileges not set")
+	}
+	if len(s.Ports) != 0 {
+		t.Errorf("mail-indexer: publishes ports %v", s.Ports)
+	}
+	if !slices.Equal(s.Networks, []string{"default", "database", "sandbox"}) {
+		t.Errorf("mail-indexer: networks %v, want [default database sandbox] (no mcp)", s.Networks)
+	}
+	if dbURL := s.Environment["DATABASE_URL"]; !strings.Contains(dbURL, "postgres://mail_indexer:") {
+		t.Errorf("mail-indexer DATABASE_URL = %q, want mail_indexer role", dbURL)
+	}
+	if got := s.Environment["SANDBOXD_URL"]; got != "http://sandboxd:8080" {
+		t.Errorf("mail-indexer SANDBOXD_URL = %q, want http://sandboxd:8080", got)
+	}
+	forbiddenEnv := []string{
+		"TELEGRAM_BOT_TOKEN",
+		"ALLOWED_TELEGRAM_USERS",
+		"LITELLM_MASTER_KEY",
+		"GEMINI_API_KEY",
+		"ANTHROPIC_API_KEY",
+		"GOOGLE_OAUTH_CLIENT_ID",
+		"GOOGLE_OAUTH_CLIENT_SECRET",
+		"GOOGLE_MAPS_API_KEY",
+		"SYSTEM_PROMPT_FILE",
+		"BRIEFINGS_DIR",
+		"POSTGRES_PASSWORD",
+	}
+	for _, k := range forbiddenEnv {
+		if _, exists := s.Environment[k]; exists {
+			t.Errorf("mail-indexer must not define %s", k)
+		}
+	}
+	if len(s.Volumes) != 0 {
+		t.Errorf("mail-indexer should not mount host volumes, got %v", s.Volumes)
 	}
 }
 
@@ -376,6 +446,45 @@ func TestSystemPromptMountedReadOnlyOnNestorOnly(t *testing.T) {
 		for _, v := range s.Volumes {
 			if strings.Contains(v, "system_prompt.md") {
 				t.Errorf("service %q must not mount system_prompt.md (%q)", name, v)
+			}
+		}
+	}
+}
+
+func TestBriefingsMountedReadOnlyOnNestorOnly(t *testing.T) {
+	raw, err := os.ReadFile("docker-compose.yml")
+	if err != nil {
+		t.Fatalf("read compose file: %v", err)
+	}
+	var c compose
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatalf("parse compose file: %v", err)
+	}
+
+	nestor, ok := c.Services["nestor"]
+	if !ok {
+		t.Fatal("missing nestor service")
+	}
+	const (
+		wantEnv = "/etc/nestor/briefings"
+		wantVol = "../config/briefings:/etc/nestor/briefings:ro"
+	)
+	if got := nestor.Environment["BRIEFINGS_DIR"]; got != wantEnv {
+		t.Errorf("nestor BRIEFINGS_DIR = %q, want %q", got, wantEnv)
+	}
+	if !slices.Contains(nestor.Volumes, wantVol) {
+		t.Errorf("nestor volumes %v missing %q", nestor.Volumes, wantVol)
+	}
+	for name, s := range c.Services {
+		if name == "nestor" {
+			continue
+		}
+		if _, exists := s.Environment["BRIEFINGS_DIR"]; exists {
+			t.Errorf("service %q must not define BRIEFINGS_DIR", name)
+		}
+		for _, v := range s.Volumes {
+			if strings.Contains(v, "briefings") {
+				t.Errorf("service %q must not mount briefings (%q)", name, v)
 			}
 		}
 	}

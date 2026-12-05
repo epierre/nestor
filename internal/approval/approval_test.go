@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/epierre/nestor/internal/channel"
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/model"
 	"github.com/epierre/nestor/internal/obs"
@@ -1253,5 +1254,111 @@ func TestFailedCriticalToolLogsWithoutToolContent(t *testing.T) {
 				t.Errorf("tool call = %+v, want error status with error containing %q", calls[0], tt.wantErrSubstr)
 			}
 		})
+	}
+}
+
+func TestEmailTurnCriticalActionRoutesCardToTelegramDM(t *testing.T) {
+	st := testutil.NewFakeStore()
+	reg := tools.NewRegistry()
+	_ = tools.RegisterDemoTools(reg, true, func(context.Context, identity.UserID, string) error { return nil })
+	gate := New(st, reg, time.Hour)
+
+	const user identity.UserID = 1
+	ctx := identity.WithUser(context.Background(), user)
+	emailConv, err := st.EmailThreadConversation(ctx, user, "<card@example.com>")
+	if err != nil {
+		t.Fatalf("EmailThreadConversation: %v", err)
+	}
+	emailCtx := store.WithConversation(ctx, emailConv.ID)
+
+	tool, _ := reg.Lookup("notify_self")
+	action, err := gate.Propose(emailCtx, user, tool, json.RawMessage(`{"text":"email critical"}`))
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+	if action.ConversationID == nil || *action.ConversationID != emailConv.ID {
+		t.Fatalf("ConversationID = %v, want %d", action.ConversationID, emailConv.ID)
+	}
+
+	var delivered []int64
+	cards := fakeCardSender(func(ctx context.Context, a store.PendingAction) error {
+		chatID, ok := channel.ChatFrom(ctx)
+		if !ok {
+			return errors.New("no chat")
+		}
+		delivered = append(delivered, chatID)
+		return nil
+	})
+	dmCtx := func(c context.Context, u identity.UserID) (context.Context, error) {
+		return channel.WithChat(c, 98765), nil
+	}
+	if err := RetryUnsentCards(context.Background(), st, cards, dmCtx, time.Now()); err != nil {
+		t.Fatalf("RetryUnsentCards: %v", err)
+	}
+	if len(delivered) != 1 || delivered[0] != 98765 {
+		t.Fatalf("delivered chats = %v, want [98765]", delivered)
+	}
+	// Second retry sends nothing because MarkCardSent was recorded.
+	if err := RetryUnsentCards(context.Background(), st, cards, dmCtx, time.Now()); err != nil {
+		t.Fatalf("RetryUnsentCards 2: %v", err)
+	}
+	if len(delivered) != 1 {
+		t.Fatalf("delivered count = %d, want 1", len(delivered))
+	}
+
+	// Approving routes outcome note to emailConv, not Telegram active conversation.
+	if _, err := gate.Decide(ctx, user, action.ID, Approve); err == nil {
+		// notify_self fails without chat in Decide ctx, which is expected; check note landed in emailConv.
+	}
+	msgs, err := st.RecentMessages(ctx, user, emailConv.ID, 10)
+	if err != nil || len(msgs) != 1 || msgs[0].Role != model.RoleSystem {
+		t.Fatalf("outcome note in emailConv = %+v (%v)", msgs, err)
+	}
+}
+
+type fakeCardSender func(context.Context, store.PendingAction) error
+
+func (f fakeCardSender) SendApprovalCard(ctx context.Context, action store.PendingAction) error {
+	return f(ctx, action)
+}
+
+func TestGateRunSetsApprovedCriticalExecutionContext(t *testing.T) {
+	if IsApprovedCriticalExecution(context.Background()) {
+		t.Fatal("IsApprovedCriticalExecution(Background) = true, want false")
+	}
+
+	st := testutil.NewFakeStore()
+	reg := tools.NewRegistry()
+	var seenInExecute bool
+	if err := reg.Register(tools.NewNotifySelfTool(func(ctx context.Context, _ identity.UserID, _ string) error {
+		seenInExecute = IsApprovedCriticalExecution(ctx)
+		return nil
+	})); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	gate := New(st, reg, testTTL)
+	ctx := identity.WithUser(context.Background(), testUser)
+	tool, err := reg.Lookup("notify_self")
+	if err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	action, err := gate.Propose(ctx, testUser, tool, testArgs)
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+	if _, err := gate.Decide(ctx, testUser, action.ID, Approve); err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if !seenInExecute {
+		t.Fatal("IsApprovedCriticalExecution inside approved tool.Execute = false, want true")
+	}
+
+	marked := WithApprovedCriticalExecution(context.Background())
+	if !IsApprovedCriticalExecution(marked) {
+		t.Fatal("IsApprovedCriticalExecution(WithApprovedCriticalExecution) = false, want true")
+	}
+	stripped := WithoutApprovedCriticalExecution(marked)
+	if IsApprovedCriticalExecution(stripped) {
+		t.Fatal("IsApprovedCriticalExecution(WithoutApprovedCriticalExecution) = true, want false")
 	}
 }

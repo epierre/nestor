@@ -269,3 +269,30 @@ func TestDeliverDueLogsRequestID(t *testing.T) {
 		t.Errorf("missing 'reminder delivered' log line; raw logs:\n%s", raw)
 	}
 }
+
+func TestEmailTurnReminderStoresTelegramDMChatID(t *testing.T) {
+	st := testutil.NewFakeStore()
+	loc, _ := time.LoadLocation("Europe/Zurich")
+	now := time.Date(2026, 11, 30, 10, 0, 0, 0, loc)
+
+	reg := tools.NewRegistry()
+	for _, tl := range Tools(st, loc, func() time.Time { return now }) {
+		_ = reg.Register(tl)
+	}
+
+	const user identity.UserID = 9
+	const dmChat int64 = 445566
+	ctx := channel.WithChat(identity.WithUser(context.Background(), user), dmChat)
+
+	addTool, err := reg.Lookup("reminder_add")
+	if err != nil {
+		t.Fatalf("Lookup reminder_add: %v", err)
+	}
+	if _, err := addTool.Execute(ctx, json.RawMessage(`{"text":"Dentist","due":"15:00"}`)); err != nil {
+		t.Fatalf("Execute reminder_add: %v", err)
+	}
+	list, err := st.ListReminders(ctx, user)
+	if err != nil || len(list) != 1 || list[0].ChatID != dmChat {
+		t.Fatalf("stored reminders = %+v (%v), want ChatID=%d", list, err, dmChat)
+	}
+}

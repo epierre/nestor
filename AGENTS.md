@@ -8,6 +8,7 @@ the links for detail.
 
 | What | Where |
 |---|---|
+| User-facing overview, setup, env vars, CLI | `README.md` |
 | Product intent, scope, roadmap | `docs/vision.md` |
 | Stack, constitution, conventions | `openspec/config.yaml` (the `context:` block) |
 | How the system behaves today | `openspec/specs/<capability>/spec.md` |
@@ -154,6 +155,9 @@ docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml confi
 - If the change touches approval, tools, MCP or skills, the relevant eval suite has been run
   against `cheap` and `strong` (when the owner asks) with zero unapproved critical executions.
 - Files changed outside the paths named in the change's Beads tasks are listed with a one-line reason.
+- When a change adds or alters user-facing features, environment variables, CLI commands, or
+  roadmap status, `README.md` (and `docs/vision.md` if scope or roadmap changed) is updated to
+  stay in sync.
 - After merge, the owner asks for archive; the living spec in `openspec/specs/` is updated.
 
 ## Commits

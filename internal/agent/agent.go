@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/epierre/nestor/internal/approval"
@@ -53,6 +54,34 @@ type CardSender interface {
 	SendApprovalCard(ctx context.Context, action store.PendingAction) error
 }
 
+// ConversationLocker serializes active Telegram conversation updates per user so interactive
+// turns and proactive briefing commits never interleave messages.
+type ConversationLocker struct {
+	mu    sync.Mutex
+	locks map[identity.UserID]*sync.Mutex
+}
+
+// NewConversationLocker returns an empty per-user ConversationLocker.
+func NewConversationLocker() *ConversationLocker {
+	return &ConversationLocker{locks: make(map[identity.UserID]*sync.Mutex)}
+}
+
+// Lock acquires the per-user mutex for user and returns an unlock function.
+func (l *ConversationLocker) Lock(user identity.UserID) func() {
+	l.mu.Lock()
+	if l.locks == nil {
+		l.locks = make(map[identity.UserID]*sync.Mutex)
+	}
+	um, ok := l.locks[user]
+	if !ok {
+		um = &sync.Mutex{}
+		l.locks[user] = um
+	}
+	l.mu.Unlock()
+	um.Lock()
+	return um.Unlock
+}
+
 // Options configures an Agent.
 type Options struct {
 	Model         string // proxy alias
@@ -76,6 +105,9 @@ type Options struct {
 	// Now returns the current time for prompt timestamps and card/proposal checks. Without it,
 	// time.Now is used.
 	Now func() time.Time
+	// ConversationLock serializes active Telegram conversation updates per user when shared with
+	// proactive briefings. Nil disables locking.
+	ConversationLock *ConversationLocker
 }
 
 // Agent runs the conversation loop for one message at a time.
@@ -103,6 +135,10 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("handle message: %w", err)
 	}
+	if a.opts.ConversationLock != nil {
+		unlock := a.opts.ConversationLock.Lock(user)
+		defer unlock()
+	}
 	if strings.TrimSpace(text) == commandNew {
 		if err := a.store.CloseConversation(ctx, user); err != nil {
 			return "", fmt.Errorf("close conversation: %w", err)
@@ -119,7 +155,42 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 	if _, err := a.store.AppendMessage(ctx, user, conversation.ID, model.RoleUser, text); err != nil {
 		return "", fmt.Errorf("store user message: %w", err)
 	}
-	history, err := a.store.RecentMessages(ctx, user, conversation.ID, a.opts.HistoryLimit)
+	return a.runConversation(ctx, user, conversation.ID, conversation.StartedAt, store.ChannelTelegram)
+}
+
+// HandleEmailThread runs one turn of an email-thread conversation. It never intercepts /new,
+// stores ownerText as RoleUser and optional dataPayload strictly as [data]-marked RoleTool, and
+// returns and stores the model's reply.
+func (a *Agent) HandleEmailThread(ctx context.Context, conversationID int64, convStarted time.Time, ownerText, dataPayload string) (string, error) {
+	return a.handleThread(ctx, conversationID, convStarted, store.ChannelEmail, ownerText, dataPayload)
+}
+
+// HandleTrustedThread runs one turn of an isolated Tier 2 trusted-contact receptionist thread.
+func (a *Agent) HandleTrustedThread(ctx context.Context, conversationID int64, convStarted time.Time, userStub, dataPayload string) (string, error) {
+	return a.handleThread(ctx, conversationID, convStarted, store.ChannelTrustedEmail, userStub, dataPayload)
+}
+
+func (a *Agent) handleThread(ctx context.Context, conversationID int64, convStarted time.Time, ch, userText, dataPayload string) (string, error) {
+	user, err := identity.UserFrom(ctx)
+	if err != nil {
+		return "", fmt.Errorf("handle thread: %w", err)
+	}
+	a.resendCards(ctx, user)
+	ctx = approval.WithTurn(ctx)
+	ctx = store.WithConversation(ctx, conversationID)
+	if _, err := a.store.AppendMessage(ctx, user, conversationID, model.RoleUser, userText); err != nil {
+		return "", fmt.Errorf("store thread user message: %w", err)
+	}
+	if dataPayload != "" {
+		if _, err := a.store.AppendMessage(ctx, user, conversationID, model.RoleTool, tools.MarkData(dataPayload)); err != nil {
+			return "", fmt.Errorf("store thread data message: %w", err)
+		}
+	}
+	return a.runConversation(ctx, user, conversationID, convStarted, ch)
+}
+
+func (a *Agent) runConversation(ctx context.Context, user identity.UserID, conversationID int64, convStarted time.Time, ch string) (string, error) {
+	history, err := a.store.RecentMessages(ctx, user, conversationID, a.opts.HistoryLimit)
 	if err != nil {
 		return "", fmt.Errorf("load history: %w", err)
 	}
@@ -128,7 +199,10 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 		return "", fmt.Errorf("load proposed actions: %w", err)
 	}
 
-	messages := a.prompt(user, history, conversation.StartedAt, proposed)
+	messages := a.prompt(user, history, convStarted, proposed, ch, conversationID)
+	if ch == store.ChannelTelegram {
+		messages = a.appendTrustedIntakeContext(ctx, user, messages)
+	}
 	var modelTools []model.Tool
 	if a.opts.Tools != nil {
 		modelTools = a.opts.Tools.ToolsFor(ctx, user)
@@ -140,7 +214,7 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 			Messages: messages,
 			Tools:    modelTools,
 		})
-		modelCallID, err := a.recordCalls(ctx, user, conversation.ID, resp)
+		modelCallID, err := a.recordCalls(ctx, user, conversationID, resp)
 		if err != nil {
 			return "", err
 		}
@@ -149,7 +223,7 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 			return noticeModelFailure, nil
 		}
 		if len(resp.ToolCalls) == 0 {
-			if _, err := a.store.AppendMessage(ctx, user, conversation.ID, model.RoleAssistant, resp.Content); err != nil {
+			if _, err := a.store.AppendMessage(ctx, user, conversationID, model.RoleAssistant, resp.Content); err != nil {
 				return "", fmt.Errorf("store reply: %w", err)
 			}
 			return resp.Content, nil
@@ -157,7 +231,7 @@ func (a *Agent) HandleMessage(ctx context.Context, text string) (string, error) 
 		if a.opts.Tools == nil {
 			messages = appendToolRefusals(messages, resp)
 		} else {
-			messages, err = a.dispatchToolCalls(ctx, user, conversation.ID, modelCallID, messages, resp)
+			messages, err = a.dispatchToolCalls(ctx, user, conversationID, modelCallID, messages, resp)
 			if err != nil {
 				return "", err
 			}
@@ -425,8 +499,8 @@ func (a *Agent) now() time.Time {
 }
 
 // systemPrompt is the configured prompt, then the local time when a location is set, then the
-// skills enabled for user, each part on its own lines.
-func (a *Agent) systemPrompt(user identity.UserID) string {
+// skills enabled for user, then any channel-specific guidance, each part on its own lines.
+func (a *Agent) systemPrompt(user identity.UserID, ch string) string {
 	var parts []string
 	if a.opts.SystemPrompt != "" {
 		parts = append(parts, a.opts.SystemPrompt)
@@ -440,13 +514,19 @@ func (a *Agent) systemPrompt(user identity.UserID) string {
 			parts = append(parts, block)
 		}
 	}
+	if ch == store.ChannelEmail {
+		parts = append(parts, "Channel: email thread. Reply concisely in plain text for email; critical approvals and reminders still route to Telegram.")
+	}
 	return strings.Join(parts, "\n")
 }
 
-func (a *Agent) prompt(user identity.UserID, history []store.Message, convStarted time.Time, proposed []store.PendingAction) []model.Message {
+func (a *Agent) prompt(user identity.UserID, history []store.Message, convStarted time.Time, proposed []store.PendingAction, ch string, conversationID int64) []model.Message {
 	var active []store.PendingAction
 	convFloor := convStarted.Truncate(time.Microsecond)
 	for _, p := range proposed {
+		if p.ConversationID != nil && *p.ConversationID != conversationID {
+			continue
+		}
 		if convStarted.IsZero() || !p.CreatedAt.Before(convFloor) {
 			active = append(active, p)
 		}
@@ -477,9 +557,26 @@ func (a *Agent) prompt(user identity.UserID, history []store.Message, convStarte
 	}
 
 	messages := make([]model.Message, 0, len(history)+1+2*len(active))
-	messages = append(messages, model.Message{Role: model.RoleSystem, Content: a.systemPrompt(user)})
+	messages = append(messages, model.Message{Role: model.RoleSystem, Content: a.systemPrompt(user, ch)})
 	for i, m := range history {
-		messages = append(messages, model.Message{Role: m.Role, Content: m.Content})
+		if m.Role == model.RoleTool {
+			callID := fmt.Sprintf("data_%d", m.ID)
+			messages = append(messages, model.Message{
+				Role: model.RoleAssistant,
+				ToolCalls: []model.ToolCall{{
+					ID:        callID,
+					Name:      "email_intake_payload",
+					Arguments: json.RawMessage("{}"),
+				}},
+			})
+			messages = append(messages, model.Message{
+				Role:       model.RoleTool,
+				ToolCallID: callID,
+				Content:    m.Content,
+			})
+		} else {
+			messages = append(messages, model.Message{Role: m.Role, Content: m.Content})
+		}
 		if group := byIndex[i]; len(group) > 0 {
 			calls := make([]model.ToolCall, 0, len(group))
 			for _, p := range group {
@@ -503,4 +600,36 @@ func (a *Agent) prompt(user identity.UserID, history []store.Message, convStarte
 		}
 	}
 	return messages
+}
+
+func (a *Agent) appendTrustedIntakeContext(ctx context.Context, user identity.UserID, messages []model.Message) []model.Message {
+	intakeTasks, err := a.store.ListOpenTrustedIntakeTasks(ctx, user, 5)
+	if err != nil {
+		slog.WarnContext(ctx, "list open trusted intake tasks", "user_id", user, "err", err)
+		return messages
+	}
+	if len(intakeTasks) == 0 {
+		return messages
+	}
+	var b strings.Builder
+	b.WriteString("Pending trusted-contact intake tasks awaiting your review:")
+	for _, tk := range intakeTasks {
+		fmt.Fprintf(&b, "\n- #%d: %s", tk.ID, tk.Title)
+	}
+	const callID = "trusted_intake_open"
+	return append(messages,
+		model.Message{
+			Role: model.RoleAssistant,
+			ToolCalls: []model.ToolCall{{
+				ID:        callID,
+				Name:      "trusted_intake_summary",
+				Arguments: json.RawMessage("{}"),
+			}},
+		},
+		model.Message{
+			Role:       model.RoleTool,
+			ToolCallID: callID,
+			Content:    tools.MarkData(b.String()),
+		},
+	)
 }

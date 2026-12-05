@@ -27,12 +27,65 @@ var (
 	// ErrToolCallNotFound is returned when a tool call does not exist or belongs to another user.
 	// The two are not told apart.
 	ErrToolCallNotFound = errors.New("tool call not found")
+	// ErrSyncStateNotFound is returned when no sync cursor exists yet for a user's folder.
+	ErrSyncStateNotFound = errors.New("email sync state not found")
+	// ErrEmailInboxEventNotFound is returned when an email inbox event does not exist or belongs
+	// to another user.
+	ErrEmailInboxEventNotFound = errors.New("email inbox event not found")
+	// ErrIndexedEmailNotFound is returned when an indexed email message does not exist or belongs
+	// to another user.
+	ErrIndexedEmailNotFound = errors.New("indexed email not found")
+	// ErrTrustedContactNotFound is returned when a trusted email contact does not exist or
+	// belongs to another user.
+	ErrTrustedContactNotFound = errors.New("trusted email contact not found")
+	// ErrBriefingScheduleNotFound is returned when a briefing schedule does not exist or belongs
+	// to another user.
+	ErrBriefingScheduleNotFound = errors.New("briefing schedule not found")
+	// ErrBriefingRunNotFound is returned when a briefing run does not exist or belongs to another
+	// user.
+	ErrBriefingRunNotFound = errors.New("briefing run not found")
+	// ErrBriefingRunAlreadyActive is returned when a manual briefing run is already in flight for
+	// the same user and kind.
+	ErrBriefingRunAlreadyActive = errors.New("briefing run already in flight")
+	// ErrBriefingCursorNotFound is returned when no afternoon mail cursor exists yet for a user's
+	// mail account.
+	ErrBriefingCursorNotFound = errors.New("briefing mail cursor not found")
 )
+
+// Channel constants for conversations.
+const (
+	ChannelTelegram     = "telegram"
+	ChannelEmail        = "email"
+	ChannelTrustedEmail = "trusted_email"
+)
+
+// Trusted-contact capability and intake task constants.
+const (
+	CapabilityScheduleMeeting = "schedule_meeting"
+	CapabilityIntakeRequest   = "intake_request"
+	TrustedIntakeTaskPrefix   = "[From "
+)
+
+// TrustedEmailContact configures one allowlisted external contact for isolated Tier 2
+// receptionist delegation on nestor@.
+type TrustedEmailContact struct {
+	ID               int64
+	UserID           identity.UserID
+	Email            string
+	DisplayName      string
+	Enabled          bool
+	Capabilities     []string
+	MaxRepliesPerDay int
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
 
 // Conversation is a sequence of messages owned by one user.
 type Conversation struct {
 	ID        int64
 	UserID    identity.UserID
+	Channel   string
+	ThreadKey string
 	StartedAt time.Time
 	EndedAt   *time.Time // nil while the conversation is open
 }
@@ -118,22 +171,23 @@ var ErrActionNotFound = errors.New("pending action not found")
 // PendingAction is a critical tool call waiting for its user's approval. ArgsJSON is the exact
 // text that ArgsHash covers.
 type PendingAction struct {
-	ID           string
-	UserID       identity.UserID
-	ToolCallID   *int64 // set when proposed from a recorded tool call
-	ToolName     string
-	ArgsJSON     json.RawMessage
-	ArgsHash     string
-	Preview      string
-	State        string
-	CreatedAt    time.Time
-	ExpiresAt    time.Time
-	DecidedAt    *time.Time // nil until the user or the clock decides
-	ExecutedAt   *time.Time // nil until the tool has run, or failed to
-	ResultJSON   json.RawMessage
-	Error        string
-	SupersededBy string     // set when a replacement for this action was proposed
-	CardSentAt   *time.Time // nil until its approval card was delivered
+	ID             string
+	UserID         identity.UserID
+	ConversationID *int64 // set when proposed from a conversation
+	ToolCallID     *int64 // set when proposed from a recorded tool call
+	ToolName       string
+	ArgsJSON       json.RawMessage
+	ArgsHash       string
+	Preview        string
+	State          string
+	CreatedAt      time.Time
+	ExpiresAt      time.Time
+	DecidedAt      *time.Time // nil until the user or the clock decides
+	ExecutedAt     *time.Time // nil until the tool has run, or failed to
+	ResultJSON     json.RawMessage
+	Error          string
+	SupersededBy   string     // set when a replacement for this action was proposed
+	CardSentAt     *time.Time // nil until its approval card was delivered
 	// NotifyChatID is the chat the card went to, where notices for this action are sent. 0 when
 	// none was recorded.
 	NotifyChatID        int64
@@ -168,8 +222,12 @@ var ErrReminderNotFound = errors.New("reminder not found")
 // ErrCredentialNotFound is returned when user has no stored credential under that key.
 var ErrCredentialNotFound = errors.New("credential not found")
 
-// ErrToolPinNotFound is returned when approving a tool that has never been seen on connect.
+// ErrToolPinNotFound is returned when approving, inspecting, or revoking a tool that has never
+// been seen on connect.
 var ErrToolPinNotFound = errors.New("tool pin not found")
+
+// ErrToolPinChanged is returned when a tool's seen version changes between review and approval.
+var ErrToolPinChanged = errors.New("tool pin changed while awaiting confirmation")
 
 // ErrPersonNotFound is returned when a person does not exist or belongs to another user. The two
 // are not told apart.
@@ -183,13 +241,24 @@ var ErrPersonNoteNotFound = errors.New("person note not found")
 // person owned by the same user.
 var ErrPersonConflict = errors.New("person already linked to that google resource")
 
+// ErrMailAccountNotFound is returned when a mail account does not exist or belongs to another
+// user. The two are not told apart.
+var ErrMailAccountNotFound = errors.New("mail account not found")
+
 // ToolPinState is what is known about one MCP tool: the version an administrator approved, if
 // any, and the latest version seen on connect. NewlySeen is set when the seen version changed with
 // the call that returned it, so the administrator is told once per version.
 type ToolPinState struct {
 	Approved  *ToolPin
 	Seen      ToolPin
+	SeenAt    time.Time
 	NewlySeen bool
+}
+
+// ToolPinApproval binds a batch approval entry for Tool to the exact seen hash reviewed.
+type ToolPinApproval struct {
+	Tool             string
+	ExpectedSeenHash string
 }
 
 // ToolPin is one version of an MCP tool's description and input schema. It is host-wide
@@ -278,6 +347,308 @@ type PersonUpdate struct {
 type TagCount struct {
 	Tag   string
 	Count int
+}
+
+// Mail account role, provider, and SMTP TLS constants.
+const (
+	MailRolePersonal     = "personal"
+	MailRoleAssistant    = "assistant"
+	MailProviderIMAPSMTP = "imap_smtp"
+	SMTPTLSImplicit      = "implicit"
+	SMTPTLSStartTLS      = "starttls"
+)
+
+// MailAccount holds non-secret per-user mailbox metadata and send rate limits. Secrets live
+// separately in user_credentials under mail_imap_<account> and mail_smtp_<account>.
+type MailAccount struct {
+	UserID          identity.UserID
+	Account         string
+	Role            string
+	Address         string
+	DisplayName     string
+	Provider        string
+	IMAPHost        string
+	IMAPPort        int
+	IMAPUsername    string
+	SMTPHost        string
+	SMTPPort        int
+	SMTPTLS         string
+	SMTPUsername    string
+	MaxSendsPerHour int
+	MaxSendsPerDay  int
+	OwnerAddresses  []string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+// Extraction status constants for email_attachments.
+const (
+	AttachmentStatusPending     = "pending"
+	AttachmentStatusOK          = "ok"
+	AttachmentStatusEmpty       = "empty"
+	AttachmentStatusUnsupported = "unsupported"
+	AttachmentStatusTooLarge    = "too_large"
+	AttachmentStatusFailed      = "failed"
+)
+
+// MailSearchQuery pairs a normalized language stemmer ("french", "english", "german", or
+// "simple") with a search query string for SearchIndexedMail.
+type MailSearchQuery struct {
+	Lang  string
+	Query string
+}
+
+// MailSearchFilter filters and ranks SearchIndexedMail queries for one user.
+type MailSearchFilter struct {
+	Queries       []MailSearchQuery
+	Account       string
+	Folder        string
+	From          string
+	To            string
+	After         *time.Time
+	Before        *time.Time
+	HasAttachment *bool
+	Filename      string
+	Labels        []string
+	Limit         int
+}
+
+// MailAttachmentHit summarizes one attachment belonging to a SearchIndexedMail hit.
+type MailAttachmentHit struct {
+	PartID           string
+	Filename         string
+	MIMEType         string
+	SizeBytes        int64
+	ExtractionStatus string
+	Snippet          string
+	Matched          bool
+}
+
+// MailSearchHit represents one ranked email match returned by SearchIndexedMail.
+type MailSearchHit struct {
+	Account     string
+	Folder      string
+	UID         uint32
+	MessageID   string
+	From        string
+	To          []string
+	Cc          []string
+	Subject     string
+	SentAt      time.Time
+	Flags       []string
+	BodySnippet string
+	Attachments []MailAttachmentHit
+	Rank        float64
+}
+
+// EmailSyncState records the incremental IMAP sync cursor for one (user, account, folder).
+type EmailSyncState struct {
+	UserID        identity.UserID
+	Account       string
+	Folder        string
+	UIDValidity   uint32
+	LastUID       uint32
+	HighestModSeq uint64
+	LastSyncedAt  time.Time
+}
+
+// IndexedMailAccount holds a user's IMAP account metadata and encrypted mail_imap_* credential
+// loaded by the least-privilege mail-indexer role.
+type IndexedMailAccount struct {
+	UserID        identity.UserID
+	Account       string
+	Role          string
+	Address       string
+	DisplayName   string
+	Provider      string
+	IMAPHost      string
+	IMAPPort      int
+	IMAPUsername  string
+	CredentialKey string
+	Ciphertext    []byte
+	Nonce         []byte
+}
+
+// IndexedAttachmentInput carries attachment metadata and extracted text to upsert into email_attachments.
+type IndexedAttachmentInput struct {
+	PartID           string
+	Filename         string
+	MIMEType         string
+	SizeBytes        int64
+	ExtractionStatus string
+	ExtractedText    string
+	DetectedLang     string
+}
+
+// InboxEventInput carries raw RFC 5322 bytes for an arriving assistant INBOX message to enqueue
+// atomically in email_inbox_events alongside indexing.
+type InboxEventInput struct {
+	RFCMessageID string
+	RawMessage   []byte
+	RawTooLarge  bool
+}
+
+// IndexedEmailInput carries one parsed message and its attachments to upsert into email_messages.
+type IndexedEmailInput struct {
+	Account       string
+	Folder        string
+	UIDValidity   uint32
+	UID           uint32
+	MessageID     string
+	InReplyTo     string
+	ReferencesIDs []string
+	From          string
+	To            []string
+	Cc            []string
+	Subject       string
+	SentAt        time.Time
+	Flags         []string
+	BodyText      string
+	DetectedLang  string
+	Attachments   []IndexedAttachmentInput
+	InboxEvent    *InboxEventInput
+}
+
+// EmailInboxEvent status constants.
+const (
+	InboxEventStatusPending   = "pending"
+	InboxEventStatusProcessed = "processed"
+	InboxEventStatusRejected  = "rejected"
+	InboxEventStatusIgnored   = "ignored"
+	InboxEventStatusFailed    = "failed"
+)
+
+// EmailInboxEvent represents one queued arrival in an assistant mailbox INBOX.
+type EmailInboxEvent struct {
+	ID              int64
+	UserID          identity.UserID
+	Account         string
+	Folder          string
+	UIDValidity     uint32
+	UID             uint32
+	RFCMessageID    string
+	EmailMessageID  *int64
+	RawMessage      []byte
+	RawTooLarge     bool
+	Attempts        int
+	NextRetryAt     *time.Time
+	ReplySendingAt  *time.Time
+	Status          string
+	RejectionReason string
+	CreatedAt       time.Time
+	ProcessedAt     *time.Time
+}
+
+// MailAttachmentDetail carries attachment metadata and extracted text for an indexed message.
+type MailAttachmentDetail struct {
+	PartID           string
+	Filename         string
+	MIMEType         string
+	SizeBytes        int64
+	ExtractionStatus string
+	ExtractedText    string
+}
+
+// IndexedEmailDetail carries indexed headers, sanitized body, and attachment text for intake framing.
+type IndexedEmailDetail struct {
+	ID            int64
+	Account       string
+	Folder        string
+	UIDValidity   uint32
+	UID           uint32
+	MessageID     string
+	InReplyTo     string
+	ReferencesIDs []string
+	From          string
+	To            []string
+	Cc            []string
+	Subject       string
+	SentAt        time.Time
+	BodyText      string
+	Attachments   []MailAttachmentDetail
+}
+
+// PendingAttachment identifies one email attachment awaiting deferred extraction (e.g. PDF retry).
+type PendingAttachment struct {
+	ID          int64
+	UserID      identity.UserID
+	Account     string
+	Folder      string
+	UIDValidity uint32
+	UID         uint32
+	PartID      string
+	Filename    string
+	MIMEType    string
+	SizeBytes   int64
+}
+
+// Briefing kind, trigger, and run status constants.
+const (
+	BriefingKindMorning   = "morning"
+	BriefingKindAfternoon = "afternoon"
+
+	BriefingTriggerScheduled = "scheduled"
+	BriefingTriggerCatchup   = "catchup"
+	BriefingTriggerManual    = "manual"
+
+	BriefingStatusPending      = "pending"
+	BriefingStatusRunning      = "running"
+	BriefingStatusRetrying     = "retrying"
+	BriefingStatusGenerated    = "generated"
+	BriefingStatusDelivered    = "delivered"
+	BriefingStatusFailed       = "failed"
+	BriefingStatusSkippedStale = "skipped_stale"
+)
+
+// BriefingSchedule configures one recurring proactive briefing for a user.
+type BriefingSchedule struct {
+	UserID     identity.UserID
+	Kind       string
+	Enabled    bool
+	DaysOfWeek []int      // 0=Sun..6=Sat, sorted and deduplicated
+	TimeOfDay  string     // "HH:MM"
+	Timezone   string     // optional IANA timezone; "" falls back to host TIMEZONE
+	PauseUntil string     // optional exclusive "YYYY-MM-DD"; "" means not paused
+	NextRunAt  *time.Time // nil when disabled
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// BriefingRun tracks one scheduled, catch-up, or manual proactive briefing execution.
+type BriefingRun struct {
+	ID                  int64
+	UserID              identity.UserID
+	Kind                string
+	Trigger             string
+	ScheduledLocalDate  string     // "YYYY-MM-DD" for scheduled/catchup, "" for manual
+	ScheduledAt         *time.Time // nil for manual
+	AdvancesCursor      bool
+	Status              string
+	Attempts            int
+	NextRetryAt         *time.Time
+	StartedAt           *time.Time
+	WindowStart         *time.Time
+	WindowEnd           *time.Time
+	RenderedText        string
+	ConversationID      *int64
+	ItemsScanned        int
+	ItemsIncluded       int
+	Truncated           bool
+	FailureStage        string
+	ErrorCode           string
+	CreatedAt           time.Time
+	DeliveredAt         *time.Time
+	FailureNoticeSentAt *time.Time
+}
+
+// BriefingMailCursor tracks the scheduled afternoon digest watermark for one (user, account).
+type BriefingMailCursor struct {
+	UserID          identity.UserID
+	Account         string
+	UIDValidity     uint32
+	LastUID         uint32
+	LastScheduledAt time.Time
+	UpdatedAt       time.Time
 }
 
 // Store persists conversations, messages and model calls. Every user-data method takes the user
@@ -385,6 +756,103 @@ type Store interface {
 	DeletePersonNote(ctx context.Context, user identity.UserID, noteID int64) (PersonNote, error)
 	// DeletePerson permanently deletes one of the user's people and cascades its tags and notes.
 	DeletePerson(ctx context.Context, user identity.UserID, id int64) error
+
+	// UpsertMailAccount creates or updates non-secret metadata for one of the user's mail accounts.
+	UpsertMailAccount(ctx context.Context, user identity.UserID, acct MailAccount) (MailAccount, error)
+	// GetMailAccount returns one of the user's mail accounts, or ErrMailAccountNotFound.
+	GetMailAccount(ctx context.Context, user identity.UserID, account string) (MailAccount, error)
+	// ListMailAccounts returns all of the user's mail accounts ordered by account slug ascending.
+	ListMailAccounts(ctx context.Context, user identity.UserID) ([]MailAccount, error)
+	// DeleteMailAccount atomically removes the user's mail account, its send log, and its
+	// mail_imap_<account> and mail_smtp_<account> credentials.
+	DeleteMailAccount(ctx context.Context, user identity.UserID, account string) error
+	// CountMailSendsSince returns how many successful sends were logged for user's account at or after since.
+	CountMailSendsSince(ctx context.Context, user identity.UserID, account string, since time.Time) (int, error)
+	// RecordMailSend records one successful SMTP submission for user's account at sentAt.
+	RecordMailSend(ctx context.Context, user identity.UserID, account string, sentAt time.Time) error
+	// SearchIndexedMail searches the user's locally indexed emails and extracted attachments.
+	SearchIndexedMail(ctx context.Context, user identity.UserID, filter MailSearchFilter) ([]MailSearchHit, error)
+
+	// EmailThreadConversation returns or creates the user's email conversation for threadKey.
+	EmailThreadConversation(ctx context.Context, user identity.UserID, threadKey string) (Conversation, error)
+	// ClaimNextEmailInboxEvent claims the oldest unprocessed inbox event for user that is ready
+	// to process (next_retry_at IS NULL or <= now), or returns found=false when none is ready.
+	ClaimNextEmailInboxEvent(ctx context.Context, user identity.UserID, now, staleSendingBefore time.Time) (EmailInboxEvent, bool, error)
+	// MarkEmailInboxEventSending records reply_sending_at before attempting an SMTP reply.
+	MarkEmailInboxEventSending(ctx context.Context, user identity.UserID, eventID int64, at time.Time) error
+	// RequeueEmailInboxEvent increments attempts, clears reply_sending_at, and schedules nextRetryAt.
+	RequeueEmailInboxEvent(ctx context.Context, user identity.UserID, eventID int64, nextRetryAt time.Time, reason string) error
+	// CompleteEmailInboxEvent marks an inbox event finished with status/reason and clears raw_message.
+	CompleteEmailInboxEvent(ctx context.Context, user identity.UserID, eventID int64, status, reason string, at time.Time) error
+	// GetIndexedEmailWithAttachments returns an indexed message and its attachment texts for user.
+	GetIndexedEmailWithAttachments(ctx context.Context, user identity.UserID, emailMessageID int64) (IndexedEmailDetail, error)
+
+	// UpsertTrustedContact creates or updates a trusted external contact for user.
+	UpsertTrustedContact(ctx context.Context, user identity.UserID, contact TrustedEmailContact) (TrustedEmailContact, error)
+	// GetTrustedContact returns one of user's trusted contacts by normalized email, or ErrTrustedContactNotFound.
+	GetTrustedContact(ctx context.Context, user identity.UserID, email string) (TrustedEmailContact, error)
+	// ListTrustedContacts returns all trusted contacts for user ordered by email ascending.
+	ListTrustedContacts(ctx context.Context, user identity.UserID) ([]TrustedEmailContact, error)
+	// DeleteTrustedContact removes one of user's trusted contacts by email.
+	DeleteTrustedContact(ctx context.Context, user identity.UserID, email string) error
+	// TrustedEmailThreadConversation returns or creates an isolated trusted_email conversation
+	// for (user, contactEmail, threadKey).
+	TrustedEmailThreadConversation(ctx context.Context, user identity.UserID, contactEmail, threadKey string) (Conversation, error)
+	// CountTrustedContactSendsSince counts receptionist replies sent to contactEmail at or after since.
+	CountTrustedContactSendsSince(ctx context.Context, user identity.UserID, contactEmail string, since time.Time) (int, error)
+	// CountTrustedThreadReplies counts receptionist replies sent in (contactEmail, threadKey).
+	CountTrustedThreadReplies(ctx context.Context, user identity.UserID, contactEmail, threadKey string) (int, error)
+	// RecordTrustedContactSend logs one receptionist reply to (contactEmail, threadKey).
+	RecordTrustedContactSend(ctx context.Context, user identity.UserID, contactEmail, threadKey string, sentAt time.Time) error
+	// ListOpenTrustedIntakeTasks returns up to limit open tasks prefixed "[From " for user.
+	ListOpenTrustedIntakeTasks(ctx context.Context, user identity.UserID, limit int) ([]Task, error)
+
+	// UpsertBriefingSchedule creates or updates one briefing schedule for user.
+	UpsertBriefingSchedule(ctx context.Context, user identity.UserID, sched BriefingSchedule) (BriefingSchedule, error)
+	// GetBriefingSchedule returns one briefing schedule for user, or ErrBriefingScheduleNotFound.
+	GetBriefingSchedule(ctx context.Context, user identity.UserID, kind string) (BriefingSchedule, error)
+	// ListBriefingSchedules returns all configured briefing schedules for user ordered by kind.
+	ListBriefingSchedules(ctx context.Context, user identity.UserID) ([]BriefingSchedule, error)
+	// EnqueueScheduledBriefingRun atomically inserts an optional scheduled/catch-up run (with
+	// ON CONFLICT DO NOTHING on (user_id, kind, scheduled_local_date)) and advances the
+	// schedule's next_run_at. Returns inserted=true when a new run row was created.
+	EnqueueScheduledBriefingRun(ctx context.Context, user identity.UserID, run *BriefingRun, kind string, nextRunAt *time.Time) (BriefingRun, bool, error)
+	// EnqueueManualBriefingRun inserts a manual briefing run (advances_cursor=false, status=pending),
+	// or returns ErrBriefingRunAlreadyActive when a manual run for (user, kind) is already in flight.
+	EnqueueManualBriefingRun(ctx context.Context, user identity.UserID, kind string) (BriefingRun, error)
+	// ClaimNextBriefingRun claims one ready run for user (pending, retryable/generated with
+	// next_retry_at <= now, or stale running with started_at <= staleRunningBefore), marking it
+	// running with started_at=now while preserving rendered_text.
+	ClaimNextBriefingRun(ctx context.Context, user identity.UserID, now, staleRunningBefore time.Time) (BriefingRun, bool, error)
+	// MarkBriefingRunGenerated persists rendered_text and collection metadata on a run and sets
+	// status='generated' before Telegram delivery.
+	MarkBriefingRunGenerated(ctx context.Context, user identity.UserID, runID int64, update BriefingRun) error
+	// MarkBriefingRunDelivered marks a briefing run delivered at deliveredAt.
+	MarkBriefingRunDelivered(ctx context.Context, user identity.UserID, runID int64, conversationID *int64, deliveredAt time.Time) error
+	// RequeueBriefingRun increments attempts and schedules nextRetryAt with the given status
+	// ('retrying' or 'generated'), failure stage, and error code.
+	RequeueBriefingRun(ctx context.Context, user identity.UserID, runID int64, status string, nextRetryAt time.Time, failureStage, errorCode string) error
+	// FailBriefingRun transitions a briefing run to terminal status='failed'.
+	FailBriefingRun(ctx context.Context, user identity.UserID, runID int64, failureStage, errorCode string) error
+	// CancelPendingBriefingRetries marks pending/retrying scheduled or catch-up runs for (user, kind)
+	// as skipped_stale and returns how many rows were updated.
+	CancelPendingBriefingRetries(ctx context.Context, user identity.UserID, kind string) (int64, error)
+	// ListUnnotifiedFailedBriefingRuns returns failed runs for user created at or after since
+	// whose failure_notice_sent_at is NULL, oldest first.
+	ListUnnotifiedFailedBriefingRuns(ctx context.Context, user identity.UserID, since time.Time) ([]BriefingRun, error)
+	// MarkBriefingFailureNoticed latches failure_notice_sent_at on a failed briefing run.
+	MarkBriefingFailureNoticed(ctx context.Context, user identity.UserID, runID int64, at time.Time) error
+	// LatestBriefingRun returns the most recent run for (user, kind), or ErrBriefingRunNotFound.
+	LatestBriefingRun(ctx context.Context, user identity.UserID, kind string) (BriefingRun, error)
+	// GetBriefingMailCursor returns the afternoon mail cursor for (user, account), or ErrBriefingCursorNotFound.
+	GetBriefingMailCursor(ctx context.Context, user identity.UserID, account string) (BriefingMailCursor, error)
+	// ListBriefingMailCursors returns all afternoon mail cursors for user ordered by account.
+	ListBriefingMailCursors(ctx context.Context, user identity.UserID) ([]BriefingMailCursor, error)
+	// UpsertBriefingMailCursor creates or updates the afternoon mail cursor for (user, account).
+	UpsertBriefingMailCursor(ctx context.Context, user identity.UserID, cursor BriefingMailCursor) (BriefingMailCursor, error)
+	// GetIndexedEmailsByUIDs batch-loads indexed messages and attachment metadata for
+	// (user, account, folder, uidvalidity, uid IN uids).
+	GetIndexedEmailsByUIDs(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, uids []uint32) ([]IndexedEmailDetail, error)
 }
 
 // RequireUser returns an error unless ctx carries user, so that a call made outside a user's
