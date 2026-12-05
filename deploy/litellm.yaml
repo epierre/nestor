@@ -2,11 +2,12 @@
 model_list:
   - model_name: cheap
     litellm_params:
-      model: gemini/gemini-3.5-flash-lite
+      #model: gemini/gemini-3.5-flash-lite
+      model: gemini/gemini-4-hydrogen
       api_key: os.environ/GEMINI_API_KEY
   - model_name: strong
     litellm_params:
-      model: gemini/gemini-4-hydrogen
+      model: gemini/gemini-4-neon
       api_key: os.environ/GEMINI_API_KEY
       #model: anthropic/claude-opus-5-5
       #api_key: os.environ/ANTHROPIC_API_KEY
