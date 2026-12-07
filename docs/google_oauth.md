@@ -1,6 +1,6 @@
 # Creating `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET`
 
-Follow these steps in the [Google Cloud Console](https://console.cloud.google.com/) to create the OAuth 2.0 client credentials used by Nestor's Google Workspace MCP servers (`google-contacts`, `google-calendar`, `google-docs`, `google-drive`, and `google-workspace-search`).
+Follow these steps in the [Google Cloud Console](https://console.cloud.google.com/) to create the OAuth 2.0 client credentials used by Nestor's Google Workspace MCP servers in [`config/mcp.yaml`](../config/mcp.yaml) (`google-contacts`, `google-calendar`, `google-docs`, `google-drive`, and `google-workspace-search`).
 
 ## 1. Select a project & enable APIs
 
@@ -25,8 +25,8 @@ gcloud services enable \
 2. **Audience:** Open **Google Auth Platform > Audience**:
    - Choose **External** for personal `@gmail.com` accounts (or **Internal** for a Google Workspace organization).
    - While the app status is **Testing**, add your `@gmail.com` address (and any other household users) under **Test users**.
-   - **7-day token expiry note:** External apps in **Testing** mode automatically expire refresh tokens after **7 days**. Publish to **Production** once configured if you want to avoid re-running `nestor credentials google-auth <user-id>` weekly.
-3. **Data Access (Scopes):** Open **Google Auth Platform > Data Access** and add the scopes requested by `nestor credentials google-auth`:
+   - **7-day token expiry note:** External apps in **Testing** mode automatically expire refresh tokens after **7 days**. Publish to **Production** once configured if you want to avoid re-running [`nestor credentials google-auth <user-id>`](../cmd/nestor/google_auth.go) weekly.
+3. **Data Access (Scopes):** Open **Google Auth Platform > Data Access** and add the scopes requested by [`nestor credentials google-auth`](../cmd/nestor/google_auth.go):
    - `https://www.googleapis.com/auth/userinfo.profile`
    - `https://www.googleapis.com/auth/contacts.readonly`
    - `https://www.googleapis.com/auth/calendar.calendarlist.readonly`
@@ -46,6 +46,6 @@ gcloud services enable \
    ```
 4. Check **"Use this client for an AI-powered agent"** (Google's Workspace MCP servers reject clients without this setting).
 5. Accept the Google API Services User Data Policy prompt and click **Create**.
-6. Copy the **Client ID** into `GOOGLE_OAUTH_CLIENT_ID` and the **Client Secret** into `GOOGLE_OAUTH_CLIENT_SECRET` in `deploy/.env`.
+6. Copy the **Client ID** into `GOOGLE_OAUTH_CLIENT_ID` and the **Client Secret** into `GOOGLE_OAUTH_CLIENT_SECRET` in `deploy/.env` (see [`deploy/.env.example`](../deploy/.env.example)).
 
 For full setup (including `CREDENTIALS_KEY`, `nestor credentials google-auth`, and `nestor mcp approve`), see [google_mcps.md](google_mcps.md).

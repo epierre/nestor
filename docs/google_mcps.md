@@ -4,7 +4,7 @@ This guide explains how to generate the host secrets required by Nestor's Google
 
 ## 1. Overview
 
-`config/mcp.yaml` configures five Google-hosted remote MCP servers plus Nestor's first-party local `google-contacts` MCP server (`mcp-google-contacts`, wrapping the Google People REST API v1):
+[`config/mcp.yaml`](../config/mcp.yaml) configures five Google-hosted remote MCP servers plus Nestor's first-party local `google-contacts` MCP server ([`cmd/mcp-google-contacts/main.go`](../cmd/mcp-google-contacts/main.go), wrapping the Google People REST API v1):
 
 | Server in `config/mcp.yaml` | Endpoint | Auth mode | Required host env vars |
 |---|---|---|---|
@@ -15,8 +15,8 @@ This guide explains how to generate the host secrets required by Nestor's Google
 | `google-drive` | `https://drivemcp.googleapis.com/mcp/v1` | `per_user` (`oauth2`) | `CREDENTIALS_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` |
 | `google-workspace-search` | `https://workspacemcp.googleapis.com/mcp/v1` | `per_user` (`oauth2`) | `CREDENTIALS_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` |
 
-- Any server whose required env var is unset or empty is cleanly disabled at startup without affecting the rest of Nestor.
-- OAuth refresh tokens are stored **per Nestor user** in Postgres (`user_credentials` under key `google_oauth`), encrypted with AES-256-GCM using `CREDENTIALS_KEY`.
+- Leaving `GOOGLE_MAPS_API_KEY` or `GOOGLE_OAUTH_CLIENT_ID`/`GOOGLE_OAUTH_CLIENT_SECRET` unset or empty cleanly disables the corresponding server(s) at startup without affecting the rest of Nestor ([`cmd/nestor/mcpstart.go`](../cmd/nestor/mcpstart.go)). However, if `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` are set while `CREDENTIALS_KEY` is unset, `nestor` startup fails with an error rather than disabling those servers.
+- OAuth refresh tokens are stored **per Nestor user** in Postgres (`user_credentials` under key `google_oauth`), encrypted with AES-256-GCM using `CREDENTIALS_KEY` and refreshed per user via [`internal/mcp/oauth.go`](../internal/mcp/oauth.go) and [`internal/mcp/user.go`](../internal/mcp/user.go).
 
 ---
 
@@ -31,7 +31,7 @@ openssl rand -base64 32
 ```
 
 Notes:
-- Keep this value backed up securely (e.g. in your password manager). If you lose or change `CREDENTIALS_KEY`, existing rows in `user_credentials` cannot be decrypted and each user will need to re-run `nestor credentials google-auth <user-id>`.
+- Keep this value backed up securely (e.g. in your password manager). If you lose or change `CREDENTIALS_KEY`, all existing rows in `user_credentials` become unreadable—users must re-run `nestor credentials google-auth <user-id>` (`google_oauth`), and any per-user IMAP/SMTP secrets (`mail_imap_*`, `mail_smtp_*`) or `credentials set` secrets must also be re-stored (and `mail-indexer` requires `CREDENTIALS_KEY` to start).
 - Never commit `CREDENTIALS_KEY` to git; store it only in `deploy/.env`.
 
 ---
@@ -131,10 +131,10 @@ docker compose -f deploy/docker-compose.yml up -d --build nestor mcp-google-cont
 
 ### 6.1 Authorize a user's Google account (`google-auth`)
 
-Run the CLI inside the running `nestor` container for each internal user ID (for example, user ID `1` for the initial owner account):
+Run [`cmd/nestor/google_auth.go`](../cmd/nestor/google_auth.go) inside the running `nestor` container for each internal user ID (for example, user ID `1` for the initial owner account). Because [`deploy/Dockerfile`](../deploy/Dockerfile) builds a `FROM scratch` image with `/nestor` at the root, `docker compose exec` must invoke `/nestor`:
 
 ```sh
-docker compose -f deploy/docker-compose.yml exec -it nestor nestor credentials google-auth 1
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor credentials google-auth 1
 ```
 
 In default `--manual` mode (headless, no exposed ports needed):
@@ -143,7 +143,7 @@ In default `--manual` mode (headless, no exposed ports needed):
 3. Copy the **full URL** from the browser address bar and paste it into the `Callback URL:` prompt in your terminal.
 4. Nestor verifies `state` and PKCE, exchanges the code for a refresh token, encrypts `{"refresh_token":...}` with `CREDENTIALS_KEY`, and stores it under `(user 1, google_oauth)`.
 
-*(If you run `nestor` directly on a machine with a local browser or SSH port forwarding on port `8085`, you can pass `--listen 127.0.0.1:8085` to capture the callback automatically instead of pasting.)*
+*(If you run `nestor` directly on a machine with a local browser or SSH port forwarding on port `8085`, you can pass `--listen 127.0.0.1:8085` to capture the callback automatically instead of pasting. Optional `--key <key>` overrides the `google_oauth` credential key, and `--scopes <comma-separated>` overrides the default scope list.)*
 
 To re-authorize later (for example after a 7-day Testing expiry), simply re-run the same command — the encrypted row and nonce are updated and live sessions pick up the new refresh token automatically without restarting Nestor.
 
@@ -151,26 +151,27 @@ To re-authorize later (for example after a 7-day Testing expiry), simply re-run 
 
 On connect (and every `health_interval: 5m`), Nestor inspects each server's tools and alerts `ADMIN_USER_ID` with one concise Telegram summary per server listing awaiting-approval and changed tool names (and resends pending/drifted summaries once on initial daemon startup). Unapproved tools stay disabled until reviewed; once approved, a tool stays active using its last approved description and schema across live upstream changes until you re-approve or revoke it.
 
-Inspect current states with `nestor mcp status`, then review descriptions/diffs and confirm `[y/N]` interactively (`-it`) in batches per server:
+Inspect current states with [`/nestor mcp status`](../cmd/nestor/mcp.go), then review descriptions/diffs and confirm `[y/N]` interactively (`-it`) in batches per server:
 
 ```sh
-# Inspect pin status across Google MCP servers
-docker compose -f deploy/docker-compose.yml exec nestor nestor mcp status
+# Inspect pin status across MCP servers
+docker compose -f deploy/docker-compose.yml exec nestor /nestor mcp status
 
 # Read-only tools (no Telegram confirmation required at call time)
-docker compose -f deploy/docker-compose.yml exec -it nestor nestor mcp approve google-contacts search_contacts get_contact list_contact_groups list_contacts_by_group get_user_profile
-docker compose -f deploy/docker-compose.yml exec -it nestor nestor mcp approve google-calendar list_calendars list_events get_event suggest_time
-docker compose -f deploy/docker-compose.yml exec -it nestor nestor mcp approve google-docs read_doc
-docker compose -f deploy/docker-compose.yml exec -it nestor nestor mcp approve google-drive search_files read_file_content list_recent_files get_file_metadata get_file_permissions
-docker compose -f deploy/docker-compose.yml exec -it nestor nestor mcp approve google-workspace-search search_corpus
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor mcp approve google-maps search_places lookup_weather compute_routes
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor mcp approve google-contacts search_contacts get_contact list_contact_groups list_contacts_by_group get_user_profile
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor mcp approve google-calendar list_calendars list_events get_event suggest_time
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor mcp approve google-docs read_doc
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor mcp approve google-drive search_files read_file_content list_recent_files get_file_metadata get_file_permissions
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor mcp approve google-workspace-search search_corpus
 
 # Critical write tools (require explicit Telegram approval card before every execution)
-docker compose -f deploy/docker-compose.yml exec -it nestor nestor mcp approve google-calendar create_event update_event delete_event respond_to_event
-docker compose -f deploy/docker-compose.yml exec -it nestor nestor mcp approve google-docs update_doc
-docker compose -f deploy/docker-compose.yml exec -it nestor nestor mcp approve google-drive create_file copy_file
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor mcp approve google-calendar create_event update_event delete_event respond_to_event
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor mcp approve google-docs update_doc
+docker compose -f deploy/docker-compose.yml exec -it nestor /nestor mcp approve google-drive create_file copy_file
 
 # Disable an active or drifted tool at the next health check (or restart nestor for an urgent stop)
-docker compose -f deploy/docker-compose.yml exec nestor nestor mcp revoke google-calendar update_event
+docker compose -f deploy/docker-compose.yml exec nestor /nestor mcp revoke google-calendar update_event
 ```
 
 Approved updates hot-reload and revocations disable tools at the next `health_interval` tick (within 5 minutes) or immediately if you restart `nestor`.

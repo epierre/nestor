@@ -7,24 +7,34 @@ gating, and isolated sidecars for untrusted execution and mail indexing.
 
 ```mermaid
 flowchart LR
-    telegram["Telegram"] -->|long poll| channel["channel"]
-    email["nestor@ Email"] -->|IMAP / SMTP| channel
+    telegram["Telegram"] -->|long poll| channel["channel (Telegram)"]
     ui["First-party UI (planned)"] -.->|HTTPS API| channel
 
     channel --> agent["agent"]
     agent -->|reply| channel
 
-    agent --> model_client["model client"] --> litellm["LiteLLM"] --> providers["providers"]
-    agent --> tools["tool registry"] --> approval["approval gate"]
-    agent --> mcp["MCP servers (timezone, Google Maps & Workspace)"]
-
-    agent --> store[("store (PostgreSQL + unaccent/pg_trgm)")]
-    store -.->|LISTEN| agent
-    agent --> sandboxd["sandboxd"] --> runners["skill-runner / pdf-extractor"]
-
     imap["IMAP mailboxes"] -->|sync & IDLE| mail_indexer["mail-indexer"]
-    mail_indexer -->|index & NOTIFY| store
-    mail_indexer -->|PDF extract| sandboxd
+    mail_indexer -->|index & NOTIFY| store[("store (PostgreSQL + unaccent/pg_trgm)")]
+    mail_indexer -->|PDF extract| sandboxd["sandboxd"]
+
+    store -.->|LISTEN email_inbox_events| mailintake["mailintake"]
+    mailintake -->|owner thread| agent
+    mailintake -->|trusted contact| maildelegation["maildelegation (Tier 2)"]
+    mailintake -->|SMTP reply| smtp["SMTP"]
+    maildelegation -->|SMTP reply| smtp
+
+    sched["schedulers (reminders, briefings, approval sweeps)"] --> store
+    sched -->|notifications & cards| channel
+    sched --> model_client["model client"]
+
+    agent --> model_client --> litellm["LiteLLM"] --> providers["providers"]
+    maildelegation --> model_client
+    agent --> tools["tool registry"] --> approval["approval gate"]
+    maildelegation --> approval
+    agent --> mcp["MCP servers (timezone, Google Contacts, Maps & Workspace)"]
+
+    agent --> store
+    agent --> sandboxd --> runners["skill-runner / pdf-extractor"]
 ```
 
 ## Components
@@ -48,35 +58,70 @@ flowchart LR
 - **Storage:** PostgreSQL (with `pgvector` available for memory work, `unaccent` and `pg_trgm`
   for multilingual local mail/attachment search, and a least-privilege `mail_indexer` role
   restricted via security-barrier views).
-- **Tools and approval gate:** A Go tool registry where every tool declares a fixed risk level
-  (`read`, `reversible`, or `critical`). Critical tools never execute directly from the agent loop;
-  they create a pending action in PostgreSQL and run solely from `internal/approval` after
-  explicit approval by the owning user.
-  - **Built-in owner tools:** tasks (`task_add`, `task_list`, `task_complete`, `task_delete`),
-    reminders (`reminder_add`, `reminder_list`, `reminder_cancel`), grounded search
-    (`web_search`), people notes (`people_search`, `person_get`, `people_list_tags`,
-    `person_save`, `person_add_note`, `person_delete_note`, `person_tag`, `person_delete`),
-    user-scoped email tools (`mail_list_accounts`, `mail_list`, `mail_read`, `mail_search`,
-    `mail_update_labels`, `mail_create_draft`, `mail_send`), proactive-briefing tools
-    (`briefing_list`, `briefing_configure`, `briefing_run`), and skill tools (`load_skill`,
-    `read_skill_file`, `run_skill_script`).
-  - **Isolated Tier 2 receptionist registry:** dedicated tool set for allowlisted external
-    contacts (`calendar_free_busy`, `propose_trusted_meeting`, `intake_add_request`,
-    `nestor_reply_thread`).
-  - **Demo tools:** `current_time` and `notify_self` (gated behind `ENABLE_DEMO_TOOLS`).
+- **Tools and approval gate:** A Go tool registry ([`internal/tools/registry.go`](../internal/tools/registry.go))
+  where every tool declares a fixed risk level (`read`, `reversible`, or `critical`). Critical tools
+  never execute directly from the agent loop; they create a pending action in PostgreSQL and run
+  solely from [`internal/approval`](../internal/approval/approval.go) after explicit approval by
+  the owning user.
+  - **Built-in owner tools:** tasks ([`internal/tasks`](../internal/tasks/tasks.go): `task_add`,
+    `task_list`, `task_complete`, `task_delete`), reminders
+    ([`internal/reminders`](../internal/reminders/reminders.go): `reminder_add`, `reminder_list`,
+    `reminder_cancel`), grounded search ([`internal/websearch`](../internal/websearch/websearch.go):
+    `web_search`), people notes ([`internal/people`](../internal/people/people.go): `people_search`,
+    `person_get`, `people_list_tags`, `person_save`, `person_add_note`, `person_delete_note`,
+    `person_tag`, `person_delete`), user-scoped email tools
+    ([`internal/mail`](../internal/mail/tools.go), [`search_tool.go`](../internal/mail/search_tool.go):
+    `mail_list_accounts`, `mail_list`, `mail_read`, `mail_search`, `mail_update_labels`,
+    `mail_create_draft`, `mail_send`), proactive-briefing tools
+    ([`internal/briefings`](../internal/briefings/tools.go): `briefing_list`,
+    `briefing_configure`, `briefing_run`), and skill tools
+    ([`internal/skills`](../internal/skills/tools.go), [`script.go`](../internal/skills/script.go):
+    `load_skill`, `read_skill_file`, `run_skill_script`).
+  - **Isolated Tier 2 receptionist registry:** [`internal/maildelegation`](../internal/maildelegation/handler.go)
+    runs a separate receptionist `agent.Agent` with its own restricted registry
+    ([`internal/maildelegation/tools.go`](../internal/maildelegation/tools.go): `calendar_free_busy`,
+    `propose_trusted_meeting`, `intake_add_request`, `nestor_reply_thread`) for allowlisted
+    external contacts. `propose_trusted_meeting` is also registered on the primary owner registry in
+    [`cmd/nestor/main.go`](../cmd/nestor/main.go) (hidden from normal owner turns by `EnabledFor`)
+    so `internal/approval` can execute approved proposals through the shared registry.
+  - **Demo tools:** [`internal/tools/demo.go`](../internal/tools/demo.go) (`current_time` and
+    `notify_self`, gated behind `ENABLE_DEMO_TOOLS`).
   - **MCP tools:** Reviewed servers in [`config/mcp.yaml`](../config/mcp.yaml) (`timezone`,
     `google-maps`, `google-contacts`, `google-calendar`, `google-docs`, `google-drive`,
     `google-workspace-search`) register namespaced `<server>__<tool>` tools once pinned.
-- **Interfaces and channels:** Core logic interacts through [`internal/channel`](../internal/channel/channel.go)
-  and resolves external identities once at the boundary into internal user IDs. Today Nestor
-  ships a Telegram bot (long polling, no inbound ports) and the `nestor@` assistant email channel
-  (DKIM-verified owner intake and allowlisted trusted-contact threads; email replies go in-thread
-  while approvals and reminders route to Telegram). A first-party interactive Web/app UI is
-  planned alongside Telegram and email (see [`docs/vision.md`](vision.md)).
+- **Background workers and schedulers:** Started alongside the bot loop in
+  [`cmd/nestor/main.go`](../cmd/nestor/main.go):
+  - [`reminders.Run`](../internal/reminders/scheduler.go): 30s due-reminder delivery loop.
+  - [`briefings.Scheduler`](../internal/briefings/scheduler.go) and
+    [`briefings.Runner`](../internal/briefings/runner.go): Morning Plan and Afternoon Email Digest
+    synthesis invoking the model client and read tools directly using
+    [`config/briefings/`](../config/briefings/).
+  - [`approval.RunSweeps`](../internal/approval/approval.go): startup and periodic stale-approval
+    recovery.
+  - [`mailintake.RunListenerAndSweeper`](../internal/mailintake/listen.go): `LISTEN email_inbox_events`
+    for real-time `nestor@` intake wakeups, periodic fallback sweeps, and `approval.RetryUnsentCards`.
+- **Interfaces and channels:** [`internal/channel`](../internal/channel/channel.go) is currently
+  implemented only by the Telegram bot ([`internal/channel/telegram`](../internal/channel/telegram/telegram.go),
+  long polling, no inbound ports), which resolves external identities once at the boundary into
+  internal user IDs. Assistant `nestor@` email uses an asynchronous PostgreSQL pipeline instead of
+  `internal/channel`: [`cmd/mail-indexer`](../cmd/mail-indexer/main.go) syncs/IDLEs mailboxes and
+  emits `NOTIFY email_inbox_events`, [`internal/mailintake`](../internal/mailintake/worker.go) verifies
+  DKIM and routes owner threads directly to [`agent.HandleEmailThread`](../internal/agent/agent.go)
+  (replying over SMTP via [`internal/mail.Provider`](../internal/mail/provider.go)), and allowlisted
+  external contacts are dispatched to the isolated Tier 2 receptionist handler
+  ([`internal/maildelegation`](../internal/maildelegation/handler.go)); approvals and reminders
+  route to Telegram. A first-party interactive Web/app UI is planned alongside Telegram and email
+  (see [`docs/vision.md`](vision.md)).
 - **Hosting and isolation:** Runs on Linux via Docker Compose (~4 GB RAM baseline for the core
-  stack) with isolated internal networks (`database`, `mcp`, `sandbox`), a dedicated `mcp-egress`
-  network for outbound-capable MCP proxies, read-only root filesystems, and dropped capabilities.
-  See [`docs/operations.md`](operations.md#mcp-server-isolation-check) for isolation checks.
+  stack; [`deploy/docker-compose.yml`](../deploy/docker-compose.yml)) with isolated internal
+  networks (`database`, `mcp`, `sandbox`), a dedicated `mcp-egress` network for outbound-capable
+  MCP proxies (`mcp-google-contacts`), and the outbound-capable `default` network shared by
+  `nestor`, `mail-indexer`, and `litellm`. The five first-party Go services (`nestor`,
+  `mail-indexer`, `mcp-timezone`, `mcp-google-contacts`, `sandboxd`) run with `read_only: true`,
+  `cap_drop: [ALL]`, and `no-new-privileges:true`; `sandboxd` runs as `0:0` with
+  `/var/run/docker.sock` mounted, while third-party `postgres` and `litellm` images do not set
+  `read_only` or `cap_drop`. See [`docs/operations.md`](operations.md#mcp-server-isolation-check)
+  for isolation checks.
 
 ## Configuration tiers
 
@@ -101,10 +146,10 @@ config/system_prompt.md Reviewed base persona and purpose system prompt (UTF-8, 
 config/briefings/       Reviewed proactive briefing prompt templates (morning.md, afternoon.md)
 config/mcp.yaml         MCP servers Nestor may use, with the risk of each allowlisted tool
 config/skills.yaml      Reviewed skills, their pinned hashes, and the users who get them
-skills/                 Skill folders (SKILL.md plus reference files), one per skill
+skills/                 Skill folders (SKILL.md, reference files, and optional scripts/), one per skill
 internal/               Application packages
 evals/                  On-demand real-model evaluation suites (-tags eval)
-deploy/                 Docker Compose stack and LiteLLM configuration
+deploy/                 Docker Compose stack, Dockerfiles, .env.example, compose_test.go, and LiteLLM config
 docs/                   Product vision, architecture, configuration, operations, and setup guides
 openspec/config.yaml    Constitution, baseline stack, code conventions, and spec rules
 openspec/specs/         Living specifications of implemented capabilities

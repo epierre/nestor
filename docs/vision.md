@@ -28,9 +28,12 @@ trusted team sharing one host.
 
 ## Core product capabilities
 
+These user stories describe Nestor's target product capabilities; see [Roadmap](#roadmap) for what is
+shipped today versus planned in upcoming milestones.
+
 **Primary interface and channels**
-- As a user, I can interact with Nestor through a first-party interactive UI (chat with rich
-  formatting, dedicated views for pending approvals, tasks, reminders, briefings, people notes,
+- As a user, I can interact with Nestor through a first-party interactive UI (planned: chat with
+  rich formatting, dedicated views for pending approvals, tasks, reminders, briefings, people notes,
   and activity inspection) as well as messaging channels.
 - As a user, I can chat via Telegram and email (`nestor@` owner intake with threaded replies)
   using the same user-scoped context and safety boundaries. Telegram remains a supported and
@@ -39,12 +42,14 @@ trusted team sharing one host.
 **Configuration and administration**
 - As a user, I can manage my own runtime settings—timezone, persona/tone preferences, connected
   email and OAuth accounts, proactive briefing schedules and calendar filters, trusted contacts,
-  and notification preferences—without SSH access, editing YAML files, or restarting containers.
+  and notification preferences—without SSH access, editing YAML files, or restarting containers
+  via self-service UI/API controls (planned).
 - As an administrator, I can provision and manage users, roles, enabled channels, model routing
-  and budgets, integrations, and security policies through audited admin controls.
+  and budgets, integrations, and security policies through audited admin controls (planned).
 
 **Tasks and reminders**
-- As a user, I can add, list, complete, and delete tasks in plain language or directly in the UI.
+- As a user, I can add, list, complete, and delete tasks in plain language or directly in the UI
+  (planned).
 - As a user, I can schedule reminders and receive them reliably on my active interactive channels,
   with explicit approval before deleting tasks or cancelling reminders.
 
@@ -77,7 +82,7 @@ trusted team sharing one host.
 - As a user, I approve, request conversational edits for, or reject every critical action before it
   runs.
 - As a user or administrator, I can inspect model calls, tool dispatches, approval audit trails,
-  errors, and spend directly in the product without running raw database queries.
+  errors, and spend directly in the product without running raw database queries (planned).
 - As an administrator, I can switch AI models and adjust routing/fallbacks through configuration
   without code changes.
 
@@ -85,6 +90,12 @@ trusted team sharing one host.
 
 Nestor separates configuration into three clear tiers so runtime settings can evolve cleanly
 without weakening security boundaries:
+
+Today Tier 1 and Tier 2 use `deploy/.env` and git-reviewed files (`deploy/litellm.yaml`, `config/`),
+while Tier 3 persists mail accounts, OAuth tokens, trusted contacts, and briefing schedules/filters
+in PostgreSQL via CLI and chat tools (`TIMEZONE` remains host-wide and `briefing_schedules.timezone`
+is not yet exposed via `briefing_configure`), until Milestone 2 introduces self-service UI/API
+configuration and audited admin controls.
 
 1. **Host / Bootstrap (environment variables and host secrets):**
    Infrastructure values required to start and secure the host: database connection strings,
@@ -141,14 +152,22 @@ archived OpenSpec changes in [`openspec/changes/archive/`](../openspec/changes/a
 - **Core loop and chat:** Telegram channel, persistent conversations, call/tool audit logging
   ([`add-chat-foundation`](../openspec/changes/archive/2026-11-14-add-chat-foundation/)).
 - **Approval gate:** Tool registry (`read`, `reversible`, `critical`), inline approval cards,
-  conversational edits, hardened UTF-16 previews, and stale-approval recovery
+  conversational edits, cross-turn proposal retention, user-scoped background sweeps, linked audit
+  records, hardened UTF-16 previews, living-spec reconciliation, and stale-approval recovery
   ([`add-tool-approval-gate`](../openspec/changes/archive/2026-11-14-add-tool-approval-gate/),
   [`harden-approval-previews`](../openspec/changes/archive/2026-11-23-harden-approval-previews/),
-  [`add-stale-approval-notices`](../openspec/changes/archive/2026-11-15-add-stale-approval-notices/)).
+  [`add-stale-approval-notices`](../openspec/changes/archive/2026-11-15-add-stale-approval-notices/),
+  [`refine-context-and-approvals`](../openspec/changes/archive/2026-11-15-refine-context-and-approvals/),
+  [`scope-background-sweeps`](../openspec/changes/archive/2026-11-15-scope-background-sweeps/),
+  [`tighten-audit-and-notices`](../openspec/changes/archive/2026-11-16-tighten-audit-and-notices/),
+  [`reconcile-living-specs`](../openspec/changes/archive/2026-11-15-reconcile-living-specs/)).
 - **Tasks, reminders, and briefings:** Task/reminder tools and 30s delivery scheduler
   ([`add-tasks-and-reminders`](../openspec/changes/archive/2026-11-15-add-tasks-and-reminders/)),
   plus scheduled Morning Plan and Afternoon Email Digest briefings
-  ([`add-proactive-briefings`](../openspec/changes/archive/2026-12-05-add-proactive-briefings/)).
+  ([`add-proactive-briefings`](../openspec/changes/archive/2026-12-05-add-proactive-briefings/))
+  and per-user morning `calendar_ids` filtering implemented under
+  [`add-briefing-calendar-filter`](../openspec/changes/add-briefing-calendar-filter/) (pending
+  archive).
 - **Email and delegation:** 4-slice email capability covering IMAP/SMTP tools, multilingual local
   search and sandboxed attachment extraction, `nestor@` owner intake, and isolated Tier 2
   trusted-contact receptionist delegation
@@ -193,15 +212,23 @@ Each milestone is delivered through one or more OpenSpec changes:
 
 ## Architectural decisions
 
-- **Approval enforcement:** Critical actions are gated exclusively in code (`internal/approval`)
-  against database-persisted state and authenticated user actions, never in prompts.
-- **Models:** Cloud LLM access goes through an OpenAI-compatible proxy (`deploy/litellm.yaml`),
-  referenced in code strictly by logical aliases (`cheap`, `strong`, `web-search`).
-- **Mail:** Standard TLS-verified IMAP/SMTP behind one pluggable `mail.Provider` interface with
-  per-user split encrypted credentials and a least-privilege indexer.
+- **Approval enforcement:** Critical actions are gated exclusively in code
+  ([`internal/approval`](../internal/approval/approval.go)) against database-persisted state and
+  authenticated user actions, never in prompts.
+- **Models:** Cloud LLM access goes through an OpenAI-compatible proxy
+  ([`deploy/litellm.yaml`](../deploy/litellm.yaml)), which defines logical aliases (`cheap`,
+  `strong`, `web-search`). Go code references aliases rather than provider model IDs (defaulting to
+  `cheap` and `web-search` in [`internal/config/config.go`](../internal/config/config.go), with
+  `strong` selectable via `LLM_MODEL`/`BRIEFING_MODEL` and exercised in `evals/`).
+- **Mail:** Standard TLS-verified IMAP/SMTP behind one pluggable
+  [`mail.Provider`](../internal/mail/provider.go) interface with per-user split encrypted
+  credentials and a least-privilege indexer.
 - **Calendar & Workspace:** Google Workspace MCP servers and a first-party Google Contacts proxy
   using per-user encrypted OAuth 2.0 refresh tokens.
-- **Storage:** PostgreSQL with `pgvector` (for future memory embeddings), `unaccent`, and `pg_trgm`.
+- **Storage:** PostgreSQL uses the `pgvector/pgvector` image in
+  [`deploy/docker-compose.yml`](../deploy/docker-compose.yml) (ready for future memory embeddings;
+  the `vector` extension is not yet created in migrations), with `unaccent` and `pg_trgm` enabled
+  today ([`0013_email_index.up.sql`](../internal/store/postgres/migrations/0013_email_index.up.sql)).
 
 ## Open questions
 
