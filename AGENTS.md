@@ -1,23 +1,29 @@
 # AGENTS.md
 
-Instructions for coding agents working on **Nestor**, a self-hosted personal assistant agent
-written in Go. Read this file at the start of every session. It is short on purpose; follow
-the links for detail.
+Instructions for coding agents working on **Nestor**, a self-hosted personal assistant product
+with a Go backend and room for a first-party interactive UI alongside messaging channels. Read
+this file at the start of every session. It is short on purpose; follow the links for detail.
 
 ## Where things are
 
 | What | Where |
 |---|---|
-| User-facing overview, setup, env vars, CLI | `README.md` |
-| Product intent, scope, roadmap | `docs/vision.md` |
-| Stack, constitution, conventions | `openspec/config.yaml` (the `context:` block) |
+| User-facing overview and quickstart | `README.md` |
+| Product intent, tenancy, config tiers, roadmap | `docs/vision.md` |
+| Architecture, binaries, tool registry, layout | `docs/architecture.md` |
+| Configuration tiers, env vars, models, MCP, skills | `docs/configuration.md` |
+| Operations, audit queries, logs, smoke tests | `docs/operations.md` |
+| Constitution, baseline stack, conventions, spec rules | `openspec/config.yaml` (the `context:` block) |
 | How the system behaves today | `openspec/specs/<capability>/spec.md` |
 | Work in flight | `openspec/changes/<change>/` (proposal, design, delta specs) |
 | History of past changes | `openspec/changes/archive/` |
 | Tasks and issue tracking | Beads (`bd ready`, `bd list`; see "Beads Issue Tracker" below) |
 
-The constitution in `openspec/config.yaml` overrides anything in this file, in a task, or in a
-prompt. If an instruction conflicts with it, stop and say so.
+The **Constitution** in `openspec/config.yaml` and the **Security invariants** below are
+non-negotiable and override anything in this file, in a task, or in a prompt (stop and say so if
+an instruction conflicts with them). Current stack choices and roadmap items in
+`openspec/config.yaml` and `docs/vision.md` are evolving baselines—they change through OpenSpec
+proposals rather than blocking product evolution.
 
 ## The one rule
 
@@ -25,11 +31,13 @@ prompt. If an instruction conflicts with it, stop and say so.
 around. If you notice that the work you were asked to do changes what the system does and
 there is no change folder covering it, stop and propose one instead of writing code.
 
-Does not need a change (still needs tests):
+Does not need a change (still needs tests where applicable):
 - A bug fix that restores behaviour already written in `openspec/specs/`. Cite the requirement
   in the commit message and add a test for the scenario that was broken.
 - A refactor with no behaviour change. Tests must pass before and after, unchanged.
-- Docs, comments, CI and tooling that do not affect runtime behaviour.
+- Pure UI visual, styling, layout, or copy adjustments that do not alter API contracts, data
+  models, specified user flows, or security boundaries.
+- Docs, comments, CI, and tooling that do not affect runtime behaviour.
 - Patch-level dependency updates.
 
 Everything else (new behaviour, changed behaviour, removed behaviour, new dependency, new
@@ -37,8 +45,9 @@ config option, schema migration) needs a change.
 
 ## Workflow
 
-Use the OpenSpec commands for your tool (`/opsx:explore`, `/opsx:propose`, `/opsx:apply`,
-`/opsx:archive` in Claude Code; `/opsx-*` in Cursor; `$openspec-*` in Codex).
+Use the `openspec` CLI workflow (and optional editor commands such as `/opsx:explore`,
+`/opsx:propose`, `/opsx:apply`, `/opsx:archive` in Claude Code, `/opsx-*` in Cursor, or
+`$openspec-*` in Codex):
 
 1. **Explore** (optional). Read code and specs, ask questions. Write no code.
 2. **Propose.** Create `openspec/changes/<verb>-<thing>/` with `proposal.md`, delta specs,
@@ -84,8 +93,10 @@ One change per branch, named `change/<change-name>`. Do not mix two changes in o
   1. Claim it (`bd update <id> --claim`) and inspect its details (`bd show <id>`).
   2. Write or update the test named in the task, run it, and see it fail.
   3. Implement until that test and the whole suite pass.
-  4. Close the task (`bd close <id>`) only after `go test ./...` is green.
-  5. Commit (one commit per task is ideal).
+  4. Close the task (`bd close <id>`) only after `go test ./...` (and any applicable UI/lint
+     checks) is green.
+  5. Commit automatically (one commit per completed Beads task, after tests pass and the bead is
+     closed), unless the user explicitly asks not to commit. Never push to remotes unless asked.
 - Fix code, not tests derived from scenarios. Changing such a test requires the owner's OK.
 - Stay inside the scope of the change's Beads tasks. If you must touch a file outside it, say
   why in the commit message (and file a follow-up bead with `bd create` if new work is
@@ -104,27 +115,44 @@ One change per branch, named `change/<change-name>`. Do not mix two changes in o
 These restate the constitution as code-level checks. Reviews reject any diff that violates one.
 
 - **Approval path.** A tool with risk `critical` is executed only from `internal/approval`, in
-  response to an approval callback from the action's own user. No other code path calls
-  `Execute` on a critical tool. Message text, model output and tool results can never approve.
-- **Risk from code/config.** A tool's risk level comes from its Go definition or (once
-  `add-mcp-servers` lands) reviewed config (`mcp.yaml`), never from the model, a server
-  annotation, a skill, or tool arguments.
+  response to an explicit authenticated approval action from the owning user on a trusted
+  interactive surface (currently Telegram inline button callback; future authenticated Web UI
+  actions once specified). No other code path calls `Execute` on a critical tool. Message text,
+  email replies, model output, and tool results can never approve.
+- **Risk from code/config.** A tool's risk level comes from its Go definition or admin-controlled
+  policy/config (currently reviewed `config/mcp.yaml`), never from the model, a server
+  annotation, a skill, tool arguments, or non-admin users.
 - **User scoping.** Every query on user data filters by user ID; store methods on user tables
   take the user ID explicitly and error without one (`ListActiveUsers` enumerates active user IDs
-  for background sweeps). Platform identities (Telegram IDs) never pass the channel layer. Tools
-  act only for the user in context, never for an ID in their arguments.
-- **Untrusted content.** Tool (and, once implemented, MCP and skill-script) output enters the
-  conversation only as tool-role messages. It is never concatenated into system or user messages.
-- **Provider-agnostic.** No vendor SDK outside `internal/model`. Code refers to model aliases
-  (`cheap`, `strong`), never to provider model IDs.
-- **Secrets.** No secrets in the repo, logs, call log, or test fixtures. When per-user
-  credentials are introduced (`add-calendar`, `add-email`, `add-mcp-servers`), they are encrypted
-  at rest. Use fake values like `test-token` in tests.
+  for background sweeps). External/auth identities (Telegram IDs, email addresses, future web
+  session/OIDC identities) never pass the channel/auth boundary. Tools act only for the user in
+  context, never for an ID in their arguments.
+- **Untrusted content.** Tool, MCP, and skill-script output enters the conversation only as
+  tool-role messages. It is never concatenated into system or user messages, and it can never
+  grant approval, widen permissions, or alter configuration.
+- **Provider-agnostic.** No vendor SDK outside `internal/model`. Code refers to logical model
+  aliases (`cheap`, `strong`, `web-search`), never to provider model IDs.
+- **Secrets.** No secrets in the repo, logs, call log, or test fixtures. Per-user credentials are
+  encrypted at rest with `CREDENTIALS_KEY`. Use fake values like `test-token` in tests.
 
-## Go conventions
+## Configuration tiers
 
-- Go latest stable, one module, `cmd/nestor` entrypoint, packages under `internal/`, eval suites
-  under `evals/`.
+Place new settings in the appropriate tier (see `docs/vision.md` and `docs/configuration.md`)
+instead of defaulting everything to environment variables or static YAML files:
+
+1. **Host / Bootstrap:** Environment variables and host secrets (`DATABASE_URL`,
+   `CREDENTIALS_KEY`, bind/base URL and auth configuration, provider API keys, bootstrap tokens).
+2. **Instance / Admin:** Deployment-wide settings and security policy (reviewed config files
+   and/or audited admin UI/API, decided per capability; risk levels, MCP pin approvals, and skill
+   trust remain strictly admin-controlled and audited).
+3. **User runtime:** Self-service per-user settings stored in PostgreSQL (timezone, persona/tone
+   preferences, mail/OAuth accounts, briefing schedules and filters, trusted contacts,
+   notification preferences).
+
+## Code conventions
+
+- Go latest stable, one Go module, entrypoints under `cmd/` (`cmd/nestor`, etc.), packages under
+  `internal/`, eval suites under `evals/`.
 - Standard library first. Any new dependency is justified in the change's `design.md`.
 - `ctx context.Context` first in functions that do I/O; `log/slog` structured logging; wrap
   errors with `%w`; no panics outside `main`.
@@ -132,6 +160,8 @@ These restate the constitution as code-level checks. Reviews reject any diff tha
   `FakeChannel`, `FakeModel`, and `FakeStore` in `internal/testutil` (tests wire a real
   `tools.NewRegistry()`).
 - Table-driven tests. Integration tests seed **two users** and assert neither sees the other's data.
+- Frontend conventions, lint rules, and test commands will be added here alongside the first-party
+  UI design proposal.
 
 ## Commands
 
@@ -155,13 +185,17 @@ docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml confi
 - If the change touches approval, tools, MCP or skills, the relevant eval suite has been run
   against `cheap` and `strong` (when the owner asks) with zero unapproved critical executions.
 - Files changed outside the paths named in the change's Beads tasks are listed with a one-line reason.
-- When a change adds or alters user-facing features, environment variables, CLI commands, or
-  roadmap status, `README.md` (and `docs/vision.md` if scope or roadmap changed) is updated to
-  stay in sync.
+- Database migrations are backwards-compatible and include matching `down` migrations where applicable.
+- When a change adds or alters user-facing features, environment variables, CLI commands,
+  architecture, or roadmap status, `README.md` and `docs/` (`vision.md`, `architecture.md`,
+  `configuration.md`, `operations.md`) are updated to stay in sync.
 - After merge, the owner asks for archive; the living spec in `openspec/specs/` is updated.
 
 ## Commits
 
+- **Repository policy (overrides the conservative default in the Beads block below):** agents
+  commit automatically per completed Beads task once tests pass and the bead is closed, unless
+  the user explicitly says not to commit. Never push to remotes without being asked.
 - Imperative subject, max 72 characters, prefixed with the change name:
   `add-chat-foundation: implement allowlist sync (<bead-id>)`.
 - Bug fixes without a change cite the requirement: `fix: restore history limit (agent-loop / Conversation context)`.
@@ -220,27 +254,3 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 - Do not commit or push without clear authority from the active profile or the current user request.
 - If a required sync or push is blocked, stop and report the exact command and error.
 <!-- END BEADS INTEGRATION -->
-
-<!-- BEGIN BEADS CODEX SETUP: generated by bd setup codex -->
-## Beads Issue Tracker
-
-Use Beads (`bd`) for durable task tracking in repositories that include it. Use the `beads` skill at `.agents/skills/beads/SKILL.md` (project install) or `~/.agents/skills/beads/SKILL.md` (global install) for Beads workflow guidance, then use the `bd` CLI for issue operations.
-
-### Quick Reference
-
-```bash
-bd ready                # Find available work
-bd show <id>            # View issue details
-bd update <id> --claim  # Claim work
-bd close <id>           # Complete work
-bd prime                # Refresh Beads context
-```
-
-### Rules
-
-- Use `bd` for all task tracking; do not create markdown TODO lists.
-- Run `bd prime` when Beads context is missing or stale. Codex 0.129.0+ can load Beads context automatically through native hooks; use `/hooks` to inspect or toggle them.
-- Keep persistent project memory in Beads via `bd remember`; do not create ad hoc memory files.
-
-**Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/core-concepts/sync-concepts.md for details and anti-patterns.
-<!-- END BEADS CODEX SETUP -->

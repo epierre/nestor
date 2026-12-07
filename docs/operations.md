@@ -1,0 +1,149 @@
+# Operations
+
+## Running the stack
+
+You need Docker with the Compose plugin, a Telegram bot token from
+[@BotFather](https://t.me/BotFather), your numeric Telegram ID, and a Gemini API key (plus an
+Anthropic API key only if you enable an Anthropic model in [`deploy/litellm.yaml`](../deploy/litellm.yaml)).
+
+```sh
+cp deploy/.env.example deploy/.env   # then replace every value (including CREDENTIALS_KEY and MAIL_INDEXER_POSTGRES_PASSWORD)
+docker compose -f deploy/docker-compose.yml --profile build build skill-runner pdf-extractor
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+Because `mail-indexer` connects to PostgreSQL with a dedicated least-privilege `mail_indexer`
+role, provision that database role once from `MAIL_INDEXER_POSTGRES_PASSWORD` (read via stdin)
+after Postgres and Nestor are up, then restart `mail-indexer`:
+
+```sh
+grep '^MAIL_INDEXER_POSTGRES_PASSWORD=' deploy/.env | cut -d= -f2- | \
+  docker compose -f deploy/docker-compose.yml exec -T nestor /nestor db provision-mail-indexer
+docker compose -f deploy/docker-compose.yml restart mail-indexer
+```
+
+Nestor applies database migrations and syncs the allowlist each time it starts. Neither
+`skill-runner` nor `pdf-extractor` is started by Compose directly: `sandboxd`, the only service
+given the Docker socket, starts one throwaway container per run with no network (used by
+`nestor` for skill scripts and by `mail-indexer` for isolated `pdftotext` PDF extraction).
+
+## Using Nestor
+
+Send it a text message on Telegram (or email your configured `nestor@` assistant address) to chat,
+manage tasks, set reminders, search the web, save people notes, read/draft/search email, inspect
+Google Workspace/Maps, or run skills such as `weekly-review`. Critical actions (`task_delete`,
+`reminder_cancel`, `person_delete`, `mail_send`, Workspace write tools `create_event`,
+`update_event`, `delete_event`, `respond_to_event`, `update_doc`, `create_file`, `copy_file`,
+`propose_trusted_meeting`, and `notify_self` when `ENABLE_DEMO_TOOLS=true`) always post an
+inline Telegram approval card with **Approve** and **Reject** buttons; replying in chat to adjust
+the request supersedes the earlier proposal with a fresh card. `/new` starts a fresh Telegram
+conversation without clearing email threads. Other Telegram message types get a short notice, and
+messages from anyone not on the allowlist are ignored and logged.
+
+## Querying the call and audit tables
+
+Every model request is a row in `model_calls` (with its request and response bodies; a retried
+request is two rows), tool dispatches are recorded in `tool_calls`, and approval proposals and
+outcomes live in `pending_actions`. User state and integrations are stored in `tasks`,
+`reminders`, `people`, `person_tags`, `person_notes`, `mail_accounts`, `mail_send_log`,
+`email_sync_state`, `email_messages`, `email_attachments`, `email_inbox_events`,
+`trusted_email_contacts`, `trusted_contact_send_log`, `briefing_schedules`, `briefing_runs`,
+`briefing_mail_cursors`, `user_credentials`, and `mcp_tool_pins`.
+
+Open a database shell with:
+
+```sh
+docker compose -f deploy/docker-compose.yml exec postgres psql -U nestor nestor
+```
+
+The latest calls:
+
+```sql
+SELECT started_at, user_id, model, status, latency_ms, prompt_tokens, completion_tokens, cost_usd, error
+FROM model_calls ORDER BY started_at DESC LIMIT 20;
+```
+
+What each user has spent (`cost_usd` is null when the proxy reports no cost, so this total can be
+an underestimate; the last column shows how many calls it leaves out):
+
+```sql
+SELECT u.display_name, count(*) AS calls, sum(c.cost_usd) AS cost_usd, count(*) - count(c.cost_usd) AS uncosted
+FROM model_calls c JOIN users u ON u.id = c.user_id
+GROUP BY u.display_name ORDER BY cost_usd DESC NULLS LAST;
+```
+
+Why a call failed:
+
+```sql
+SELECT started_at, error, response_json FROM model_calls
+WHERE status = 'error' ORDER BY started_at DESC LIMIT 5;
+```
+
+Recent proactive briefing runs and failures:
+
+```sql
+SELECT id, user_id, kind, trigger, scheduled_local_date, status, attempts,
+       items_scanned, items_included, truncated, failure_stage, error_code,
+       delivered_at, failure_notice_sent_at
+FROM briefing_runs ORDER BY id DESC LIMIT 20;
+```
+
+## Reading the logs
+
+Logs are JSON lines. All lines for one message share a `request_id` and `user_id`, and they never
+contain message text. To follow one message:
+
+```sh
+docker compose -f deploy/docker-compose.yml logs nestor | grep '"request_id":"THE_ID"'
+```
+
+## Manual smoke test
+
+1. `docker compose -f deploy/docker-compose.yml ps` shows `postgres` and `litellm` as healthy,
+   and `nestor`, `mail-indexer`, `mcp-timezone`, and `sandboxd` as running (assuming
+   `CREDENTIALS_KEY` is set and `nestor db provision-mail-indexer` has been run).
+2. `docker compose -f deploy/docker-compose.yml logs nestor` shows `nestor started`, with no
+   secret in the output and no `telegram poll failed` lines.
+3. From an allowlisted account, send the bot "hello" and get a reply. The logs show
+   `message received`, `model call finished` and `reply sent` with the same `request_id`.
+4. The first query above shows one new row with status `ok`, non-zero latency and token counts.
+   `cost_usd` should be filled in; if it is null, the proxy reported no cost for that model.
+5. Send "my code word is falcon", then "what is my code word?". The reply knows it.
+6. Restart with `docker compose -f deploy/docker-compose.yml restart nestor` and ask again. It
+   still knows.
+7. Send `/new`, then ask again. It no longer knows.
+8. Send a voice message. You get the text-only notice and no new `model_calls` row.
+9. From an account not on the allowlist, message the bot. Nothing comes back, and the logs show
+   `ignored message from unknown sender`.
+10. The logs show `mcp tool waiting for approval` for `get_time` and `convert_time`, and with
+    `ADMIN_USER_ID` set you get one batched Telegram summary listing both names. Ask "what time
+    is it in Tokyo?".
+    The reply may well be right: every request carries the clock and your time zone, and the
+    demo `current_time` tool answers too when enabled. Judge by the tool calls, not the reply:
+    `SELECT started_at, tool_name, status FROM tool_calls ORDER BY started_at DESC LIMIT 5;`
+    (in the [database shell](#querying-the-call-and-audit-tables)) shows no `timezone__` row.
+11. Review and approve both tools interactively (see [MCP servers](configuration.md#mcp-servers)).
+    Within a minute the logs show `mcp tools enabled` with both names. Ask again. The same
+    query now shows a `timezone__get_time` (or `timezone__convert_time`) row with status
+    `executed`.
+12. `docker compose -f deploy/docker-compose.yml stop mcp-timezone`, then ask "what time is it?".
+    Nestor still answers (from the clock in its prompt), and the logs show
+    `mcp server stopped answering`. Start it again and the tools come back without a restart.
+
+## MCP server isolation check
+
+MCP server containers sit on the internal `mcp` network, which has no route out and which neither
+Postgres nor LiteLLM joins. `go test ./deploy/` checks this in the Compose file. To check it on a
+running stack, start a throwaway container on that network (the server images have no shell):
+
+```sh
+docker run --rm --network nestor_mcp busybox:1.36 sh -c '
+for target in "mcp-timezone 8080" "postgres 5432" "1.1.1.1 443"; do
+  set -- $target
+  if nc -z -w 3 "$1" "$2" 2>/dev/null; then echo "REACHABLE   $1:$2"; else echo "unreachable $1:$2"; fi
+done'
+```
+
+Expected: `mcp-timezone:8080` reachable, `postgres:5432` and `1.1.1.1:443` unreachable. Then
+`docker inspect nestor-mcp-timezone-1 --format '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}}'`
+prints `65532:65532 true`.
