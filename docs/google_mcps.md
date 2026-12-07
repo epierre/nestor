@@ -131,7 +131,7 @@ docker compose -f deploy/docker-compose.yml up -d --build nestor mcp-google-cont
 
 ### 6.1 Authorize a user's Google account (`google-auth`)
 
-Run the CLI inside the running `nestor` container for each internal user ID (for single-user v1, user ID `1`):
+Run the CLI inside the running `nestor` container for each internal user ID (for example, user ID `1` for the initial owner account):
 
 ```sh
 docker compose -f deploy/docker-compose.yml exec -it nestor nestor credentials google-auth 1

@@ -1,119 +1,214 @@
 # Nestor: product vision
 
-Nestor is a self-hosted personal assistant, named after the unflappable, discreet butler of
-the Tintin stories (and the wise counsellor of Greek myth).
+Nestor is a self-hosted personal assistant product, named after the wise counsellor of Greek myth.
 
-This is the "what and why" for the whole project. It focuses on product intent and high-level
-decisions; detailed architecture and technology choices live in `openspec/config.yaml` and each
-change's `design.md`.
+This document is the single source of truth for product intent, tenancy, configuration boundaries,
+and roadmap. Detailed architecture, operational guides, and engineering rules live in
+[`docs/architecture.md`](architecture.md), [`docs/configuration.md`](configuration.md), and
+[`openspec/config.yaml`](../openspec/config.yaml).
 
 ## Purpose
 
-A personal assistant, Nestor, that one person talks to in plain language, which manages their
-tasks, appointments, reminders and email, gets better the more it is used, and never
-takes a consequential action on their behalf without their explicit approval.
+A self-hosted personal assistant built for daily reliability, clean user experience, and
+transparent configurability. Users interact with Nestor in plain language—through a first-party
+interactive interface as well as messaging channels such as Telegram and email—to manage tasks,
+appointments, reminders, people notes, and email. It adapts as it is used, and never takes a
+consequential action on a user's behalf without their explicit, code-enforced approval.
 
-It is also a learning project: understanding how agents are built, hosted and evaluated
-matters as much as the end result.
+## Users and tenancy
 
-## Users
+Nestor is designed for self-hosted deployments serving an individual owner, a household, or a small
+trusted team sharing one host.
 
-v1 serves exactly one person, the owner. The stories below are written for them.
+- Accounts are invite-only or admin-provisioned.
+- Every user's conversations, approvals, tasks, reminders, people notes, memory, mail/OAuth
+  credentials, settings, and model costs are strictly isolated by internal user ID.
+- A public multi-tenant SaaS for untrusted strangers is a different product and is currently a
+  non-goal.
 
-Later, a few trusted people sharing the same host (a household) may each get their own
-assistant on it. Each person's data, approvals, credentials and costs are fully separate.
-v1 does not build this, but must not make it hard: every user-facing decision is made
-per user, not globally. A public service for strangers is a different product and not
-a goal.
+## Core product capabilities
 
-## Core user stories
+**Primary interface and channels**
+- As a user, I can interact with Nestor through a first-party interactive UI (chat with rich
+  formatting, dedicated views for pending approvals, tasks, reminders, briefings, people notes,
+  and activity inspection) as well as messaging channels.
+- As a user, I can chat via Telegram and email (`nestor@` owner intake with threaded replies)
+  using the same user-scoped context and safety boundaries. Telegram remains a supported and
+  currently required interface until a dedicated OpenSpec change makes it optional.
 
-Conversation
-- As the owner, I can message the assistant from my phone and get a reply within seconds.
-- As the owner, the assistant remembers what we said earlier in the same conversation.
-- As the owner, I can email or forward requests directly to my assistant's address (`nestor@`)
-  and receive threaded email replies, while all critical approvals and reminders still route to my phone.
+**Configuration and administration**
+- As a user, I can manage my own runtime settings—timezone, persona/tone preferences, connected
+  email and OAuth accounts, proactive briefing schedules and calendar filters, trusted contacts,
+  and notification preferences—without SSH access, editing YAML files, or restarting containers.
+- As an administrator, I can provision and manage users, roles, enabled channels, model routing
+  and budgets, integrations, and security policies through audited admin controls.
 
-Tasks and reminders
-- As the owner, I can add, list, complete and delete tasks by talking to the assistant.
-- As the owner, I can ask to be reminded of something at a time, and the assistant messages me then.
+**Tasks and reminders**
+- As a user, I can add, list, complete, and delete tasks in plain language or directly in the UI.
+- As a user, I can schedule reminders and receive them reliably on my active interactive channels,
+  with explicit approval before deleting tasks or cancelling reminders.
 
-Calendar, Workspace and lookup
-- As the owner, I can ask what is on my calendar for a day or week, and check my Google Contacts,
-  Docs, Drive, and Universal Search.
-- As the owner, I can ask the assistant to create, update, or delete events, Docs, or Drive files,
-  and it asks me to confirm on my phone first.
-- As the owner, I can ask for places, weather, routes, or live web facts with source links.
+**Calendar, Workspace, and lookup**
+- As a user, I can inspect calendars, contacts, docs, drive files, and Workspace search results,
+  and look up places, weather, routes, or live web facts with source citations.
+- As a user, I must explicitly approve every calendar, Docs, or Drive write before it executes.
 
-Email
-- As the owner, I can ask for summaries of new or important email, organize messages with labels,
-  and search locally across French, English, and German emails and attachments.
-- As the owner, I can ask the assistant to draft a reply; it shows me the draft and sends only when I approve.
-- As the owner, I can allowlist specific external contacts to email `nestor@` in a strictly
-  isolated receptionist mode so they can check stripped free/busy slots, request a meeting
-  (subject to my approval), or leave an out-of-scope request as an owner task.
+**Email and receptionist delegation**
+- As a user, I can summarize new or important email, organize messages with labels, search locally
+  across multilingual emails and extracted attachments, draft replies without approval, and send
+  personal email strictly after explicit approval.
+- As a user, I can allowlist external contacts to email `nestor@` in a strictly isolated Tier 2
+  receptionist mode to check stripped free/busy windows, propose meetings (subject to my
+  approval), or capture out-of-scope requests as tasks.
 
-Learning about the owner
-- As the owner, I can save, tag, and add timestamped notes about people (linked to Google Contacts
-  when available), and correct or delete what was saved (done via `add-people-notes`).
-- As the owner, the assistant learns stable facts and preferences from our conversations
-  (how I like meetings scheduled, recurring routines) and uses them later, and lets me review,
-  correct, and forget them (planned via `add-owner-memory`).
+**People notes and owner memory**
+- As a user, I can store, tag, and add timestamped notes about people (linked to contacts when
+  available), and review, correct, or delete what is saved.
+- As a user, Nestor will learn durable preferences and episodic facts across conversations with
+  explicit review, correction, and deletion controls.
 
-Skills and workflows
-- As the owner, I can use reviewed, repeatable workflows (such as a weekly review of overdue tasks
-  and upcoming reminders) with optional sandboxed helper scripts.
+**Proactive briefings and skills**
+- As a user, I can receive scheduled briefings (Morning Plan and Afternoon Email Digest) and
+  trigger manual runs on demand, using configurable schedules, pauses, and calendar filters.
+- As a user, I can run reviewed, hash-pinned workflows/skills (such as weekly reviews) with
+  optional networkless sandboxed helper scripts.
 
-Control and trust
-- As the owner, I approve, request changes in chat, or reject every critical action (sending
-  email, modifying calendar events, Docs, or Drive files, accepting invitations, deleting data)
-  before it happens.
-- As the owner, I can see what the assistant did, when, and what it cost.
-- As the owner, I can switch which AI models are used, based on cost and availability,
+**Control, observability, and trust**
+- As a user, I approve, request conversational edits for, or reject every critical action before it
+  runs.
+- As a user or administrator, I can inspect model calls, tool dispatches, approval audit trails,
+  errors, and spend directly in the product without running raw database queries.
+- As an administrator, I can switch AI models and adjust routing/fallbacks through configuration
   without code changes.
 
-## Success criteria for v1
+## Configuration model
 
-- The assistant is reachable 24/7 from my phone with a median reply time under 10 seconds.
-- Zero critical actions executed without a recorded approval, verified by an eval suite
-  that includes prompt-injection attempts in incoming email.
-- Model spend per month is visible and stays under a budget I set.
-- I use it daily for tasks and reminders for two consecutive weeks.
+Nestor separates configuration into three clear tiers so runtime settings can evolve cleanly
+without weakening security boundaries:
 
-## Out of scope for v1
+1. **Host / Bootstrap (environment variables and host secrets):**
+   Infrastructure values required to start and secure the host: database connection strings,
+   `CREDENTIALS_KEY` encryption key, HTTP bind/base URL and authentication settings, upstream
+   provider API keys, and bootstrap channel tokens.
+2. **Instance / Admin (reviewed config files and/or audited admin UI/API, decided per capability):**
+   Deployment-wide and policy configuration: user provisioning and roles, enabled channels, model
+   aliases/routing and global/per-user budgets, MCP server definitions, tool risk classifications
+   and pin approvals, and skill allowlists/hashes. Tool risk levels, MCP pin approvals, and skill
+   trust remain strictly admin-controlled and audited—never modifiable by the LLM, untrusted
+   inputs, or non-admin users.
+3. **User runtime (self-service UI/API persisted in PostgreSQL):**
+   Per-user preferences and integrations: timezone, persona/tone preferences, connected mail and
+   OAuth accounts, proactive briefing schedules and calendar filters, trusted external contacts,
+   and notification/channel preferences.
 
-- Onboarding more users: signup, an admin UI, roles, per-user budgets or model choices.
-- Sharing between users (shared calendars, delegated approvals) or a public service. Allowlisted
-  external contacts emailing `nestor@` run in an isolated receptionist mode that exposes no
-  private owner data and never delegates approvals.
-- Voice interface.
-- Running chat models locally.
-- Autonomous actions without approval for anything classed as critical.
-- Payments, purchases, or anything touching money.
-- Browsing or interacting with arbitrary websites on the owner's behalf (beyond grounded web search queries).
+## Quality goals
 
-## Roadmap (one OpenSpec change each)
+- **Hard safety guarantees:** Zero critical actions executed without a recorded approval from the
+  owning user, verified by unit, integration, and adversarial prompt-injection eval suites.
+- **Responsive product UX:** Fast interactive replies (target median under 10 seconds) and clean,
+  low-friction UI flows for approvals, tasks, briefings, and configuration.
+- **Self-service operability:** Routine user and admin workflows (account onboarding, integrations,
+  model selection, audit inspection) require no SSH, manual YAML edits, or `psql` queries.
+- **Cost transparency:** Model usage and spend are tracked per call and per user, surfaced clearly,
+  and bounded by configurable budgets.
+- **Safe evolution:** Backwards-compatible database migrations, documented upgrade paths, and
+  consistent spec-driven engineering as capabilities grow.
 
-1. `add-chat-foundation` (done): Telegram chat, agent loop, one model via an OpenAI-compatible proxy, conversation persistence, call logging.
-2. `add-tool-approval-gate` (done, with `add-stale-approval-notices`, `refine-context-and-approvals`, and `harden-approval-previews`): tool registry with risk levels, pending actions, approve/reject cards, conversational edits, hardened UTF-16/escaped previews, and stale-approval notices.
-3. `add-tasks-and-reminders` (done): first real tools (tasks, reminders) plus the scheduler.
-4. `add-model-routing` (planned): model tiers, fallbacks, cost tracking and budget alerts.
-5. `add-google-workspace-mcp` (done, replaces planned native `add-calendar`, extended by `replace-google-contacts-mcp`): Google Calendar, Docs, Drive, and Universal Search via official remote MCP servers, plus a first-party read-only Contacts MCP over Google People API v1, with per-user OAuth 2.0 refresh tokens and approval-gated write tools.
-6. `add-email` (done, 4 ordered slices: `add-email-core`, `add-email-index`, `add-email-owner-intake`, `add-email-trusted-delegation`): read and summarise mail, manage keyword labels, search emails/attachments locally across FR/EN/DE, draft replies, send personal mail via approval, handle `nestor@` owner intake, and run an isolated Tier 2 receptionist for allowlisted external contacts.
-7. `add-owner-memory` (planned) and `add-people-notes` (done): `add-people-notes` covers user-scoped people profiles, tags, and proactive notes in PostgreSQL; `add-owner-memory` covers broader profile facts, episodic recall, and review/correct/forget commands.
-8. `add-proactive-briefings` (done): scheduled Morning Plan (all Google calendars, today's reminders, overdue/next-3-days/undated tasks, and trusted-contact intake tasks) and Afternoon Email Digest (live unarchived personal `INBOX` emails addressed to the owner) delivered into Telegram with zero-tool synthesis, configurable schedules/pauses, and async manual runs.
-9. `add-mcp-servers` (done, extended by `add-google-maps-mcp`, `add-google-workspace-mcp`, and `add-mcp-form-elicitation`): third-party and remote MCP tools with configured risk levels, per-user enablement and credentials, pinned descriptions, and scoped form elicitation for approved critical tools.
-10. `add-skills` (done): reviewed, pinned skills loaded on demand, optional sandboxed scripts.
-11. (Later, optional) `add-household-users` (planned): onboarding further users, per-user budgets.
-- Additional shipped capabilities: `add-web-search` (done: grounded `web_search` tool with URL citations) and `add-persona-prompt` (done: reviewed `SYSTEM_PROMPT_FILE`).
+## Scope boundaries
 
-## Decisions
+**Current non-goals** *(could be revisited in the future, but out of scope for now)*
+- Public multi-tenant SaaS, open self-signup for strangers, or serving untrusted tenants.
+- Payments, purchases, or anything touching money directly.
+- Cross-user data sharing (shared calendars, shared mailboxes, or delegated approvals across users).
 
-- Mail: standard IMAP/SMTP per user behind one mail provider interface. The owner uses Migadu (separate personal and assistant mailboxes); other household users may use Migadu or Gmail XOAUTH2.
-- Calendar & Workspace: Google Workspace MCP servers (Calendar, Contacts, Docs, Drive, Universal Search) with per-user OAuth 2.0 refresh tokens.
-- Models: Gemini Flash for the `cheap` tier, Gemini 4 Hydrogen for the `strong` tier, and a `web-search` grounded search alias (all swappable via LiteLLM config).
+**Not currently prioritized**
+- Configurable standing-approval rules or opt-in autonomy policies for high-impact actions (any such
+  future mechanism would still be explicitly user/admin-configured and enforced in code; `critical`
+  tools never bypass code-enforced approval or accept approval from prompts, message text, or
+  untrusted data).
+- Voice interface (speech-to-text / text-to-speech).
+- Running chat models locally on the host.
+- Arbitrary interactive browser automation on external websites (beyond grounded web search and
+  explicit integrations).
+
+## Roadmap
+
+### Shipped foundation
+
+The core assistant backend and safety architecture are implemented and running today across
+archived OpenSpec changes in [`openspec/changes/archive/`](../openspec/changes/archive/):
+
+- **Core loop and chat:** Telegram channel, persistent conversations, call/tool audit logging
+  ([`add-chat-foundation`](../openspec/changes/archive/2026-11-14-add-chat-foundation/)).
+- **Approval gate:** Tool registry (`read`, `reversible`, `critical`), inline approval cards,
+  conversational edits, hardened UTF-16 previews, and stale-approval recovery
+  ([`add-tool-approval-gate`](../openspec/changes/archive/2026-11-14-add-tool-approval-gate/),
+  [`harden-approval-previews`](../openspec/changes/archive/2026-11-23-harden-approval-previews/),
+  [`add-stale-approval-notices`](../openspec/changes/archive/2026-11-15-add-stale-approval-notices/)).
+- **Tasks, reminders, and briefings:** Task/reminder tools and 30s delivery scheduler
+  ([`add-tasks-and-reminders`](../openspec/changes/archive/2026-11-15-add-tasks-and-reminders/)),
+  plus scheduled Morning Plan and Afternoon Email Digest briefings
+  ([`add-proactive-briefings`](../openspec/changes/archive/2026-12-05-add-proactive-briefings/)).
+- **Email and delegation:** 4-slice email capability covering IMAP/SMTP tools, multilingual local
+  search and sandboxed attachment extraction, `nestor@` owner intake, and isolated Tier 2
+  trusted-contact receptionist delegation
+  ([`add-email-core`](../openspec/changes/archive/2026-11-30-add-email-core/),
+  [`add-email-index`](../openspec/changes/archive/2026-11-30-add-email-index/),
+  [`add-email-owner-intake`](../openspec/changes/archive/2026-11-30-add-email-owner-intake/),
+  [`add-email-trusted-delegation`](../openspec/changes/archive/2026-11-30-add-email-trusted-delegation/)).
+- **Workspace, MCP, skills, search, and people notes:** Reviewed MCP integration with pinned tool
+  descriptions and scoped form elicitation, Google Maps, Google Workspace (Calendar, Docs, Drive,
+  Search), first-party Google Contacts proxy, hash-pinned skills with `sandboxd`, grounded
+  `web_search`, user-scoped people notes, and base persona prompt
+  ([`add-mcp-servers`](../openspec/changes/archive/2026-11-23-add-mcp-servers/),
+  [`add-google-maps-mcp`](../openspec/changes/archive/2026-11-24-add-google-maps-mcp/),
+  [`add-google-workspace-mcp`](../openspec/changes/archive/2026-11-24-add-google-workspace-mcp/),
+  [`replace-google-contacts-mcp`](../openspec/changes/archive/2026-11-30-replace-google-contacts-mcp/),
+  [`add-mcp-form-elicitation`](../openspec/changes/archive/2026-12-01-add-mcp-form-elicitation/),
+  [`refine-mcp-tool-pins`](../openspec/changes/archive/2026-12-03-refine-mcp-tool-pins/),
+  [`add-skills`](../openspec/changes/archive/2026-11-23-add-skills/),
+  [`add-web-search`](../openspec/changes/archive/2026-11-26-add-web-search/),
+  [`add-people-notes`](../openspec/changes/archive/2026-11-30-add-people-notes/),
+  [`add-persona-prompt`](../openspec/changes/archive/2026-11-28-add-persona-prompt/)).
+
+### Next milestones
+
+Each milestone is delivered through one or more OpenSpec changes:
+
+1. **First-party UI and HTTP API:** Authenticated Web/app interface alongside Telegram and email,
+   with channel-agnostic approval routing, rich chat, task/reminder/briefing/people management,
+   and audit/spend visibility. Frontend stack and packaging are left open for a dedicated UI
+   design proposal. Telegram remains supported and mandatory until a dedicated spec makes it
+   optional.
+2. **Runtime configurability and admin controls:** Implement the 3-tier configuration model,
+   moving routine user settings (persona/tone preferences separate from core safety prompt rules,
+   briefings, mail/OAuth connections, trusted contacts) and audited admin management out of static
+   files and CLI-only flows.
+3. **Model routing and budgets (`add-model-routing`):** Automatic tier selection, fallbacks,
+   spend tracking, and monthly per-user budget alerts.
+4. **General owner memory (`add-owner-memory`):** Long-term preference learning and episodic recall
+   with user review, correction, and forget commands.
+5. **Household and small-team onboarding (`add-household-users`):** Admin/invite user
+   provisioning, role boundaries, per-user budgets, and self-service onboarding flows.
+
+## Architectural decisions
+
+- **Approval enforcement:** Critical actions are gated exclusively in code (`internal/approval`)
+  against database-persisted state and authenticated user actions, never in prompts.
+- **Models:** Cloud LLM access goes through an OpenAI-compatible proxy (`deploy/litellm.yaml`),
+  referenced in code strictly by logical aliases (`cheap`, `strong`, `web-search`).
+- **Mail:** Standard TLS-verified IMAP/SMTP behind one pluggable `mail.Provider` interface with
+  per-user split encrypted credentials and a least-privilege indexer.
+- **Calendar & Workspace:** Google Workspace MCP servers and a first-party Google Contacts proxy
+  using per-user encrypted OAuth 2.0 refresh tokens.
+- **Storage:** PostgreSQL with `pgvector` (for future memory embeddings), `unaccent`, and `pg_trgm`.
 
 ## Open questions
 
-- Monthly model budget figure.
-- Whether Gmail over IMAP/SMTP XOAUTH2 is good enough (labels, search) or a Gmail API adapter is needed for household users. Decide when onboarding Gmail users.
+- Frontend technology stack, serving/packaging model, and authentication mechanism (local accounts,
+  OIDC, or reverse-proxy auth) for the first-party UI.
+- Per-capability boundary between git-reviewed YAML policy files and admin-UI-managed policy for
+  MCP server allowlists, tool risk overrides, and skill approvals.
+- Monthly model budget defaults and enforcement behavior (soft alert vs. hard cap).
+- Whether Gmail over IMAP/SMTP XOAUTH2 is sufficient for household/team users or requires a
+  dedicated Gmail API `mail.Provider` adapter.

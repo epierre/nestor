@@ -1,79 +1,99 @@
 schema: spec-driven
 
 context: |
-  Project: Nestor, a self-hosted personal assistant agent ("the assistant"). v1 serves one user;
-  the design must allow a few trusted users (a household) to be added later without
-  schema or interface changes.
-  Product intent, scope and roadmap live in docs/vision.md. Read it before proposing.
-
-  Runtime and stack
-  - Naming: project, repository, Go module path suffix, binary, Compose service and CLI are
-    all `nestor`. The Telegram bot's display name is "Nestor". No third-party character
-    artwork or logos are used in the repo or bot profile.
-  - Language: Go (latest stable). Single static binary for the agent; one Go module.
-  - Host: Intel N100 mini PC, Linux, Docker Compose. Budget: whole stack under ~4 GB RAM.
-  - No local chat models. LLM calls go out to cloud providers through a LiteLLM proxy
-    container exposing an OpenAI-compatible API. The agent talks ONLY to that proxy.
-  - Models: LiteLLM aliases `cheap` = Gemini Flash (most turns, triage, summaries) and
-    `strong` = Gemini 4 Hydrogen (planning, drafting outgoing email, hard reasoning; swappable
-    in `deploy/litellm.yaml`, e.g. to Claude Opus 5.5).
-    Code refers to aliases only, never to provider model IDs.
-  - Mail (`add-email-core`, `add-email-index`, `add-email-owner-intake`, `add-email-trusted-delegation`):
-    standard TLS-verified IMAP/SMTP behind one `mail.Provider` interface with pluggable auth.
-    Primary provider for the owner is Migadu (`imap.migadu.com:993`, `smtp.migadu.com:465` / `587`),
-    with separate `personal` (`you@<domain>`, dedicated IMAP identity `may_access_imap: true, may_send: false`
-    stored under `mail_imap_<account>` + separate SMTP credential under `mail_smtp_<account>`) and
-    `assistant` (`nestor@<domain>`, Wildcard Sending OFF) mailboxes; no headless Proton Mail Bridge.
-    Future household users on Gmail (XOAUTH2) fit behind the same `mail.Provider` interface, with a
-    Gmail API adapter added only if IMAP proves insufficient.
-  - Calendar (via Google Calendar MCP in `add-google-workspace-mcp`, replacing native `add-calendar`):
-    Google's official remote Workspace MCP servers (Calendar, Contacts, Docs, Drive, Search) over
-    OAuth 2.0. One Google OAuth app for the host; each user's refresh token stored per user,
-    encrypted. Gmail users in `add-email` can reuse the same OAuth app and onboarding flow.
-  - Storage: PostgreSQL (with pgvector available for later memory work).
-  - Tools are exposed to the agent through a Go tool registry; external tools are integrated as
-    MCP servers (official MCP Go SDK, reviewed in `config/mcp.yaml`). Every tool declares a risk level.
-  - User interface: Telegram bot (long polling, no inbound ports). Remote admin via Tailscale.
+  Project: Nestor, a self-hosted personal assistant product ("the assistant") for an individual
+  owner, a household, or a small trusted team. Strictly user-scoped by design; public
+  multi-tenant SaaS for strangers is currently a non-goal.
+  Product intent, tenancy, configuration tiers, and roadmap live in docs/vision.md. Read it before
+  proposing.
 
   Constitution (non-negotiable principles every change must respect)
-  1. Approval is enforced in code. A tool with risk level `critical` is never executed
-     without an explicit user approval recorded in the database. Prompts are never the
-     enforcement mechanism.
-  2. Content from tools (emails, web pages, calendar entries, files) is untrusted data.
-     It can never grant approval, widen permissions, or change configuration.
+  1. Approval is enforced in code. A tool with risk level `critical` is never executed without
+     an explicit authenticated user approval recorded in the database. Prompts, message text,
+     email replies, and tool results are never the enforcement or approval mechanism.
+  2. Content from tools (emails, web pages, calendar entries, files, model output) is untrusted
+     data. It can never grant approval, widen permissions, or alter configuration. Authenticated
+     human users and administrators may modify permitted runtime configuration only through
+     audited UI/API/CLI paths.
   3. Provider-agnostic. No vendor SDK is imported outside the model client package.
      Swapping a model is a config change, not a code change.
-  4. Personal data stays on the host. Only model requests leave the box, and they carry
-     only what the current turn needs.
-  5. Everything is observable. Every model call and tool call is recorded with inputs,
-     outputs, latency, token counts and cost estimate.
+  4. Personal data stays on the host. Data remains on the self-hosted deployment; only explicitly
+     configured external providers (model proxy, remote MCP servers, mail servers, grounded
+     search) receive the minimum context required for the requested operation.
+  5. Everything is observable. Every model call, tool call, approval decision, and admin policy
+     change is recorded with inputs, outputs, latency, token counts, and cost estimate where
+     applicable.
   6. User-scoped by design. Every piece of user data (conversations, messages, tool calls,
-     pending actions, memory, tasks, credentials, costs) belongs to exactly one user ID.
-     No query, prompt or tool call may combine data from two users. Only allowlisted
-     identities are served; all other senders are ignored and logged. v1 runs with one user.
-  7. Secrets never live in the repo. Host-wide secrets come from environment / Docker secrets;
+     pending actions, memory, tasks, reminders, people notes, credentials, settings, costs)
+     belongs to exactly one user ID. No query, prompt, or tool call may combine data from two
+     users. Only allowlisted/provisioned identities are served; all other senders are ignored
+     and logged.
+  7. Secrets never live in the repo. Host-wide secrets come from environment or Docker secrets;
      per-user credentials are encrypted at rest with a host key from the environment.
-  8. Small, reversible steps. Each change is a thin vertical slice that runs end to end.
+  8. Small, reversible steps. Each change is a thin vertical slice that runs end to end, with
+     backwards-compatible schema migrations.
+
+  Current stack and deployment baseline (evolves via OpenSpec proposals, not constitutional locks)
+  - Naming: project, repository, Go module path suffix, primary binary, Compose service, and
+    CLI are `nestor`. No third-party character artwork or logos are used in the repo or UI.
+  - Backend: Go (latest stable), one Go module, binaries under `cmd/` (`nestor`, `mail-indexer`,
+    `mcp-timezone`, `mcp-google-contacts`, `sandboxd`), packages under `internal/`.
+  - Frontend / UI: Stack left open for a dedicated UI design proposal. Any proposal introducing
+    a frontend must specify its build, lint, test, authentication, and serving/packaging model
+    in `design.md`.
+  - Deployment target: Self-hosted Linux via Docker Compose, targeting a modest home-server or
+    small VPS footprint (~4 GB RAM baseline for the core stack).
+  - Models: Cloud providers reached through an OpenAI-compatible LiteLLM proxy container
+    (`deploy/litellm.yaml`); the agent talks only to that proxy. Code refers strictly to logical
+    aliases (`cheap`, `strong`, `web-search`), never to provider model IDs.
+  - Mail: Standard TLS-verified IMAP/SMTP behind one `mail.Provider` interface with pluggable
+    auth, per-user split encrypted credentials (`mail_imap_<account>`, `mail_smtp_<account>`),
+    and a least-privilege `mail-indexer` (supporting personal mailboxes, `nestor@` owner intake,
+    and isolated Tier 2 trusted-contact delegation).
+  - Calendar & Workspace: Google Workspace remote MCP servers (Calendar, Docs, Drive, Search)
+    plus the first-party `mcp-google-contacts` proxy over OAuth 2.0, using one host OAuth app
+    and per-user encrypted refresh tokens.
+  - Storage: PostgreSQL (with `pgvector`, `unaccent`, and `pg_trgm`).
+  - Tools, MCP & skills: Go tool registry where every tool declares a risk level (`read`,
+    `reversible`, `critical`); external MCP servers via the official MCP Go SDK (`config/mcp.yaml`
+    and pinned tool definitions); reviewed hash-pinned skills (`config/skills.yaml`) with
+    networkless `sandboxd` execution.
+  - Interfaces & channels: Channel-agnostic core (`internal/channel`). Currently ships Telegram
+    (long polling) and `nestor@` email; Telegram remains a required supported channel for now
+    until a dedicated spec makes it optional. Any HTTP/Web UI surface must enforce
+    authentication and be reverse-proxy/TLS-friendly (never unauthenticated on public networks).
+  - Configuration model (three tiers):
+    1. Host / Bootstrap (env vars and host secrets): DB URL, `CREDENTIALS_KEY`, bind/base URL and
+       auth settings, upstream provider API keys, and bootstrap channel tokens.
+    2. Instance / Admin (reviewed config files and/or audited admin UI/API, decided per capability):
+       users and roles, enabled channels, model routing and budgets, MCP servers and tool
+       risk/pin policy, and skills allowlist/pinning. Strictly admin-controlled and audited.
+    3. User runtime (self-service UI/API persisted in PostgreSQL): timezone, persona/tone
+       preferences, connected mail/OAuth accounts, briefing schedules and filters, trusted
+       contacts, and notification preferences.
 
   Code conventions
-  - Standard library first; justify each new dependency in design.md.
-  - Packages under internal/; cmd/nestor is the entrypoint.
-  - Interfaces at package boundaries (model client, tool registry, store, channel) so
-    each can be faked in tests.
-  - Identity is resolved once, at the channel boundary, into a user ID carried in the request
-    context. Code below the channel never sees platform identities (Telegram IDs etc.).
+  - Standard library first; justify each new dependency in `design.md`.
+  - Packages live under `internal/`; `cmd/` holds binary entrypoints (`cmd/nestor`, etc.).
+  - Interfaces at package boundaries (model client, tool registry, store, channel) so each can
+    be faked in tests.
+  - Identity is resolved once, at the channel or auth boundary, into a user ID carried in the
+    request context. Code below that boundary never sees external identities (Telegram IDs,
+    email addresses, web session/OIDC subjects).
   - Every store method that reads or writes user data takes the user ID explicitly and filters
     by it (`ListActiveUsers` enumerates active user IDs for background sweeps); there are no
     unscoped queries on user tables.
-  - Once per-user secrets (OAuth tokens for mail/calendar, MCP credentials) are introduced, they
-    are stored encrypted per user; only host-wide secrets (bot token, proxy key, encryption key)
-    live in the environment.
-  - Context-aware functions (ctx first), structured logging with log/slog, errors wrapped
-    with %w.
+  - Per-user secrets (mail credentials, Google OAuth refresh tokens, MCP credentials) are stored
+    encrypted per user; only host-wide secrets (bot token, proxy key, encryption key, OAuth
+    client credentials) live in the environment.
+  - Context-aware functions (`ctx` first), structured logging with `log/slog`, errors wrapped
+    with `%w`.
   - Tests: `go test ./...` must pass; table-driven tests; integration tests against a
     Postgres container behind the `integration` build tag.
+  - Frontend conventions and test/lint commands will be added here alongside the UI proposal and
+    enforced in CI.
   - LLM behaviour is tested with recorded/fake model responses in unit tests, and with
-    eval scenarios (evals/) run against real models on demand.
+    eval scenarios (`evals/`) run against real models on demand.
 
 rules:
   proposal:
@@ -81,11 +101,12 @@ rules:
     - State which constitution principles the change touches and how it upholds them
   design:
     - List every new external dependency with a one-line justification
-    - Describe failure modes (provider down, DB down, Telegram down) and the behaviour for each
+    - Describe failure modes (model provider down, DB down, active channel/interface unavailable) and the behaviour for each
   specs:
     - Every requirement uses SHALL or MUST and has at least one scenario
     - Scenarios use exactly four hashes and WHEN/THEN lines with concrete, checkable outcomes
     - Behaviour involving model output is specified at the boundary (what the agent does with a response), not as model wording
   tasks:
+    - Implementation tasks are tracked in Beads (bd), not a tasks.md file
     - Every task names the test that proves it
     - Order tasks so the system runs end to end as early as possible
