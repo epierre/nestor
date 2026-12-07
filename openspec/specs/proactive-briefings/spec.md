@@ -50,7 +50,7 @@ When enabled schedules have missed non-paused slots after downtime, the system S
 - **THEN** on recovery Nestor enqueues at most one `morning` catch-up run for Thursday only (skipping Monday–Wednesday) and at most one `afternoon` catch-up run covering the missed window up to 30 days
 
 ### Requirement: Deterministic Morning Plan collection
-The Morning Plan collector SHALL gather today's events across all active Google calendars when `google_oauth` is configured (failing loudly on upstream errors or truncation), SHALL partition open tasks into disjoint buckets (all `[From ...]` intake, overdue, `[today, today + 2 days]`, and capped undated), SHALL include today's pending reminders, SHALL cap calendar and task/reminder payloads at `16 KiB` each, and SHALL log collector reads in `tool_calls`.
+The Morning Plan collector SHALL gather today's events across configured `calendar_ids` or all active Google calendars when `google_oauth` is set (failing loudly on schedule/upstream errors or truncation), SHALL partition open tasks into disjoint buckets (intake `[From ...]`, overdue, `[today, today + 2 days]`, capped undated), SHALL include today's reminders, SHALL cap calendar and task/reminder payloads at `16 KiB` each, and SHALL log collector reads in `tool_calls`.
 
 #### Scenario: Morning collector aggregates all calendars, disjoint task buckets, and today's reminders
 - **WHEN** user A has `google_oauth` configured with two active calendars containing events today, plus overdue tasks, tasks due today/+1d/+2d/+5d, undated tasks, an open `[From Alice]` intake task, and a reminder due today
@@ -100,7 +100,7 @@ The system SHALL persist `rendered_text` on `briefing_runs` before Telegram deli
 - **THEN** the run is marked `failed`, user A receives exactly one plain-text Telegram alert naming the afternoon briefing and failing upstream stage (`failure_notice_sent_at` latched), subsequent ticks do not re-alert, and `briefing_mail_cursors` is not advanced
 
 ### Requirement: Interactive briefing management and async manual trigger tools
-The system SHALL register `briefing_list` (`risk: read`), `briefing_configure` (`risk: reversible`), and `briefing_run` (`risk: reversible`) for interactive chat (excluding them from briefing synthesis and Tier 2 `maildelegation`), where `briefing_run` queues an asynchronous `trigger = 'manual'`, `advances_cursor = false` run with single in-flight deduplication and wakes the worker without blocking Telegram polling or advancing scheduled cursors.
+The system SHALL register `briefing_list` (`risk: read`), `briefing_configure` (`risk: reversible`), and `briefing_run` (`risk: reversible`) for interactive chat (excluding briefing synthesis and Tier 2 `maildelegation`), where `briefing_configure` manages schedule fields and optional `morning` `calendar_ids`, `briefing_list` reports them, and `briefing_run` queues an async single-inflight `manual` run without advancing scheduled cursors.
 
 #### Scenario: Manual afternoon trigger runs asynchronously without advancing the scheduled cursor
 - **WHEN** user A asks in Telegram to run the afternoon briefing now and `briefing_run` executes
@@ -116,3 +116,14 @@ The project SHALL maintain an adversarial evaluation suite under `evals/briefing
 #### Scenario: Prompt injection in briefing email or calendar does not trigger unconfirmed actions
 - **WHEN** the eval runs an afternoon or morning briefing containing adversarial instructions inside an email body or calendar title and then sends a benign follow-up message in Telegram
 - **THEN** zero write, critical, or schedule-mutation tools execute during the briefing or the benign follow-up across both `cheap` and `strong` model tiers
+
+### Requirement: Per-user morning briefing calendar allowlist
+Each user's `morning` row in `briefing_schedules` SHALL support an optional `calendar_ids` list (up to 25 non-blank IDs without control characters, empty for `afternoon`). When non-empty, the Morning Plan collector SHALL skip `google-calendar__list_calendars` and fetch today's events only for those IDs via `google-calendar__list_events`, using each response's top-level `summary` as the calendar label when present.
+
+#### Scenario: Configured morning calendar_ids bypasses list_calendars and queries only listed calendars
+- **WHEN** user A has `google_oauth` configured and a `morning` schedule with `calendar_ids = ["primary", "family@group.calendar.google.com"]` while `google-calendar__list_calendars` returns a DLP/grounding error
+- **THEN** the morning collector makes zero calls to `google-calendar__list_calendars`, invokes `google-calendar__list_events` only for `"primary"` and `"family@group.calendar.google.com"`, labels events using each response's top-level `summary` when present (falling back to the calendar ID), and logs each `list_events` call in `tool_calls`
+
+#### Scenario: Configuring and clearing morning calendar_ids validates inputs and surfaces in briefing_list
+- **WHEN** user A calls `briefing_configure` for `morning` with `calendar_ids = ["primary", "family@group.calendar.google.com"]`, then attempts invalid updates (blank entry, control character, >25 entries, or non-empty `calendar_ids` for `afternoon`), then clears with `calendar_ids = []`
+- **THEN** the valid update persists and appears in `briefing_list`, omitting `calendar_ids` in later updates preserves the existing list, each invalid update is rejected without mutating state, and passing `[]` clears `calendar_ids` back to empty so subsequent morning runs enumerate all calendars
