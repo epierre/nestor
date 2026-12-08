@@ -8,10 +8,12 @@ It is named after the wise counsellor of Greek myth.
 
 ## What it does today
 
-- **Messaging channels:** Chat via Telegram with replies in seconds, or email/forward items to
-  your assistant address (`nestor@`) for threaded email replies (with approvals and reminders
-  routed to Telegram). A first-party interactive UI and richer runtime configuration are next on
-  the [roadmap](docs/vision.md#roadmap).
+- **Messaging channels and Web UI:** Chat via Telegram with replies in seconds, email/forward items
+  to your assistant address (`nestor@`) for threaded email replies (with approvals and reminders
+  routed to Telegram), and browse your historical `telegram` and `email` conversations in a
+  first-party read-only Web UI (`web/`, served via [`internal/httpapi`](internal/httpapi/server.go)
+  behind Caddy + Tailscale HTTPS). Interactive Web UI chat, approvals, and self-service settings
+  are next on the [roadmap](docs/vision.md#roadmap).
 - **Tasks and reminders:** Add, list, and complete tasks, schedule reminders (30-second delivery
   scheduler), and require explicit approval before deletions or cancellations.
 - **Calendar and Google Workspace:** Inspect calendars, Contacts, Docs, Drive, and Universal
@@ -70,7 +72,17 @@ docker compose -f deploy/docker-compose.yml up -d --build
 grep '^MAIL_INDEXER_POSTGRES_PASSWORD=' deploy/.env | cut -d= -f2- | \
   docker compose -f deploy/docker-compose.yml exec -T nestor /nestor db provision-mail-indexer
 docker compose -f deploy/docker-compose.yml restart mail-indexer
+
+# Optional: enable the read-only Web UI over Tailscale HTTPS (set CADDY_DOMAIN=<node>.<tailnet>.ts.net
+# and CADDY_BIND_IP=<tailscale-ip> in deploy/.env, enable HTTPS Certificates in Tailscale DNS, and
+# allow Caddy to fetch certs from tailscaled.sock via TS_PERMIT_CERT_UID if running non-root).
+docker compose -f deploy/docker-compose.yml exec nestor /nestor auth list
+printf 'your-strong-passphrase\n' | \
+  docker compose -f deploy/docker-compose.yml exec -T nestor /nestor auth set-password 1 yourlogin
 ```
+
+For local non-TLS loopback development outside Compose, start `nestor` with `HTTP_LISTEN_ADDR=127.0.0.1:8080`
+and `HTTP_INSECURE_COOKIE=true` (`HTTP_INSECURE_COOKIE=true` is rejected on non-loopback addresses).
 
 See [Operations](docs/operations.md) for using Nestor, audit queries, JSON logs, smoke tests, and
 container isolation checks.

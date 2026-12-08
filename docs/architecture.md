@@ -7,9 +7,12 @@ gating, and isolated sidecars for untrusted execution and mail indexing.
 
 ```mermaid
 flowchart LR
-    telegram["Telegram"] -->|long poll| channel["channel (Telegram)"]
-    ui["First-party UI (planned)"] -.->|HTTPS API| channel
+    browser["Browser (Tailnet HTTPS)"] -->|TLS 1.3 via tailscaled.sock| caddy["caddy (isolated web network)"]
+    caddy -->|HTTP :8080| httpapi["httpapi + httpauth"]
+    httpapi -->|embed.FS| web["web/ (vanilla TS SPA)"]
+    httpapi -->|read-only queries| store
 
+    telegram["Telegram"] -->|long poll| channel["channel (Telegram)"]
     channel --> agent["agent"]
     agent -->|reply| channel
 
@@ -40,8 +43,8 @@ flowchart LR
 ## Components
 
 - **Binaries (`cmd/`):** Static Go binaries built in Compose:
-  - [`cmd/nestor`](../cmd/nestor/main.go): assistant daemon and admin CLI (`credentials`, `db`,
-    `mcp`, `skills`).
+  - [`cmd/nestor`](../cmd/nestor/main.go): assistant daemon, optional HTTP API/UI server, and
+    admin CLI (`auth`, `credentials`, `db`, `mcp`, `skills`).
   - [`cmd/mail-indexer`](../cmd/mail-indexer/main.go): least-privilege IMAP sync/IDLE worker and
     attachment text extractor.
   - [`cmd/mcp-timezone`](../cmd/mcp-timezone/main.go): reference read-only MCP server for time
@@ -110,15 +113,23 @@ flowchart LR
   (replying over SMTP via [`internal/mail.Provider`](../internal/mail/provider.go)), and allowlisted
   external contacts are dispatched to the isolated Tier 2 receptionist handler
   ([`internal/maildelegation`](../internal/maildelegation/handler.go)); approvals and reminders
-  route to Telegram. A first-party interactive Web/app UI is planned alongside Telegram and email
-  (see [`docs/vision.md`](vision.md)).
+  route to Telegram. A first-party read-only Web UI ([`web/`](../web/embed.go)) backed by
+  [`internal/httpapi`](../internal/httpapi/server.go) and
+  [`internal/httpauth`](../internal/httpauth/auth.go) runs alongside Telegram and email, resolving
+  `__Host-nestor_session` cookies once at the HTTP middleware boundary into `identity.UserID` and
+  serving user-scoped `telegram` and `email` conversation lists and transcripts (excluding
+  `trusted_email`). Interactive Web UI chat and approvals remain planned in
+  [`docs/vision.md`](vision.md).
 - **Hosting and isolation:** Runs on Linux via Docker Compose (~4 GB RAM baseline for the core
   stack; [`deploy/docker-compose.yml`](../deploy/docker-compose.yml)) with isolated internal
-  networks (`database`, `mcp`, `sandbox`), a dedicated `mcp-egress` network for outbound-capable
-  MCP proxies (`mcp-google-contacts`), and the outbound-capable `default` network shared by
-  `nestor`, `mail-indexer`, and `litellm`. The five first-party Go services (`nestor`,
-  `mail-indexer`, `mcp-timezone`, `mcp-google-contacts`, `sandboxd`) run with `read_only: true`,
-  `cap_drop: [ALL]`, and `no-new-privileges:true`; `sandboxd` runs as `0:0` with
+  networks (`database`, `mcp`, `sandbox`, and `web` shared solely between `nestor` and `caddy`), a
+  dedicated `mcp-egress` network for outbound-capable MCP proxies (`mcp-google-contacts`), `caddy`
+  on `caddy-ingress` publishing `${CADDY_BIND_IP:-127.0.0.1}:443:443` with zero Nestor secrets,
+  and the outbound-capable `default` network shared by `nestor`, `mail-indexer`, and `litellm`.
+  `nestor` runs with `mem_limit: 512m` and zero published ports; the five first-party Go services
+  (`nestor`, `mail-indexer`, `mcp-timezone`, `mcp-google-contacts`, `sandboxd`) run with
+  `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`; `caddy` runs with
+  `cap_drop: [ALL]` and `no-new-privileges:true`; `sandboxd` runs as `0:0` with
   `/var/run/docker.sock` mounted, while third-party `postgres` and `litellm` images do not set
   `read_only` or `cap_drop`. See [`docs/operations.md`](operations.md#mcp-server-isolation-check)
   for isolation checks.
@@ -137,11 +148,12 @@ Nestor separates configuration into three tiers (detailed in [`docs/configuratio
 ## Repository layout
 
 ```text
-cmd/nestor/             Assistant daemon and admin CLI (credentials, db, mcp, skills)
+cmd/nestor/             Assistant daemon, HTTP server, and admin CLI (auth, credentials, db, mcp, skills)
 cmd/mail-indexer/       Least-privilege IMAP IDLE/sync worker and text attachment indexer
 cmd/mcp-timezone/       Reference MCP server: read-only time zone tools
 cmd/mcp-google-contacts/ First-party read-only Google Contacts MCP proxy
 cmd/sandboxd/           Sidecar that runs skill scripts and pdftotext in networkless containers
+web/                    Vanilla TypeScript SPA sources, Vitest suite, and embed.FS static shell
 config/system_prompt.md Reviewed base persona and purpose system prompt (UTF-8, <= 4096 bytes)
 config/briefings/       Reviewed proactive briefing prompt templates (morning.md, afternoon.md)
 config/mcp.yaml         MCP servers Nestor may use, with the risk of each allowlisted tool

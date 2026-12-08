@@ -54,7 +54,8 @@ trails (`model_calls`—one row per model request, two on retry—`tool_calls`, 
 and user state/integrations (`tasks`, `reminders`, `people`, `person_tags`, `person_notes`,
 `mail_accounts`, `mail_send_log`, `email_sync_state`, `email_messages`, `email_attachments`,
 `email_inbox_events`, `trusted_email_contacts`, `trusted_contact_send_log`, `briefing_schedules`,
-`briefing_runs`, `briefing_mail_cursors`, `user_credentials`, and `mcp_tool_pins`).
+`briefing_runs`, `briefing_mail_cursors`, `user_credentials`, `web_credentials`, `http_sessions`, and
+`mcp_tool_pins`).
 
 Open a database shell with:
 
@@ -94,10 +95,42 @@ SELECT id, user_id, kind, trigger, scheduled_local_date, status, attempts,
 FROM briefing_runs ORDER BY id DESC LIMIT 20;
 ```
 
+Web credentials and active HTTP sessions (`web_credentials` and `http_sessions` store only Argon2id
+PHC hashes and SHA-256 token digests; `mail_indexer_role` has zero access):
+
+```sql
+SELECT u.id AS user_id, u.display_name, u.disabled_at AS user_disabled_at,
+       wc.login_name, wc.disabled_at AS web_disabled_at,
+       count(s.token_hash) FILTER (WHERE s.expires_at > now()) AS active_sessions
+FROM users u
+LEFT JOIN web_credentials wc ON wc.user_id = u.id
+LEFT JOIN http_sessions s ON s.user_id = u.id
+GROUP BY u.id, u.display_name, u.disabled_at, wc.login_name, wc.disabled_at
+ORDER BY u.id;
+```
+
+Inspect active vs. expired session age without exposing tokens:
+
+```sql
+SELECT user_id, created_at, expires_at, last_seen_at
+FROM http_sessions ORDER BY last_seen_at DESC LIMIT 20;
+```
+
+To lock a user's web access or revoke sessions immediately:
+
+```sh
+docker compose -f deploy/docker-compose.yml exec nestor /nestor auth revoke-sessions 1
+docker compose -f deploy/docker-compose.yml exec nestor /nestor auth disable 1
+```
+
 ## Reading the logs
 
-Logs are JSON lines. All lines for one message share a `request_id` and `user_id`, and they never
-contain message text. To follow one message:
+Logs are JSON lines. All lines for one message or HTTP request share a `request_id` and `user_id`
+(once authenticated), and they never contain message text, conversation previews, `thread_key`
+values, passwords, cookies, or session tokens. HTTP access logs record `method`, static `route`
+pattern, `status`, and `latency_ms`; auth events record `event` (`login_ok`, `login_failed`,
+`login_rate_limited`, `login_shed`, `logout`, `session_rejected`) and bounded `reason` codes. To
+follow one message or HTTP request:
 
 ```sh
 docker compose -f deploy/docker-compose.yml logs nestor | grep '"request_id":"THE_ID"'
@@ -144,10 +177,14 @@ no route out, and joined by neither Postgres nor LiteLLM), while egress-capable 
 (`mcp-google-contacts`) sit on the dedicated non-internal `mcp-egress` network shared exclusively
 with `nestor` (outbound HTTPS to upstream APIs, read-only rootfs, user `65532:65532`,
 `cap_drop: [ALL]`, zero secret env vars; see [`deploy/docker-compose.yml`](../deploy/docker-compose.yml)).
-`go test ./deploy/` ([`deploy/compose_test.go`](../deploy/compose_test.go)) verifies both `mcp` and
-`mcp-egress` isolation (`TestMCPServersIsolated`, `TestMCPEgressServersIsolated`) as well as
-`sandboxd`, `mail-indexer`, secret scoping, LiteLLM `web-search`, system prompt, and briefings
-isolation. To check the offline `mcp` network on a running stack, start a throwaway container on
+`go test ./deploy/` ([`deploy/compose_test.go`](../deploy/compose_test.go)) verifies `mcp`, `mcp-egress`,
+`caddy` / `web` internal network isolation (`TestMCPServersIsolated`, `TestMCPEgressServersIsolated`,
+`TestCaddyAndWebNetworkIsolated`, `TestNestorHTTPConfigScopedAndZeroPublishedPorts`,
+`TestComposeConfigValid`), as well as `sandboxd`, `mail-indexer`, secret scoping, LiteLLM
+`web-search`, system prompt, and briefings isolation. If `caddy` fails TLS handshakes or certificate
+fetches, inspect `docker compose -f deploy/docker-compose.yml logs caddy` and verify `CADDY_DOMAIN`
+matches `<node>.<tailnet>.ts.net`, HTTPS Certificates are enabled in Tailscale DNS, and
+`TS_PERMIT_CERT_UID` permits access to `/var/run/tailscale/tailscaled.sock`. To check the offline `mcp` network on a running stack, start a throwaway container on
 that network (the server images have no shell):
 
 ```sh
