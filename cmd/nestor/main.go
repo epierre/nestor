@@ -46,6 +46,9 @@ func main() {
 	slog.SetDefault(slog.New(obs.NewHandler(slog.NewJSONHandler(os.Stdout, nil))))
 	var err error
 	switch {
+	case len(os.Args) > 1 && os.Args[1] == "auth":
+		slog.SetDefault(slog.New(obs.NewHandler(slog.NewJSONHandler(os.Stderr, nil))))
+		err = runAuth(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout)
 	case len(os.Args) > 1 && os.Args[1] == "credentials":
 		err = runCredentials(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout)
 	case len(os.Args) > 1 && os.Args[1] == "db":

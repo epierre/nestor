@@ -25,6 +25,7 @@ const (
 	defaultMailIntakeSweepPeriod    = 30 * time.Second
 	defaultBriefingSynthesisTimeout = 60 * time.Second
 	defaultBriefingTickInterval     = 30 * time.Second
+	defaultHTTPSessionTTL           = 168 * time.Hour
 )
 
 // TelegramUser is one entry of the ALLOWED_TELEGRAM_USERS allowlist.
@@ -83,6 +84,17 @@ type Config struct {
 	BriefingSynthesisTimeout time.Duration
 	// BriefingTickInterval is the scheduler evaluation interval for proactive briefings (default 30s).
 	BriefingTickInterval time.Duration
+	// HTTPListenAddr enables the optional HTTP REST API and embedded UI server when non-empty
+	// (HTTP_LISTEN_ADDR). Empty disables the HTTP server.
+	HTTPListenAddr string
+	// HTTPSessionTTL is the fixed lifetime of browser HTTP sessions (HTTP_SESSION_TTL, default 168h).
+	HTTPSessionTTL time.Duration
+	// HTTPInsecureCookie allows non-Secure nestor_session cookies strictly when HTTPListenAddr binds
+	// a loopback host for local development or tests (HTTP_INSECURE_COOKIE).
+	HTTPInsecureCookie bool
+	// HTTPTrustProxyHeaders trusts X-Forwarded-For from a co-located reverse proxy when resolving
+	// client IP for login rate limiting (HTTP_TRUST_PROXY_HEADERS).
+	HTTPTrustProxyHeaders bool
 }
 
 // Load reads the configuration through getenv and reports every invalid or missing variable at
@@ -150,6 +162,10 @@ func Load(getenv func(string) string) (Config, error) {
 		BriefingModel:            get("BRIEFING_MODEL"),
 		BriefingSynthesisTimeout: duration("BRIEFING_SYNTHESIS_TIMEOUT", defaultBriefingSynthesisTimeout),
 		BriefingTickInterval:     duration("BRIEFING_TICK_INTERVAL", defaultBriefingTickInterval),
+		HTTPListenAddr:           get("HTTP_LISTEN_ADDR"),
+		HTTPSessionTTL:           duration("HTTP_SESSION_TTL", defaultHTTPSessionTTL),
+		HTTPInsecureCookie:       boolean("HTTP_INSECURE_COOKIE", false),
+		HTTPTrustProxyHeaders:    boolean("HTTP_TRUST_PROXY_HEADERS", false),
 	}
 	if cfg.LLMModel == "" {
 		cfg.LLMModel = defaultLLMModel
@@ -207,10 +223,46 @@ func Load(getenv func(string) string) (Config, error) {
 		cfg.CredentialsKey = key
 	}
 
+	var httpHost string
+	if cfg.HTTPListenAddr != "" {
+		host, port, err := validateListenAddr(cfg.HTTPListenAddr)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("HTTP_LISTEN_ADDR: %w", err))
+		} else {
+			httpHost = host
+			_ = port
+		}
+	}
+	if cfg.HTTPInsecureCookie {
+		if cfg.HTTPListenAddr == "" || !isLoopbackHost(httpHost) {
+			errs = append(errs, errors.New("HTTP_INSECURE_COOKIE requires HTTP_LISTEN_ADDR to bind a loopback host (127.0.0.1, ::1, or localhost)"))
+		}
+	}
+
 	if err := errors.Join(errs...); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func validateListenAddr(addr string) (string, int, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", 0, errors.New("must be host:port")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return "", 0, errors.New("port must be between 0 and 65535")
+	}
+	return host, port, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // isInternalHTTPURL reports whether raw is an http URL whose host stays on the host machine: a

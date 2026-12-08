@@ -549,6 +549,80 @@ func TestAdminSubcommandsRunWithoutSystemPromptFile(t *testing.T) {
 	})
 }
 
+func TestAdminSubcommandsSkipPromptAndBriefingsFiles(t *testing.T) {
+	dbOnlyEnv := func(k string) string {
+		if k == "DATABASE_URL" {
+			return "postgres://nestor:pw@127.0.0.1:1/nestor?connect_timeout=1"
+		}
+		// Explicitly leave SYSTEM_PROMPT_FILE, BRIEFINGS_DIR, TELEGRAM_BOT_TOKEN, LLM_*, CREDENTIALS_KEY unset.
+		return ""
+	}
+	fullBotEnv := func(k string) string {
+		switch k {
+		case "TELEGRAM_BOT_TOKEN":
+			return "bot-token"
+		case "ALLOWED_TELEGRAM_USERS":
+			return "123:Owner"
+		case "DATABASE_URL":
+			return "postgres://nestor:pw@127.0.0.1:1/nestor?connect_timeout=1"
+		case "LLM_BASE_URL":
+			return "http://127.0.0.1:1/v1"
+		case "LLM_API_KEY":
+			return "sk-test"
+		default:
+			return ""
+		}
+	}
+
+	assertSkipsPromptAndBriefings := func(t *testing.T, name string, err error, wantSubstr string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s unexpectedly succeeded without DB", name)
+		}
+		if strings.Contains(err.Error(), "SYSTEM_PROMPT_FILE") || strings.Contains(err.Error(), "BRIEFINGS_DIR") {
+			t.Fatalf("%s error = %v, must not require SYSTEM_PROMPT_FILE or BRIEFINGS_DIR", name, err)
+		}
+		if !strings.Contains(err.Error(), wantSubstr) {
+			t.Errorf("%s error = %v, want substring %q", name, err, wantSubstr)
+		}
+	}
+
+	t.Run("auth", func(t *testing.T) {
+		err := runAuth(context.Background(), []string{"list"}, dbOnlyEnv, strings.NewReader(""), &bytes.Buffer{})
+		assertSkipsPromptAndBriefings(t, "auth", err, "open store")
+	})
+
+	t.Run("db", func(t *testing.T) {
+		err := runDB(context.Background(), []string{"provision-mail-indexer"}, dbOnlyEnv, strings.NewReader("pw\n"), &bytes.Buffer{})
+		assertSkipsPromptAndBriefings(t, "db", err, "connect to database")
+	})
+
+	t.Run("mcp", func(t *testing.T) {
+		err := runMCP(context.Background(), []string{"approve", "srv", "tool"}, dbOnlyEnv, strings.NewReader(""), &bytes.Buffer{})
+		assertSkipsPromptAndBriefings(t, "mcp", err, "open store")
+	})
+
+	t.Run("credentials", func(t *testing.T) {
+		err := runCredentials(context.Background(), []string{"set", "1", "tok"}, fullBotEnv, strings.NewReader("val"), &bytes.Buffer{})
+		assertSkipsPromptAndBriefings(t, "credentials", err, "CREDENTIALS_KEY")
+	})
+
+	t.Run("skills", func(t *testing.T) {
+		root := t.TempDir()
+		skillDir := filepath.Join(root, "demo")
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: demo\ndescription: Demo.\n---\nHi.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := skillsCommand(root, []string{"pin", "demo"}, &out); err != nil {
+			t.Fatalf("skillsCommand: %v", err)
+		}
+	})
+}
+
 type fakeCardSender struct {
 	cards []store.PendingAction
 }

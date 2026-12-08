@@ -60,6 +60,7 @@ func TestLoadValid(t *testing.T) {
 		BriefingSynthesisTimeout: 60 * time.Second,
 		BriefingTickInterval:     30 * time.Second,
 		Timezone:                 "Europe/Zurich",
+		HTTPSessionTTL:           168 * time.Hour,
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("got %+v, want %+v", cfg, want)
@@ -578,4 +579,84 @@ func TestAdminSubcommandsRunWithoutBriefingsDir(t *testing.T) {
 			t.Errorf("Load(%s=-5s) err = %v, want error naming %s", key, err, key)
 		}
 	}
+}
+
+func TestConfigHTTPSettingsAndLoopbackGuard(t *testing.T) {
+	t.Run("defaults disabled", func(t *testing.T) {
+		cfg, err := load(validEnv())
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.HTTPListenAddr != "" || cfg.HTTPSessionTTL != 168*time.Hour || cfg.HTTPInsecureCookie || cfg.HTTPTrustProxyHeaders {
+			t.Errorf("unexpected HTTP defaults: %+v", cfg)
+		}
+	})
+
+	t.Run("valid production and loopback settings", func(t *testing.T) {
+		env := validEnv()
+		env["HTTP_LISTEN_ADDR"] = " :8080 "
+		env["HTTP_SESSION_TTL"] = "24h"
+		env["HTTP_TRUST_PROXY_HEADERS"] = "true"
+		cfg, err := load(env)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.HTTPListenAddr != ":8080" || cfg.HTTPSessionTTL != 24*time.Hour || cfg.HTTPInsecureCookie || !cfg.HTTPTrustProxyHeaders {
+			t.Errorf("got %+v", cfg)
+		}
+
+		for _, addr := range []string{"127.0.0.1:8080", "127.0.0.1:0", "[::1]:8080", "localhost:8080"} {
+			env := validEnv()
+			env["HTTP_LISTEN_ADDR"] = addr
+			env["HTTP_INSECURE_COOKIE"] = "true"
+			cfg, err := load(env)
+			if err != nil {
+				t.Errorf("loopback %s with HTTP_INSECURE_COOKIE=true failed: %v", addr, err)
+			}
+			if !cfg.HTTPInsecureCookie || cfg.HTTPListenAddr != addr {
+				t.Errorf("loopback %s cfg = %+v", addr, cfg)
+			}
+		}
+	})
+
+	t.Run("non-loopback HTTP_INSECURE_COOKIE rejected", func(t *testing.T) {
+		for _, addr := range []string{"", ":8080", "0.0.0.0:8080", "100.64.0.1:8080", "nestor:8080"} {
+			env := validEnv()
+			if addr != "" {
+				env["HTTP_LISTEN_ADDR"] = addr
+			}
+			env["HTTP_INSECURE_COOKIE"] = "true"
+			_, err := load(env)
+			if err == nil || !strings.Contains(err.Error(), "HTTP_INSECURE_COOKIE") {
+				t.Errorf("addr=%q expected HTTP_INSECURE_COOKIE rejection, got %v", addr, err)
+			}
+		}
+	})
+
+	t.Run("invalid values rejected without echoing values", func(t *testing.T) {
+		cases := []struct {
+			key string
+			val string
+		}{
+			{"HTTP_LISTEN_ADDR", "not-a-host-port"},
+			{"HTTP_LISTEN_ADDR", "127.0.0.1:99999"},
+			{"HTTP_LISTEN_ADDR", "127.0.0.1:abc"},
+			{"HTTP_SESSION_TTL", "0s"},
+			{"HTTP_SESSION_TTL", "-1h"},
+			{"HTTP_SESSION_TTL", "forever"},
+			{"HTTP_INSECURE_COOKIE", "yes-please"},
+			{"HTTP_TRUST_PROXY_HEADERS", "maybe"},
+		}
+		for _, tc := range cases {
+			env := validEnv()
+			env[tc.key] = tc.val
+			_, err := load(env)
+			if err == nil || !strings.Contains(err.Error(), tc.key) {
+				t.Errorf("%s=%q err = %v, want error naming %s", tc.key, tc.val, err, tc.key)
+			}
+			if strings.Contains(err.Error(), tc.val) {
+				t.Errorf("%s error leaked value %q: %v", tc.key, tc.val, err)
+			}
+		}
+	})
 }
