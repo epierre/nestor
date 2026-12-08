@@ -1,5 +1,6 @@
 # Each service receives only the variables it needs, so a compromised LiteLLM never sees the bot
-# token and Nestor never sees a provider key. Nothing publishes a port: Nestor long-polls Telegram.
+# token and Nestor never sees a provider key. Nestor itself publishes zero ports; Caddy alone
+# terminates TLS on CADDY_BIND_IP:443 and forwards over the internal web network.
 name: nestor
 
 services:
@@ -42,6 +43,9 @@ services:
       SKILLS_CONFIG: /etc/nestor/skills.yaml
       SKILLS_DIR: /etc/nestor/skills
       SANDBOXD_URL: http://sandboxd:8080
+      HTTP_LISTEN_ADDR: ${HTTP_LISTEN_ADDR:-:8080}
+      HTTP_SESSION_TTL: ${HTTP_SESSION_TTL:-}
+      HTTP_TRUST_PROXY_HEADERS: "true"
     volumes:
       - ../config/system_prompt.md:/etc/nestor/system_prompt.md:ro
       - ../config/briefings:/etc/nestor/briefings:ro
@@ -54,12 +58,37 @@ services:
       - mcp
       - mcp-egress
       - sandbox
+      - web
     read_only: true
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 256m
+    mem_limit: 512m
+
+  # Isolated TLS reverse proxy terminating *.ts.net certificates via tailscaled.sock.
+  # Receives zero Nestor, database, LLM, Telegram, or encryption secrets.
+  caddy:
+    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    restart: unless-stopped
+    environment:
+      CADDY_DOMAIN: ${CADDY_DOMAIN:-localhost}
+      TAILSCALE_SOCKET: /var/run/tailscale/tailscaled.sock
+    ports:
+      - "${CADDY_BIND_IP:-127.0.0.1}:443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${TAILSCALE_SOCKET_PATH:-/var/run/tailscale/tailscaled.sock}:/var/run/tailscale/tailscaled.sock
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - caddy-ingress
+      - web
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
 
   # Incremental IMAP sync and safe text-only attachment indexer. Runs with a least-privilege
   # Postgres role and zero Telegram, LLM, OAuth, or SMTP secrets.
@@ -226,6 +255,13 @@ networks:
   # No route out, and only Nestor, mail-indexer, and sandboxd are attached.
   sandbox:
     internal: true
+  # Internal HTTP network shared exclusively between caddy and nestor.
+  web:
+    internal: true
+  # Dedicated ingress network publishing Caddy's TLS port on CADDY_BIND_IP.
+  caddy-ingress: {}
 
 volumes:
   postgres-data:
+  caddy-data:
+  caddy-config:

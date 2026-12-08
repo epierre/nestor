@@ -1,0 +1,12 @@
+{
+    admin off
+    auto_https disable_redirects
+}
+
+https://{$CADDY_DOMAIN} {
+    tls {
+        get_certificate tailscale
+    }
+    encode zstd gzip
+    reverse_proxy nestor:8080
+}
