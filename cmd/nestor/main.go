@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -22,6 +24,8 @@ import (
 	"github.com/epierre/nestor/internal/channel/telegram"
 	"github.com/epierre/nestor/internal/config"
 	"github.com/epierre/nestor/internal/credentials"
+	"github.com/epierre/nestor/internal/httpapi"
+	"github.com/epierre/nestor/internal/httpauth"
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/mail"
 	"github.com/epierre/nestor/internal/maildelegation"
@@ -38,6 +42,7 @@ import (
 	"github.com/epierre/nestor/internal/tasks"
 	"github.com/epierre/nestor/internal/tools"
 	"github.com/epierre/nestor/internal/websearch"
+	"github.com/epierre/nestor/web"
 )
 
 const platformTelegram = "telegram"
@@ -232,10 +237,150 @@ func run() error {
 		go mailintake.RunListenerAndSweeper(ctx, cfg.DatabaseURL, intakeWorker, st, bot, bot.ContextWithDMChat, cfg.MailIntakeSweepInterval, slog.Default())
 	}
 
-	slog.Info("nestor started", "model", cfg.LLMModel, "allowed_users", len(cfg.AllowedTelegramUsers))
-	err = bot.Run(ctx, assistant)
+	var httpHandler http.Handler
+	if cfg.HTTPListenAddr != "" {
+		auth, err := httpauth.NewAuthenticator(httpauth.Options{
+			Store:             st,
+			SessionTTL:        cfg.HTTPSessionTTL,
+			InsecureCookie:    cfg.HTTPInsecureCookie,
+			TrustProxyHeaders: cfg.HTTPTrustProxyHeaders,
+			Logger:            slog.Default(),
+		})
+		if err != nil {
+			return fmt.Errorf("init http auth: %w", err)
+		}
+		srv, err := httpapi.NewServer(httpapi.ServerOptions{
+			Auth:     auth,
+			Store:    st,
+			StaticFS: web.DistFS(),
+			Logger:   slog.Default(),
+		})
+		if err != nil {
+			return fmt.Errorf("init http api: %w", err)
+		}
+		httpHandler = srv
+	}
+
+	slog.Info("nestor started", "model", cfg.LLMModel, "allowed_users", len(cfg.AllowedTelegramUsers), "http_enabled", cfg.HTTPListenAddr != "")
+	err = runDaemon(
+		ctx,
+		cfg.HTTPListenAddr,
+		httpHandler,
+		st.DeleteExpiredHTTPSessions,
+		time.Hour,
+		func(addr net.Addr) {
+			slog.Info("http server listening", "addr", addr.String())
+		},
+		func(runCtx context.Context) error {
+			return bot.Run(runCtx, assistant)
+		},
+	)
 	slog.Info("nestor stopping")
 	return err
+}
+
+func runDaemon(
+	ctx context.Context,
+	httpAddr string,
+	httpHandler http.Handler,
+	sweepSessions func(context.Context, time.Time) (int64, error),
+	sweepInterval time.Duration,
+	onListen func(net.Addr),
+	runBot func(context.Context) error,
+) error {
+	if httpAddr == "" {
+		return runBot(ctx)
+	}
+	if httpHandler == nil {
+		return errors.New("http handler is required when HTTP_LISTEN_ADDR is set")
+	}
+
+	ln, err := net.Listen("tcp", httpAddr)
+	if err != nil {
+		return fmt.Errorf("listen http %s: %w", httpAddr, err)
+	}
+	if onListen != nil {
+		onListen(ln.Addr())
+	}
+
+	httpSrv := &http.Server{
+		Handler:           httpHandler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn),
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	var sweepWG sync.WaitGroup
+	if sweepSessions != nil && sweepInterval > 0 {
+		sweepWG.Add(1)
+		go func() {
+			defer sweepWG.Done()
+			ticker := time.NewTicker(sweepInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case now := <-ticker.C:
+					sweepCtx, cancelSweep := context.WithTimeout(runCtx, 15*time.Second)
+					if _, err := sweepSessions(sweepCtx, now.UTC()); err != nil && !errors.Is(err, context.Canceled) {
+						slog.WarnContext(runCtx, "http session sweep failed", "error", err)
+					}
+					cancelSweep()
+				}
+			}
+		}()
+	}
+
+	httpErrCh := make(chan error, 1)
+	botErrCh := make(chan error, 1)
+	go func() {
+		err := httpSrv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		httpErrCh <- err
+	}()
+	go func() {
+		botErrCh <- runBot(runCtx)
+	}()
+
+	var (
+		httpErr error
+		botErr  error
+		httpSet bool
+		botSet  bool
+	)
+	select {
+	case <-runCtx.Done():
+	case httpErr = <-httpErrCh:
+		httpSet = true
+	case botErr = <-botErrCh:
+		botSet = true
+	}
+
+	cancelRun()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelShutdown()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Warn("http server shutdown timed out", "error", err)
+	}
+
+	if !httpSet {
+		httpErr = <-httpErrCh
+	}
+	if !botSet {
+		botErr = <-botErrCh
+	}
+	sweepWG.Wait()
+
+	return errors.Join(botErr, httpErr)
 }
 
 // chatNotifier sends a message to a chat in one attempt. The Telegram channel implements it.

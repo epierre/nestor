@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1078,4 +1080,90 @@ func TestBriefingToolsExcludedFromReceptionistAndBriefingRuns(t *testing.T) {
 	if _, _, err := loadBriefingPrompts(config.Config{BriefingsDir: t.TempDir()}); err == nil {
 		t.Error("invalid BRIEFINGS_DIR succeeded, want error")
 	}
+}
+
+func TestDaemonHTTPDisabledByDefaultAndGracefulShutdown(t *testing.T) {
+	t.Run("disabled when HTTP_LISTEN_ADDR empty", func(t *testing.T) {
+		var listened bool
+		var botCalled bool
+		err := runDaemon(
+			context.Background(),
+			"",
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
+			nil,
+			time.Hour,
+			func(net.Addr) { listened = true },
+			func(context.Context) error {
+				botCalled = true
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("runDaemon disabled: %v", err)
+		}
+		if listened || !botCalled {
+			t.Errorf("listened=%v botCalled=%v, want listened=false botCalled=true", listened, botCalled)
+		}
+	})
+
+	t.Run("starts HTTP server on ephemeral loopback port and drains cleanly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		addrCh := make(chan string, 1)
+		sweepCh := make(chan struct{}, 4)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- runDaemon(
+				ctx,
+				"127.0.0.1:0",
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("ok"))
+				}),
+				func(context.Context, time.Time) (int64, error) {
+					select {
+					case sweepCh <- struct{}{}:
+					default:
+					}
+					return 0, nil
+				},
+				15*time.Millisecond,
+				func(addr net.Addr) {
+					addrCh <- addr.String()
+				},
+				func(botCtx context.Context) error {
+					<-botCtx.Done()
+					return nil
+				},
+			)
+		}()
+
+		addr := <-addrCh
+		resp, err := http.Get("http://" + addr + "/")
+		if err != nil {
+			t.Fatalf("GET http://%s/: %v", addr, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+
+		select {
+		case <-sweepCh:
+		case <-time.After(time.Second):
+			t.Fatal("expected periodic session sweep to run")
+		}
+
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runDaemon shutdown error = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("runDaemon did not drain within 2s")
+		}
+	})
 }
