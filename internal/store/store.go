@@ -90,6 +90,136 @@ type AuthUserSummary struct {
 	ActiveSessions int
 }
 
+// Conversation read-API limits and message kind constants.
+const (
+	DefaultConversationsLimit        = 30
+	MaxConversationsLimit            = 100
+	DefaultConversationMessagesLimit = 50
+	MaxConversationMessagesLimit     = 200
+	MaxConversationPreviewRunes      = 160
+
+	MessageKindMessage          = "message"
+	MessageKindSyntheticTrigger = "synthetic_trigger"
+	MessageKindEmailData        = "email_data"
+	MessageKindApprovalStatus   = "approval_status"
+)
+
+const pureForwardUserPlaceholder = "[Owner forwarded an email without additional commentary. Inspect the untrusted email data below.]"
+
+// ConversationSummary summarizes one owner telegram or email conversation for read-only listing.
+type ConversationSummary struct {
+	ID            int64
+	UserID        identity.UserID
+	Channel       string
+	Title         string
+	Preview       string
+	MessageCount  int
+	StartedAt     time.Time
+	EndedAt       *time.Time
+	LastMessageAt *time.Time
+	ActivityAt    time.Time
+}
+
+// ConversationCursor identifies a keyset pagination position in ListConversations.
+type ConversationCursor struct {
+	ActivityAt time.Time
+	ID         int64
+}
+
+// ConversationListFilter configures ListConversations pagination.
+type ConversationListFilter struct {
+	Limit  int
+	Cursor *ConversationCursor
+}
+
+// ConversationListPage holds one keyset page of ConversationSummary rows.
+type ConversationListPage struct {
+	Conversations []ConversationSummary
+	NextCursor    *ConversationCursor
+}
+
+// ConversationMessage is one transcript entry mapped for read-only presentation.
+type ConversationMessage struct {
+	ID        int64
+	Role      model.Role
+	Kind      string
+	Content   string
+	CreatedAt time.Time
+}
+
+// ConversationMessagePage holds one chronological page of transcript messages.
+type ConversationMessagePage struct {
+	Messages     []ConversationMessage
+	HasMore      bool
+	NextBeforeID int64
+}
+
+// ClassifyConversationMessage maps a stored message row to its read-only role/kind representation,
+// stripping internal [data] delimiters on tool rows and tagging synthetic user triggers.
+func ClassifyConversationMessage(m Message) ConversationMessage {
+	out := ConversationMessage{
+		ID:        m.ID,
+		Role:      m.Role,
+		Kind:      MessageKindMessage,
+		Content:   m.Content,
+		CreatedAt: m.CreatedAt,
+	}
+	switch m.Role {
+	case model.RoleUser:
+		if isSyntheticTrigger(m.Content) {
+			out.Kind = MessageKindSyntheticTrigger
+		}
+	case model.RoleAssistant:
+		out.Kind = MessageKindMessage
+	case model.RoleTool:
+		out.Kind = MessageKindEmailData
+		out.Content = strings.TrimPrefix(m.Content, "[data]\n")
+	case model.RoleSystem:
+		out.Kind = MessageKindApprovalStatus
+	}
+	return out
+}
+
+func isSyntheticTrigger(content string) bool {
+	if content == pureForwardUserPlaceholder {
+		return true
+	}
+	if !strings.HasSuffix(content, " briefing]") {
+		return false
+	}
+	return strings.HasPrefix(content, "[Scheduled ") ||
+		strings.HasPrefix(content, "[Manual ") ||
+		strings.HasPrefix(content, "[Catch-up ")
+}
+
+// FormatConversationPreview strips [data] framing on tool rows, removes control characters,
+// collapses whitespace, and truncates cleanly to MaxConversationPreviewRunes.
+func FormatConversationPreview(role model.Role, raw string) string {
+	if role == model.RoleTool {
+		raw = strings.TrimPrefix(raw, "[data]\n")
+	}
+	cleaned := SanitizeConversationTitle(raw)
+	runes := []rune(cleaned)
+	if len(runes) > MaxConversationPreviewRunes {
+		return string(runes[:MaxConversationPreviewRunes])
+	}
+	return cleaned
+}
+
+// SanitizeConversationTitle replaces control characters with spaces and collapses whitespace.
+func SanitizeConversationTitle(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
 // Channel constants for conversations.
 const (
 	ChannelTelegram     = "telegram"
@@ -930,6 +1060,16 @@ type Store interface {
 	// GetIndexedEmailsByUIDs batch-loads indexed messages and attachment metadata for
 	// (user, account, folder, uidvalidity, uid IN uids).
 	GetIndexedEmailsByUIDs(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, uids []uint32) ([]IndexedEmailDetail, error)
+
+	// ListConversations returns a keyset-paginated slice of the user's telegram and email
+	// conversations ordered by COALESCE(last_message_at, started_at) DESC, id DESC.
+	ListConversations(ctx context.Context, user identity.UserID, filter ConversationListFilter) (ConversationListPage, error)
+	// GetConversationSummary returns the user's summary for one telegram or email conversation, or
+	// ErrConversationNotFound.
+	GetConversationSummary(ctx context.Context, user identity.UserID, id int64) (ConversationSummary, error)
+	// ListConversationMessages returns chronological messages for one telegram or email conversation
+	// owned by user, paginating backward with beforeID.
+	ListConversationMessages(ctx context.Context, user identity.UserID, conversationID int64, beforeID int64, limit int) (ConversationMessagePage, error)
 }
 
 // RequireUser returns an error unless ctx carries user, so that a call made outside a user's
