@@ -53,7 +53,42 @@ var (
 	// ErrBriefingCursorNotFound is returned when no afternoon mail cursor exists yet for a user's
 	// mail account.
 	ErrBriefingCursorNotFound = errors.New("briefing mail cursor not found")
+	// ErrUserNotFound is returned when an internal user row does not exist.
+	ErrUserNotFound = errors.New("user not found")
+	// ErrWebCredentialNotFound is returned when no web credential exists for the requested login or user.
+	ErrWebCredentialNotFound = errors.New("web credential not found")
+	// ErrHTTPSessionNotFound is returned when an HTTP session is missing, expired, or inactive.
+	ErrHTTPSessionNotFound = errors.New("http session not found")
+	// ErrLoginNameTaken is returned when a web login name is already assigned to another user.
+	ErrLoginNameTaken = errors.New("login name already taken")
 )
+
+// WebCredentialRecord holds a pre-authentication login credential row resolved by login_name.
+type WebCredentialRecord struct {
+	UserID       identity.UserID
+	DisplayName  string
+	LoginName    string
+	PasswordHash string
+	Active       bool
+}
+
+// HTTPSessionUser represents the authenticated active user resolved from an HTTP session token.
+type HTTPSessionUser struct {
+	UserID      identity.UserID
+	DisplayName string
+	LoginName   string
+}
+
+// AuthUserSummary describes one user's identity and web credential status for admin CLI listing.
+type AuthUserSummary struct {
+	UserID         identity.UserID
+	DisplayName    string
+	UserDisabled   bool
+	LoginName      string
+	HasCredential  bool
+	WebDisabled    bool
+	ActiveSessions int
+}
 
 // Channel constants for conversations.
 const (
