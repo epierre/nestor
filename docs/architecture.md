@@ -133,7 +133,9 @@ flowchart LR
   shared by `nestor`, `mail-indexer`, and `litellm`. `nestor` runs with `mem_limit: 512m`; the five
   first-party Go services (`nestor`, `mail-indexer`, `mcp-timezone`, `mcp-google-contacts`,
   `sandboxd`) run with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`;
-  `tailscale` and `caddy` run with `cap_drop: [ALL]` and `no-new-privileges:true`; `sandboxd` runs
+  `tailscale` runs with `cap_drop: [ALL]` and `no-new-privileges:true`, while `caddy` runs with
+  `cap_drop: [ALL]`, `cap_add: [NET_BIND_SERVICE]` (matching `/usr/bin/caddy`'s upstream file
+  capability), and `no-new-privileges:true`; `sandboxd` runs
   as `0:0` with `/var/run/docker.sock` mounted, while third-party `postgres` and `litellm` images do
   not set `read_only` or `cap_drop`. See [`docs/operations.md`](operations.md#mcp-server-isolation-check)
   for isolation checks.

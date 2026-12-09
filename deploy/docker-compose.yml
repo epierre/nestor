@@ -71,8 +71,9 @@ services:
   tailscale:
     image: tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
     restart: unless-stopped
-    hostname: ${TAILSCALE_HOSTNAME:-nestor}
     environment:
+      # Use TS_HOSTNAME instead of Docker hostname so /etc/hosts does not shadow nestor DNS.
+      TS_HOSTNAME: ${TAILSCALE_HOSTNAME:-nestor}
       TS_AUTHKEY: ${TS_AUTHKEY:-}
       TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
       TS_STATE_DIR: /var/lib/tailscale
@@ -105,6 +106,9 @@ services:
       - caddy-config:/config
     cap_drop:
       - ALL
+    # /usr/bin/caddy carries cap_net_bind_service=ep; without this execve fails under no-new-privileges.
+    cap_add:
+      - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
     mem_limit: 128m
