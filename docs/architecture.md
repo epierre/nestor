@@ -7,7 +7,8 @@ gating, and isolated sidecars for untrusted execution and mail indexing.
 
 ```mermaid
 flowchart LR
-    browser["Browser (Tailnet HTTPS)"] -->|TLS 1.3 via tailscaled.sock| caddy["caddy (isolated web network)"]
+    browser["Browser (Tailnet HTTPS)"] -->|TLS 1.3 Serve| tailscale["tailscale (sidecar, TS_USERSPACE=true)"]
+    tailscale -->|HTTP 127.0.0.1:8080| caddy["caddy (shared netns)"]
     caddy -->|HTTP :8080| httpapi["httpapi + httpauth"]
     httpapi -->|embed.FS| web["web/ (vanilla TS SPA)"]
     httpapi -->|read-only queries| store
@@ -121,17 +122,20 @@ flowchart LR
   `trusted_email`). Interactive Web UI chat and approvals remain planned in
   [`docs/vision.md`](vision.md).
 - **Hosting and isolation:** Runs on Linux via Docker Compose (~4 GB RAM baseline for the core
-  stack; [`deploy/docker-compose.yml`](../deploy/docker-compose.yml)) with isolated internal
-  networks (`database`, `mcp`, `sandbox`, and `web` shared solely between `nestor` and `caddy`), a
-  dedicated `mcp-egress` network for outbound-capable MCP proxies (`mcp-google-contacts`), `caddy`
-  on `caddy-ingress` publishing `${CADDY_BIND_IP:-127.0.0.1}:443:443` with zero Nestor secrets,
-  and the outbound-capable `default` network shared by `nestor`, `mail-indexer`, and `litellm`.
-  `nestor` runs with `mem_limit: 512m` and zero published ports; the five first-party Go services
-  (`nestor`, `mail-indexer`, `mcp-timezone`, `mcp-google-contacts`, `sandboxd`) run with
-  `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`; `caddy` runs with
-  `cap_drop: [ALL]` and `no-new-privileges:true`; `sandboxd` runs as `0:0` with
-  `/var/run/docker.sock` mounted, while third-party `postgres` and `litellm` images do not set
-  `read_only` or `cap_drop`. See [`docs/operations.md`](operations.md#mcp-server-isolation-check)
+  stack; [`deploy/docker-compose.yml`](../deploy/docker-compose.yml)) with zero published host ports
+  across every service, isolated internal networks (`database`, `mcp`, `sandbox`, and `web` shared
+  solely between `nestor` and `tailscale`), a dedicated `mcp-egress` network for outbound-capable
+  MCP proxies (`mcp-google-contacts`), an isolated `tailscale` sidecar on `tailscale-egress` +
+  `web` (`TS_USERSPACE=true`, `AllowFunnel: false` in
+  [`deploy/tailscale/serve.json`](../deploy/tailscale/serve.json), zero Nestor secrets), `caddy`
+  running inside `network_mode: service:tailscale` (`127.0.0.1:8080` forwarding to `nestor:8080`
+  with zero env vars, ports, or host socket mounts), and the outbound-capable `default` network
+  shared by `nestor`, `mail-indexer`, and `litellm`. `nestor` runs with `mem_limit: 512m`; the five
+  first-party Go services (`nestor`, `mail-indexer`, `mcp-timezone`, `mcp-google-contacts`,
+  `sandboxd`) run with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`;
+  `tailscale` and `caddy` run with `cap_drop: [ALL]` and `no-new-privileges:true`; `sandboxd` runs
+  as `0:0` with `/var/run/docker.sock` mounted, while third-party `postgres` and `litellm` images do
+  not set `read_only` or `cap_drop`. See [`docs/operations.md`](operations.md#mcp-server-isolation-check)
   for isolation checks.
 
 ## Configuration tiers

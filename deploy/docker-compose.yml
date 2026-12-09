@@ -1,6 +1,6 @@
 # Each service receives only the variables it needs, so a compromised LiteLLM never sees the bot
-# token and Nestor never sees a provider key. Nestor itself publishes zero ports; Caddy alone
-# terminates TLS on CADDY_BIND_IP:443 and forwards over the internal web network.
+# token and Nestor never sees a provider key. Zero services publish host ports; the Tailscale
+# sidecar terminates *.ts.net TLS via Serve and forwards through Caddy to nestor:8080 on web.
 name: nestor
 
 services:
@@ -66,24 +66,43 @@ services:
       - no-new-privileges:true
     mem_limit: 512m
 
-  # Isolated TLS reverse proxy terminating *.ts.net certificates via tailscaled.sock.
-  # Receives zero Nestor, database, LLM, Telegram, or encryption secrets.
+  # Dedicated userspace Tailscale sidecar terminating *.ts.net TLS via Serve (AllowFunnel: false).
+  # Publishes zero host ports and receives zero Nestor, DB, LLM, Telegram, or encryption secrets.
+  tailscale:
+    image: tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+    restart: unless-stopped
+    hostname: ${TAILSCALE_HOSTNAME:-nestor}
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - ./tailscale:/config:ro
+      - tailscale-state:/var/lib/tailscale
+    networks:
+      - tailscale-egress
+      - web
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+
+  # Loopback HTTP reverse proxy inside the tailscale sidecar namespace forwarding to nestor:8080.
+  # Receives zero environment variables, zero host ports, and zero host socket mounts.
   caddy:
     image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
     restart: unless-stopped
-    environment:
-      CADDY_DOMAIN: ${CADDY_DOMAIN:-localhost}
-      TAILSCALE_SOCKET: /var/run/tailscale/tailscaled.sock
-    ports:
-      - "${CADDY_BIND_IP:-127.0.0.1}:443:443"
+    depends_on:
+      tailscale:
+        condition: service_started
+    network_mode: "service:tailscale"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ${TAILSCALE_SOCKET_PATH:-/var/run/tailscale/tailscaled.sock}:/var/run/tailscale/tailscaled.sock
       - caddy-data:/data
       - caddy-config:/config
-    networks:
-      - caddy-ingress
-      - web
     cap_drop:
       - ALL
     security_opt:
@@ -255,13 +274,14 @@ networks:
   # No route out, and only Nestor, mail-indexer, and sandboxd are attached.
   sandbox:
     internal: true
-  # Internal HTTP network shared exclusively between caddy and nestor.
+  # Internal HTTP network shared exclusively between the tailscale/caddy netns and nestor.
   web:
     internal: true
-  # Dedicated ingress network publishing Caddy's TLS port on CADDY_BIND_IP.
-  caddy-ingress: {}
+  # Dedicated outbound network for the Tailscale sidecar (WireGuard, DERP, and control plane).
+  tailscale-egress: {}
 
 volumes:
   postgres-data:
+  tailscale-state:
   caddy-data:
   caddy-config:

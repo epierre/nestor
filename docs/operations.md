@@ -178,14 +178,16 @@ no route out, and joined by neither Postgres nor LiteLLM), while egress-capable 
 with `nestor` (outbound HTTPS to upstream APIs, read-only rootfs, user `65532:65532`,
 `cap_drop: [ALL]`, zero secret env vars; see [`deploy/docker-compose.yml`](../deploy/docker-compose.yml)).
 `go test ./deploy/` ([`deploy/compose_test.go`](../deploy/compose_test.go)) verifies `mcp`, `mcp-egress`,
-`caddy` / `web` internal network isolation (`TestMCPServersIsolated`, `TestMCPEgressServersIsolated`,
-`TestCaddyAndWebNetworkIsolated`, `TestNestorHTTPConfigScopedAndZeroPublishedPorts`,
-`TestComposeConfigValid`), as well as `sandboxd`, `mail-indexer`, secret scoping, LiteLLM
-`web-search`, system prompt, and briefings isolation. If `caddy` fails TLS handshakes or certificate
-fetches, inspect `docker compose -f deploy/docker-compose.yml logs caddy` and verify `CADDY_DOMAIN`
-matches `<node>.<tailnet>.ts.net`, HTTPS Certificates are enabled in Tailscale DNS, and
-`TS_PERMIT_CERT_UID` permits access to `/var/run/tailscale/tailscaled.sock`. To check the offline `mcp` network on a running stack, start a throwaway container on
-that network (the server images have no shell):
+`tailscale` / `caddy` / `web` internal network isolation (`TestMCPServersIsolated`,
+`TestMCPEgressServersIsolated`, `TestTailscaleSidecarAndCaddyIsolated`,
+`TestNestorHTTPConfigScopedAndZeroPublishedPorts`, `TestComposeConfigValid`), as well as `sandboxd`,
+`mail-indexer`, secret scoping, LiteLLM `web-search`, system prompt, and briefings isolation. If the
+Web UI is unreachable over Tailscale or TLS handshakes fail, inspect
+`docker compose -f deploy/docker-compose.yml logs tailscale` and
+`docker compose -f deploy/docker-compose.yml logs caddy` to verify node enrollment (`TS_AUTHKEY` or
+the interactive login URL in `tailscale` logs) and that MagicDNS and HTTPS Certificates are enabled
+in Tailscale DNS. To check the offline `mcp` network on a running stack, start a throwaway
+container on that network (the server images have no shell):
 
 ```sh
 docker run --rm --network nestor_mcp busybox:1.36 sh -c '

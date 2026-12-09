@@ -40,8 +40,8 @@ context: |
     `mcp-timezone`, `mcp-google-contacts`, `sandboxd`), packages under `internal/`.
   - Frontend / UI: Zero-runtime-dependency vanilla TypeScript SPA under `web/` (`tsc --noEmit`,
     `vitest` + `jsdom`, `esbuild` bundle embedded via `web/embed.go`), served over `/api/...`
-    JSON REST endpoints behind an isolated `caddy` + Tailscale TLS proxy (`deploy/Caddyfile`).
-    Rendered text uses DOM `textContent` only (zero `innerHTML`).
+    JSON REST endpoints behind an isolated Tailscale sidecar (`deploy/tailscale/serve.json`) + Caddy
+    reverse proxy (`deploy/Caddyfile`). Rendered text uses DOM `textContent` only (zero `innerHTML`).
   - Deployment target: Self-hosted Linux via Docker Compose, targeting a modest home-server or
     small VPS footprint (~4 GB RAM baseline for the core stack).
   - Models: Cloud providers reached through an OpenAI-compatible LiteLLM proxy container

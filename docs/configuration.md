@@ -68,9 +68,9 @@ paths and URLs), read and validated by [`internal/config/config.go`](../internal
 | `HTTP_SESSION_TTL` | No | Lifetime of HTTP browser sessions (positive duration, default `168h`) |
 | `HTTP_INSECURE_COOKIE` | No | Allow non-`Secure` `nestor_session` cookies strictly when `HTTP_LISTEN_ADDR` binds loopback (`127.0.0.1`, `::1`, `localhost`). Default `false`; fatal startup error on non-loopback addresses |
 | `HTTP_TRUST_PROXY_HEADERS` | No | Trust rightmost `X-Forwarded-For` IP from Caddy for login rate limiting. Default `false` (`true` in Compose) |
-| `CADDY_DOMAIN` | Yes (Compose HTTPS) | Tailscale MagicDNS hostname (`<node>.<tailnet>.ts.net`) served by `caddy` (`localhost` default in `.env.example` for validation) |
-| `CADDY_BIND_IP` | No | Host IP for Caddy port `443` binding. Default `127.0.0.1`; set to your host's `100.x.y.z` Tailscale IP in production (never `0.0.0.0`) |
-| `TAILSCALE_SOCKET_PATH` | No | Host path to `tailscaled.sock` mounted into `caddy`. Default `/var/run/tailscale/tailscaled.sock` |
+| `TAILSCALE_HOSTNAME` | No | Tailscale MagicDNS node name for the Compose sidecar (`hostname`). Default `nestor` (served at `https://<hostname>.<tailnet>.ts.net`) |
+| `TS_AUTHKEY` | No | Optional Tailscale pre-auth key or OAuth client secret for headless sidecar enrollment. If empty, `containerboot` prints an interactive login URL in `docker compose logs tailscale` |
+| `TS_EXTRA_ARGS` | No | Optional extra flags passed to `tailscale up` (e.g. `--advertise-tags=tag:nestor` when pairing with an OAuth client secret) |
 
 ## Web UI authentication and Tailscale TLS
 
@@ -92,12 +92,16 @@ docker compose -f deploy/docker-compose.yml exec nestor /nestor auth revoke-sess
 docker compose -f deploy/docker-compose.yml exec nestor /nestor auth disable 1
 ```
 
-In Compose, [`deploy/Caddyfile`](../deploy/Caddyfile) terminates TLS for `https://{$CADDY_DOMAIN}`
-using `get_certificate tailscale` over `/var/run/tailscale/tailscaled.sock`. Enable HTTPS
-Certificates in your Tailscale admin console (`DNS` settings) and ensure `tailscaled` permits the
-`caddy` container user to request certificates (e.g., `TS_PERMIT_CERT_UID` configured on the host
-if required by your Tailscale setup). For local development without Tailscale, run `nestor` directly
-with `HTTP_LISTEN_ADDR=127.0.0.1:8080` and `HTTP_INSECURE_COOKIE=true`.
+In Compose, a dedicated userspace `tailscale` sidecar (`TS_USERSPACE=true`, zero host ports or host
+socket mounts) terminates `*.ts.net` TLS via [`deploy/tailscale/serve.json`](../deploy/tailscale/serve.json)
+(`AllowFunnel: false`) and proxies to [`deploy/Caddyfile`](../deploy/Caddyfile) running inside
+`network_mode: service:tailscale` (`bind 127.0.0.1` on `:8080`), which forwards over the
+`internal: true` `web` network to `nestor:8080` while preserving client IPs for rate limiting.
+Enable **MagicDNS** and **HTTPS Certificates** in your Tailscale admin console (`DNS` settings),
+then either set `TS_AUTHKEY` (plus `TS_EXTRA_ARGS` if using tagged OAuth secrets) in `deploy/.env`
+or approve the interactive URL printed by `docker compose -f deploy/docker-compose.yml logs tailscale`.
+For local development without Tailscale, run `nestor` directly with `HTTP_LISTEN_ADDR=127.0.0.1:8080`
+and `HTTP_INSECURE_COOKIE=true`.
 
 ## Models
 

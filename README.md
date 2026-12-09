@@ -12,8 +12,8 @@ It is named after the wise counsellor of Greek myth.
   to your assistant address (`nestor@`) for threaded email replies (with approvals and reminders
   routed to Telegram), and browse your historical `telegram` and `email` conversations in a
   first-party read-only Web UI (`web/`, served via [`internal/httpapi`](internal/httpapi/server.go)
-  behind Caddy + Tailscale HTTPS). Interactive Web UI chat, approvals, and self-service settings
-  are next on the [roadmap](docs/vision.md#roadmap).
+  behind a Tailscale sidecar + Caddy HTTPS). Interactive Web UI chat, approvals, and self-service
+  settings are next on the [roadmap](docs/vision.md#roadmap).
 - **Tasks and reminders:** Add, list, and complete tasks, schedule reminders (30-second delivery
   scheduler), and require explicit approval before deletions or cancellations.
 - **Calendar and Google Workspace:** Inspect calendars, Contacts, Docs, Drive, and Universal
@@ -73,9 +73,9 @@ grep '^MAIL_INDEXER_POSTGRES_PASSWORD=' deploy/.env | cut -d= -f2- | \
   docker compose -f deploy/docker-compose.yml exec -T nestor /nestor db provision-mail-indexer
 docker compose -f deploy/docker-compose.yml restart mail-indexer
 
-# Optional: enable the read-only Web UI over Tailscale HTTPS (set CADDY_DOMAIN=<node>.<tailnet>.ts.net
-# and CADDY_BIND_IP=<tailscale-ip> in deploy/.env, enable HTTPS Certificates in Tailscale DNS, and
-# allow Caddy to fetch certs from tailscaled.sock via TS_PERMIT_CERT_UID if running non-root).
+# Optional: enable the read-only Web UI over Tailscale HTTPS (enable MagicDNS and HTTPS
+# Certificates in Tailscale DNS, set TAILSCALE_HOSTNAME and optional TS_AUTHKEY / TS_EXTRA_ARGS
+# in deploy/.env—or complete interactive login via `docker compose logs tailscale`—then add logins):
 docker compose -f deploy/docker-compose.yml exec nestor /nestor auth list
 printf 'your-strong-passphrase\n' | \
   docker compose -f deploy/docker-compose.yml exec -T nestor /nestor auth set-password 1 yourlogin
