@@ -6,7 +6,7 @@ Delivers per-user scheduled Morning Plan and Afternoon Email Digest briefings di
 ## Requirements
 
 ### Requirement: Reviewed briefing prompt files
-When `BRIEFINGS_DIR` is set, the assistant daemon SHALL load `morning.md` and `afternoon.md` at startup, validate each as a regular non-empty UTF-8 file without NUL bytes and at most 4096 bytes, log `path`, `bytes`, and `sha256` without prompt text, and MUST fail fast on invalid files. Administrative CLI subcommands (`credentials`, `db`, `mcp`, `skills`) SHALL NOT require `BRIEFINGS_DIR`.
+When `BRIEFINGS_DIR` is set, the assistant daemon SHALL load `morning.md` and `afternoon.md` at startup, validate each as a regular non-empty UTF-8 file without NUL bytes and at most 4096 bytes, log `path`, `bytes`, and `sha256` without prompt text, and MUST fail fast on invalid files. Administrative CLI subcommands (`auth`, `credentials`, `db`, `mcp`, `skills`) SHALL NOT require `BRIEFINGS_DIR`.
 
 #### Scenario: Valid briefing prompts loaded at daemon startup
 - **WHEN** the assistant daemon starts with `BRIEFINGS_DIR` pointing to a read-only directory containing valid `morning.md` and `afternoon.md` files
@@ -17,7 +17,7 @@ When `BRIEFINGS_DIR` is set, the assistant daemon SHALL load `morning.md` and `a
 - **THEN** the daemon exits with a non-zero status naming the offending prompt file before serving any message
 
 #### Scenario: Administrative CLI subcommands run without BRIEFINGS_DIR
-- **WHEN** `nestor credentials`, `nestor db`, `nestor mcp`, or `nestor skills` runs with `BRIEFINGS_DIR` unset
+- **WHEN** `nestor auth`, `nestor credentials`, `nestor db`, `nestor mcp`, or `nestor skills` runs with `BRIEFINGS_DIR` unset
 - **THEN** configuration loading succeeds without reading any briefing prompt files
 
 ### Requirement: User-scoped briefing persistence and least-privilege isolation
