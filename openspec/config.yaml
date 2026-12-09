@@ -38,9 +38,10 @@ context: |
     CLI are `nestor`. No third-party character artwork or logos are used in the repo or UI.
   - Backend: Go (latest stable), one Go module, binaries under `cmd/` (`nestor`, `mail-indexer`,
     `mcp-timezone`, `mcp-google-contacts`, `sandboxd`), packages under `internal/`.
-  - Frontend / UI: Stack left open for a dedicated UI design proposal. Any proposal introducing
-    a frontend must specify its build, lint, test, authentication, and serving/packaging model
-    in `design.md`.
+  - Frontend / UI: Zero-runtime-dependency vanilla TypeScript SPA under `web/` (`tsc --noEmit`,
+    `vitest` + `jsdom`, `esbuild` bundle embedded via `web/embed.go`), served over `/api/...`
+    JSON REST endpoints behind an isolated Tailscale sidecar (`deploy/tailscale/serve.json`) + Caddy
+    reverse proxy (`deploy/Caddyfile`). Rendered text uses DOM `textContent` only (zero `innerHTML`).
   - Deployment target: Self-hosted Linux via Docker Compose, targeting a modest home-server or
     small VPS footprint (~4 GB RAM baseline for the core stack).
   - Models: Cloud providers reached through an OpenAI-compatible LiteLLM proxy container
@@ -90,8 +91,9 @@ context: |
     with `%w`.
   - Tests: `go test ./...` must pass; table-driven tests; integration tests against a
     Postgres container behind the `integration` build tag.
-  - Frontend conventions and test/lint commands will be added here alongside the UI proposal and
-    enforced in CI.
+  - Frontend conventions and CI gates: `web/` uses strict TypeScript (`npm --prefix web run check`
+    verifying `tsc --noEmit` and forbidding `innerHTML`/`outerHTML`/`insertAdjacentHTML`), `vitest`
+    with `jsdom` (`npm --prefix web test`), and `esbuild` (`npm --prefix web run build`).
   - LLM behaviour is tested with recorded/fake model responses in unit tests, and with
     eval scenarios (`evals/`) run against real models on demand.
 

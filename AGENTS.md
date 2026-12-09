@@ -160,8 +160,11 @@ instead of defaulting everything to environment variables or static YAML files:
   `FakeChannel`, `FakeModel`, and `FakeStore` in `internal/testutil` (tests wire a real
   `tools.NewRegistry()`).
 - Table-driven tests. Integration tests seed **two users** and assert neither sees the other's data.
-- Frontend conventions, lint rules, and test commands will be added here alongside the first-party
-  UI design proposal.
+- Frontend (`web/`): zero-runtime-dependency vanilla TypeScript (`ES2022` + DOM types) bundled with
+  `esbuild` and embedded via `web.DistFS()` (`embed.FS` with a tracked `web/dist/index.html` stub so
+  `go test ./...` passes without Node). Render all dynamic text strictly via DOM `textContent` /
+  `createTextNode`; `innerHTML`, `outerHTML`, `insertAdjacentHTML`, and `document.write` are forbidden
+  and checked by `npm --prefix web run check` and `web/src/app.test.ts`.
 
 ## Commands
 
@@ -170,6 +173,10 @@ gofmt -l . && go vet ./...                  # must be clean
 go test ./...                               # unit tests, must be green before closing a task
 go test -tags integration ./...             # needs Docker, or TEST_DATABASE_URL set to a Postgres server
 go test -tags eval ./evals/...              # real models via LiteLLM; costs money; only when asked
+npm --prefix web ci                         # install frontend build/test tooling from web/package-lock.json
+npm --prefix web run check                  # tsc --noEmit + forbidden innerHTML sink check
+npm --prefix web test                       # Vitest + jsdom SPA unit tests
+npm --prefix web run build                  # esbuild bundle + copy HTML/CSS into web/dist/
 openspec validate --all --strict            # before every commit that touches openspec/
 openspec show <change> --type change --diff # review a change's deltas against current specs
 docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml config   # compose file is valid

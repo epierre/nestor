@@ -8,10 +8,12 @@ It is named after the wise counsellor of Greek myth.
 
 ## What it does today
 
-- **Messaging channels:** Chat via Telegram with replies in seconds, or email/forward items to
-  your assistant address (`nestor@`) for threaded email replies (with approvals and reminders
-  routed to Telegram). A first-party interactive UI and richer runtime configuration are next on
-  the [roadmap](docs/vision.md#roadmap).
+- **Messaging channels and Web UI:** Chat via Telegram with replies in seconds, email/forward items
+  to your assistant address (`nestor@`) for threaded email replies (with approvals and reminders
+  routed to Telegram), and browse your historical `telegram` and `email` conversations in a
+  first-party read-only Web UI (`web/`, served via [`internal/httpapi`](internal/httpapi/server.go)
+  behind a Tailscale sidecar + Caddy HTTPS). Interactive Web UI chat, approvals, and self-service
+  settings are next on the [roadmap](docs/vision.md#roadmap).
 - **Tasks and reminders:** Add, list, and complete tasks, schedule reminders (30-second delivery
   scheduler), and require explicit approval before deletions or cancellations.
 - **Calendar and Google Workspace:** Inspect calendars, Contacts, Docs, Drive, and Universal
@@ -70,7 +72,17 @@ docker compose -f deploy/docker-compose.yml up -d --build
 grep '^MAIL_INDEXER_POSTGRES_PASSWORD=' deploy/.env | cut -d= -f2- | \
   docker compose -f deploy/docker-compose.yml exec -T nestor /nestor db provision-mail-indexer
 docker compose -f deploy/docker-compose.yml restart mail-indexer
+
+# Optional: enable the read-only Web UI over Tailscale HTTPS (enable MagicDNS and HTTPS
+# Certificates in Tailscale DNS, set TAILSCALE_HOSTNAME and optional TS_AUTHKEY / TS_EXTRA_ARGS
+# in deploy/.env—or complete interactive login via `docker compose logs tailscale`—then add logins):
+docker compose -f deploy/docker-compose.yml exec nestor /nestor auth list
+printf 'your-strong-passphrase\n' | \
+  docker compose -f deploy/docker-compose.yml exec -T nestor /nestor auth set-password 1 yourlogin
 ```
+
+For local non-TLS loopback development outside Compose, start `nestor` with `HTTP_LISTEN_ADDR=127.0.0.1:8080`
+and `HTTP_INSECURE_COOKIE=true` (`HTTP_INSECURE_COOKIE=true` is rejected on non-loopback addresses).
 
 See [Operations](docs/operations.md) for using Nestor, audit queries, JSON logs, smoke tests, and
 container isolation checks.

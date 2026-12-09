@@ -36,7 +36,7 @@ paths and URLs), read and validated by [`internal/config/config.go`](../internal
 | `LITELLM_MASTER_KEY` | Yes | Key Nestor uses to reach the LiteLLM proxy. Must start with `sk-` |
 | `GEMINI_API_KEY` | Yes | Provider key for the `cheap`, `strong`, and `web-search` aliases in `deploy/litellm.yaml`. Stays inside the LiteLLM container |
 | `ANTHROPIC_API_KEY` | No | Optional provider key if an Anthropic model is enabled in `deploy/litellm.yaml`. Stays inside the LiteLLM container |
-| `SYSTEM_PROMPT_FILE` | Yes (bot daemon) | Path to the reviewed UTF-8 system prompt file (`<= 4096` bytes). Set by `docker-compose.yml`, which mounts [`config/system_prompt.md`](../config/system_prompt.md) read-only. CLI subcommands (`credentials`, `db`, `mcp`, `skills`) do not require it |
+| `SYSTEM_PROMPT_FILE` | Yes (bot daemon) | Path to the reviewed UTF-8 system prompt file (`<= 4096` bytes). Set by `docker-compose.yml`, which mounts [`config/system_prompt.md`](../config/system_prompt.md) read-only. CLI subcommands (`auth`, `credentials`, `db`, `mcp`, `skills`) do not require it |
 | `CREDENTIALS_KEY` | Yes (`mail-indexer`, OAuth2/header MCP) | Base64 of 32 random bytes (`openssl rand -base64 32`) encrypting per-user mail, Google OAuth, and MCP credentials. Required by `mail-indexer` and fatal to `nestor` daemon startup whenever an enabled MCP server uses `header` or `oauth2` delivery (including Google servers when `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` are set); also needed for mail tools, mail intake, and `credentials set`/`google-auth`/`mail` CLI commands (`credentials mail-contacts` does not require it) |
 | `LLM_MODEL` | No | Model alias to use. Default `cheap` |
 | `WEB_SEARCH_MODEL` | No | Model alias used by the `web_search` tool. Default `web-search` |
@@ -60,10 +60,48 @@ paths and URLs), read and validated by [`internal/config/config.go`](../internal
 | `GOOGLE_MAPS_API_KEY` | No | Optional API key for the `google-maps` MCP server in `config/mcp.yaml`. Unset: only `google-maps` is disabled |
 | `GOOGLE_OAUTH_CLIENT_ID` | No | Optional Google OAuth 2.0 client ID for all five OAuth2 Google servers in `config/mcp.yaml` (first-party `google-contacts` plus `google-calendar`, `google-docs`, `google-drive`, `google-workspace-search`) and required by `nestor credentials google-auth` ([`cmd/nestor/google_auth.go`](../cmd/nestor/google_auth.go)). Unset: those five MCP servers are disabled at startup |
 | `GOOGLE_OAUTH_CLIENT_SECRET` | No | Optional Google OAuth 2.0 client secret paired with `GOOGLE_OAUTH_CLIENT_ID` (required by the same five OAuth2 Google MCP servers and `nestor credentials google-auth`) |
-| `BRIEFINGS_DIR` | No | Directory containing reviewed `morning.md` and `afternoon.md` prompts (mounted read-only at `/etc/nestor/briefings` on `nestor` in Compose). Unset: briefing scheduler disabled |
+| `BRIEFINGS_DIR` | No | Directory containing reviewed `morning.md` and `afternoon.md` prompts (mounted read-only at `/etc/nestor/briefings` on `nestor` in Compose). Unset: briefing scheduler disabled. CLI subcommands (`auth`, `credentials`, `db`, `mcp`, `skills`) never read it |
 | `BRIEFING_MODEL` | No | LiteLLM alias used for briefing synthesis (default: `LLM_MODEL` / `cheap`) |
 | `BRIEFING_SYNTHESIS_TIMEOUT` | No | Per-request timeout for briefing synthesis model calls (default `60s`) |
 | `BRIEFING_TICK_INTERVAL` | No | Scheduler tick interval for proactive briefings (default `30s`) |
+| `HTTP_LISTEN_ADDR` | No | TCP bind address for Nestor's HTTP REST API and embedded UI (e.g. `:8080` in Compose, `127.0.0.1:8080` locally). Empty disables the HTTP server |
+| `HTTP_SESSION_TTL` | No | Lifetime of HTTP browser sessions (positive duration, default `168h`) |
+| `HTTP_INSECURE_COOKIE` | No | Allow non-`Secure` `nestor_session` cookies strictly when `HTTP_LISTEN_ADDR` binds loopback (`127.0.0.1`, `::1`, `localhost`). Default `false`; fatal startup error on non-loopback addresses |
+| `HTTP_TRUST_PROXY_HEADERS` | No | Trust rightmost `X-Forwarded-For` IP from Caddy for login rate limiting. Default `false` (`true` in Compose) |
+| `TAILSCALE_HOSTNAME` | No | Tailscale MagicDNS node name for the Compose sidecar (`hostname`). Default `nestor` (served at `https://<hostname>.<tailnet>.ts.net`) |
+| `TS_AUTHKEY` | No | Optional Tailscale pre-auth key or OAuth client secret for headless sidecar enrollment. If empty, `containerboot` prints an interactive login URL in `docker compose logs tailscale` |
+| `TS_EXTRA_ARGS` | No | Optional extra flags passed to `tailscale up` (e.g. `--advertise-tags=tag:nestor` when pairing with an OAuth client secret) |
+
+## Web UI authentication and Tailscale TLS
+
+Web login accounts bind an existing internal user (`users.id`) to a lowercase login name
+(`^[a-z0-9._-]{3,64}$`) and a salted Argon2id password hash (`12`–`128` UTF-8 bytes without NUL or
+control characters) stored in `web_credentials`, managed solely via [`cmd/nestor/auth.go`](../cmd/nestor/auth.go)
+with `DATABASE_URL`:
+
+```sh
+# List users, web credential status, and active HTTP session counts
+docker compose -f deploy/docker-compose.yml exec nestor /nestor auth list
+
+# Set or rotate a user's web password via stdin (revokes existing HTTP sessions)
+printf 'correct-horse-battery\n' | \
+  docker compose -f deploy/docker-compose.yml exec -T nestor /nestor auth set-password 1 etienne
+
+# Revoke active HTTP sessions or disable web access for a user
+docker compose -f deploy/docker-compose.yml exec nestor /nestor auth revoke-sessions 1
+docker compose -f deploy/docker-compose.yml exec nestor /nestor auth disable 1
+```
+
+In Compose, a dedicated userspace `tailscale` sidecar (`TS_USERSPACE=true`, zero host ports or host
+socket mounts) terminates `*.ts.net` TLS via [`deploy/tailscale/serve.json`](../deploy/tailscale/serve.json)
+(`AllowFunnel: false`) and proxies to [`deploy/Caddyfile`](../deploy/Caddyfile) running inside
+`network_mode: service:tailscale` (`bind 127.0.0.1` on `:8080`), which forwards over the
+`internal: true` `web` network to `nestor:8080` while preserving client IPs for rate limiting.
+Enable **MagicDNS** and **HTTPS Certificates** in your Tailscale admin console (`DNS` settings),
+then either set `TS_AUTHKEY` (plus `TS_EXTRA_ARGS` if using tagged OAuth secrets) in `deploy/.env`
+or approve the interactive URL printed by `docker compose -f deploy/docker-compose.yml logs tailscale`.
+For local development without Tailscale, run `nestor` directly with `HTTP_LISTEN_ADDR=127.0.0.1:8080`
+and `HTTP_INSECURE_COOKIE=true`.
 
 ## Models
 

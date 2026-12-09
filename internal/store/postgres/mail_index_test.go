@@ -389,12 +389,23 @@ func TestMailIndexerRoleLeastPrivilege(t *testing.T) {
 		"user_credentials", "users", "user_identities", "mail_accounts", "mail_send_log",
 		"conversations", "messages", "pending_actions", "tool_calls", "tasks", "reminders", "people",
 		"briefing_schedules", "briefing_runs", "briefing_mail_cursors",
+		"web_credentials", "http_sessions",
 	}
 	for _, tbl := range deniedTables {
 		_, err := rolePool.Exec(ctx, fmt.Sprintf(`SELECT 1 FROM %s LIMIT 1`, tbl))
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
 			t.Errorf("SELECT from %s as indexer role got err=%v, want SQLSTATE 42501", tbl, err)
+		}
+	}
+	for _, stmt := range []string{
+		`INSERT INTO web_credentials (user_id, login_name, password_hash) VALUES (1, 'evil', '$argon2id$v=19$m=32768,t=2,p=1$c2FsdHNhbHRzYWx0$a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2U')`,
+		`DELETE FROM http_sessions`,
+	} {
+		_, err := rolePool.Exec(ctx, stmt)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Errorf("%q as indexer role got err=%v, want SQLSTATE 42501", stmt, err)
 		}
 	}
 }

@@ -340,6 +340,18 @@ func TestUnscopedCallReturnsError(t *testing.T) {
 				_, err := st.GetIndexedEmailsByUIDs(ctx, user, "primary", "INBOX", 1, []uint32{1})
 				return err
 			}},
+			{"ListConversations", func(ctx context.Context) error {
+				_, err := st.ListConversations(ctx, user, store.ConversationListFilter{})
+				return err
+			}},
+			{"GetConversationSummary", func(ctx context.Context) error {
+				_, err := st.GetConversationSummary(ctx, user, 1)
+				return err
+			}},
+			{"ListConversationMessages", func(ctx context.Context) error {
+				_, err := st.ListConversationMessages(ctx, user, 1, 0, 10)
+				return err
+			}},
 		}
 	}
 

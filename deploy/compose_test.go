@@ -1,7 +1,10 @@
 package deploy_test
 
 import (
+	"encoding/json"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -11,11 +14,16 @@ import (
 
 type compose struct {
 	Services map[string]struct {
+		Image       string            `yaml:"image"`
+		Hostname    string            `yaml:"hostname"`
 		Environment map[string]string `yaml:"environment"`
 		Networks    []string          `yaml:"networks"`
+		DependsOn   map[string]any    `yaml:"depends_on"`
 		ReadOnly    bool              `yaml:"read_only"`
 		User        string            `yaml:"user"`
 		CapDrop     []string          `yaml:"cap_drop"`
+		CapAdd      []string          `yaml:"cap_add"`
+		Devices     []string          `yaml:"devices"`
 		SecurityOpt []string          `yaml:"security_opt"`
 		Ports       []any             `yaml:"ports"`
 		Profiles    []string          `yaml:"profiles"`
@@ -26,6 +34,7 @@ type compose struct {
 	Networks map[string]struct {
 		Internal bool `yaml:"internal"`
 	} `yaml:"networks"`
+	Volumes map[string]any `yaml:"volumes"`
 }
 
 // TestMCPServersIsolated checks the isolation of MCP server containers: every service on the mcp
@@ -485,6 +494,307 @@ func TestBriefingsMountedReadOnlyOnNestorOnly(t *testing.T) {
 		for _, v := range s.Volumes {
 			if strings.Contains(v, "briefings") {
 				t.Errorf("service %q must not mount briefings (%q)", name, v)
+			}
+		}
+	}
+}
+
+func TestTailscaleSidecarAndCaddyIsolated(t *testing.T) {
+	raw, err := os.ReadFile("docker-compose.yml")
+	if err != nil {
+		t.Fatalf("read compose file: %v", err)
+	}
+	var c compose
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatalf("parse compose file: %v", err)
+	}
+
+	webNet, ok := c.Networks["web"]
+	if !ok || !webNet.Internal {
+		t.Fatal("network web missing or not internal: true")
+	}
+	tsEgressNet, ok := c.Networks["tailscale-egress"]
+	if !ok || tsEgressNet.Internal {
+		t.Fatal("network tailscale-egress missing or unexpectedly internal")
+	}
+	if _, exists := c.Networks["caddy-ingress"]; exists {
+		t.Error("network caddy-ingress must not exist in sidecar topology")
+	}
+
+	for name, s := range c.Services {
+		if len(s.Ports) != 0 {
+			t.Errorf("service %q must publish zero host ports, got %v", name, s.Ports)
+		}
+		for _, v := range s.Volumes {
+			if strings.Contains(v, "tailscaled.sock") {
+				t.Errorf("service %q must not mount tailscaled.sock (%q)", name, v)
+			}
+		}
+		if slices.Contains(s.Networks, "web") && name != "nestor" && name != "tailscale" {
+			t.Errorf("service %q must not be on internal web network", name)
+		}
+		if slices.Contains(s.Networks, "tailscale-egress") && name != "tailscale" {
+			t.Errorf("service %q must not be on tailscale-egress network", name)
+		}
+	}
+
+	ts, ok := c.Services["tailscale"]
+	if !ok {
+		t.Fatal("missing tailscale service")
+	}
+	if !strings.HasPrefix(ts.Image, "tailscale/tailscale:") || !strings.Contains(ts.Image, "@sha256:") {
+		t.Errorf("tailscale image %q must be pinned by @sha256 digest", ts.Image)
+	}
+	if ts.Hostname != "${TAILSCALE_HOSTNAME:-nestor}" {
+		t.Errorf("tailscale hostname = %q, want ${TAILSCALE_HOSTNAME:-nestor}", ts.Hostname)
+	}
+	if !slices.Equal(ts.Networks, []string{"tailscale-egress", "web"}) {
+		t.Errorf("tailscale networks = %v, want [tailscale-egress web]", ts.Networks)
+	}
+	if !slices.Contains(ts.CapDrop, "ALL") {
+		t.Error("tailscale: capabilities not dropped")
+	}
+	if len(ts.CapAdd) != 0 {
+		t.Errorf("tailscale cap_add = %v, want empty (userspace mode)", ts.CapAdd)
+	}
+	if len(ts.Devices) != 0 {
+		t.Errorf("tailscale devices = %v, want empty (userspace mode)", ts.Devices)
+	}
+	if !slices.Contains(ts.SecurityOpt, "no-new-privileges:true") {
+		t.Error("tailscale: no-new-privileges not set")
+	}
+	if ts.MemLimit != "128m" {
+		t.Errorf("tailscale mem_limit = %q, want 128m", ts.MemLimit)
+	}
+	if len(ts.Ports) != 0 {
+		t.Errorf("tailscale ports = %v, want none", ts.Ports)
+	}
+	wantTSEnv := map[string]string{
+		"TS_AUTHKEY":      "${TS_AUTHKEY:-}",
+		"TS_EXTRA_ARGS":   "${TS_EXTRA_ARGS:-}",
+		"TS_STATE_DIR":    "/var/lib/tailscale",
+		"TS_USERSPACE":    "true",
+		"TS_SERVE_CONFIG": "/config/serve.json",
+	}
+	if len(ts.Environment) != len(wantTSEnv) {
+		t.Errorf("tailscale environment = %v, want strictly %v (zero Nestor secrets)", ts.Environment, wantTSEnv)
+	}
+	for k, want := range wantTSEnv {
+		if ts.Environment[k] != want {
+			t.Errorf("tailscale env %s = %q, want %q", k, ts.Environment[k], want)
+		}
+	}
+	for _, wantVol := range []string{"./tailscale:/config:ro", "tailscale-state:/var/lib/tailscale"} {
+		if !slices.Contains(ts.Volumes, wantVol) {
+			t.Errorf("tailscale missing volume %q in %v", wantVol, ts.Volumes)
+		}
+	}
+	if _, ok := c.Volumes["tailscale-state"]; !ok {
+		t.Error("missing top-level volume tailscale-state")
+	}
+
+	serveRaw, err := os.ReadFile("tailscale/serve.json")
+	if err != nil {
+		t.Fatalf("read tailscale/serve.json: %v", err)
+	}
+	var serveCfg struct {
+		TCP map[string]struct {
+			HTTPS bool `json:"HTTPS"`
+		} `json:"TCP"`
+		Web map[string]struct {
+			Handlers map[string]struct {
+				Proxy string `json:"Proxy"`
+			} `json:"Handlers"`
+		} `json:"Web"`
+		AllowFunnel map[string]bool `json:"AllowFunnel"`
+	}
+	if err := json.Unmarshal(serveRaw, &serveCfg); err != nil {
+		t.Fatalf("parse tailscale/serve.json: %v", err)
+	}
+	if !serveCfg.TCP["443"].HTTPS {
+		t.Error("tailscale/serve.json TCP[\"443\"].HTTPS must be true")
+	}
+	const certHostKey = "${TS_CERT_DOMAIN}:443"
+	if got := serveCfg.Web[certHostKey].Handlers["/"].Proxy; got != "http://127.0.0.1:8080" {
+		t.Errorf("tailscale/serve.json Web[%q].Handlers[\"/\"].Proxy = %q, want http://127.0.0.1:8080", certHostKey, got)
+	}
+	if funnel, ok := serveCfg.AllowFunnel[certHostKey]; !ok || funnel {
+		t.Errorf("tailscale/serve.json AllowFunnel[%q] = %v (present=%v), want explicitly false", certHostKey, funnel, ok)
+	}
+
+	caddy, ok := c.Services["caddy"]
+	if !ok {
+		t.Fatal("missing caddy service")
+	}
+	if !strings.HasPrefix(caddy.Image, "caddy:") || !strings.Contains(caddy.Image, "@sha256:") {
+		t.Errorf("caddy image %q must be pinned by @sha256 digest", caddy.Image)
+	}
+	if caddy.NetworkMode != "service:tailscale" {
+		t.Errorf("caddy network_mode = %q, want service:tailscale", caddy.NetworkMode)
+	}
+	if len(caddy.Networks) != 0 {
+		t.Errorf("caddy networks = %v, want none when sharing tailscale netns", caddy.Networks)
+	}
+	if _, ok := caddy.DependsOn["tailscale"]; !ok {
+		t.Errorf("caddy depends_on = %v, want tailscale", caddy.DependsOn)
+	}
+	if len(caddy.Ports) != 0 {
+		t.Errorf("caddy ports = %v, want none", caddy.Ports)
+	}
+	if len(caddy.Environment) != 0 {
+		t.Errorf("caddy environment = %v, want zero env vars", caddy.Environment)
+	}
+	if !slices.Contains(caddy.CapDrop, "ALL") {
+		t.Error("caddy: capabilities not dropped")
+	}
+	if !slices.Contains(caddy.SecurityOpt, "no-new-privileges:true") {
+		t.Error("caddy: no-new-privileges not set")
+	}
+	if caddy.MemLimit != "128m" {
+		t.Errorf("caddy mem_limit = %q, want 128m", caddy.MemLimit)
+	}
+	for _, wantVol := range []string{"./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data", "caddy-config:/config"} {
+		if !slices.Contains(caddy.Volumes, wantVol) {
+			t.Errorf("caddy missing volume %q in %v", wantVol, caddy.Volumes)
+		}
+	}
+}
+
+func TestNestorHTTPConfigScopedAndZeroPublishedPorts(t *testing.T) {
+	raw, err := os.ReadFile("docker-compose.yml")
+	if err != nil {
+		t.Fatalf("read compose file: %v", err)
+	}
+	var c compose
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatalf("parse compose file: %v", err)
+	}
+
+	nestor, ok := c.Services["nestor"]
+	if !ok {
+		t.Fatal("missing nestor service")
+	}
+	if nestor.MemLimit != "512m" {
+		t.Errorf("nestor mem_limit = %q, want 512m", nestor.MemLimit)
+	}
+	if len(nestor.Ports) != 0 {
+		t.Errorf("nestor must publish zero ports, got %v", nestor.Ports)
+	}
+	if !slices.Contains(nestor.Networks, "web") {
+		t.Error("nestor is not attached to web network")
+	}
+	if got := nestor.Environment["HTTP_LISTEN_ADDR"]; got != "${HTTP_LISTEN_ADDR:-:8080}" {
+		t.Errorf("nestor HTTP_LISTEN_ADDR = %q, want ${HTTP_LISTEN_ADDR:-:8080}", got)
+	}
+	if got := nestor.Environment["HTTP_TRUST_PROXY_HEADERS"]; got != "true" {
+		t.Errorf("nestor HTTP_TRUST_PROXY_HEADERS = %q, want true", got)
+	}
+	if _, exists := nestor.Environment["HTTP_SESSION_TTL"]; !exists {
+		t.Error("nestor missing HTTP_SESSION_TTL")
+	}
+	if _, exists := nestor.Environment["HTTP_INSECURE_COOKIE"]; exists {
+		t.Error("nestor Compose service must not enable HTTP_INSECURE_COOKIE")
+	}
+
+	for name, s := range c.Services {
+		if name == "nestor" {
+			continue
+		}
+		for k := range s.Environment {
+			if strings.HasPrefix(k, "HTTP_") {
+				t.Errorf("service %q must not define %s", name, k)
+			}
+		}
+	}
+
+	caddyfile, err := os.ReadFile("Caddyfile")
+	if err != nil {
+		t.Fatalf("read Caddyfile: %v", err)
+	}
+	cf := string(caddyfile)
+	for _, want := range []string{
+		"admin off",
+		"auto_https off",
+		"trusted_proxies static 127.0.0.1/32 ::1/128",
+		"trusted_proxies_strict",
+		":8080 {",
+		"bind 127.0.0.1",
+		"encode zstd gzip",
+		"reverse_proxy nestor:8080",
+		"header_up X-Forwarded-For {client_ip}",
+	} {
+		if !strings.Contains(cf, want) {
+			t.Errorf("Caddyfile missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"get_certificate tailscale", "CADDY_DOMAIN"} {
+		if strings.Contains(cf, forbidden) {
+			t.Errorf("Caddyfile must not contain %q", forbidden)
+		}
+	}
+}
+
+func TestComposeConfigValid(t *testing.T) {
+	raw, err := os.ReadFile("docker-compose.yml")
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	var c compose
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatalf("parse docker-compose.yml: %v", err)
+	}
+
+	envRaw, err := os.ReadFile(".env.example")
+	if err != nil {
+		t.Fatalf("read .env.example: %v", err)
+	}
+	envVals := make(map[string]string)
+	for _, line := range strings.Split(string(envRaw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if ok {
+			envVals[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+
+	reqVarRe := regexp.MustCompile(`\$\{([A-Z0-9_]+):\?[^}]*\}`)
+	for _, match := range reqVarRe.FindAllStringSubmatch(string(raw), -1) {
+		name := match[1]
+		if envVals[name] == "" {
+			t.Errorf(".env.example missing non-empty required variable %s", name)
+		}
+	}
+
+	for name, s := range c.Services {
+		for dep := range s.DependsOn {
+			if _, ok := c.Services[dep]; !ok {
+				t.Errorf("service %s depends_on unknown service %s", name, dep)
+			}
+		}
+		for _, netName := range s.Networks {
+			if netName == "default" {
+				continue
+			}
+			if _, ok := c.Networks[netName]; !ok {
+				t.Errorf("service %s references undefined network %s", name, netName)
+			}
+		}
+		for _, vol := range s.Volumes {
+			src, _, ok := strings.Cut(vol, ":")
+			if !ok {
+				continue
+			}
+			if strings.HasPrefix(src, "./") || strings.HasPrefix(src, "../") {
+				if _, err := os.Stat(filepath.Clean(src)); err != nil {
+					t.Errorf("service %s bind-mount source %q missing: %v", name, src, err)
+				}
+			} else if !strings.HasPrefix(src, "/") && !strings.HasPrefix(src, "${") {
+				if _, ok := c.Volumes[src]; !ok {
+					t.Errorf("service %s references undefined named volume %s", name, src)
+				}
 			}
 		}
 	}

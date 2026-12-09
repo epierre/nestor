@@ -78,6 +78,20 @@ func (s *Store) SyncAllowlist(ctx context.Context, platform string, allowed []Al
 		if err != nil {
 			return fmt.Errorf("disable removed identities: %w", err)
 		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE users u SET disabled_at = now()
+			WHERE u.disabled_at IS NULL
+				AND NOT EXISTS (
+					SELECT 1 FROM user_identities i
+					WHERE i.user_id = u.id AND i.disabled_at IS NULL
+				)`); err != nil {
+			return fmt.Errorf("disable users without active identities: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM http_sessions
+			WHERE user_id IN (SELECT id FROM users WHERE disabled_at IS NOT NULL)`); err != nil {
+			return fmt.Errorf("revoke sessions for disabled users: %w", err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -99,7 +113,7 @@ func upsertIdentity(ctx context.Context, tx pgx.Tx, platform string, identity Al
 	if err != nil {
 		return fmt.Errorf("enable identity: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE users SET display_name = $1 WHERE id = $2`, identity.DisplayName, userID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE users SET display_name = $1, disabled_at = NULL WHERE id = $2`, identity.DisplayName, userID); err != nil {
 		return fmt.Errorf("rename user: %w", err)
 	}
 	return nil

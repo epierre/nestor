@@ -4,4 +4,9 @@
 !go.sum
 !cmd
 !internal
+!web
+web/node_modules
+web/dist/app.js
+web/dist/app.js.map
+web/dist/styles.css
 !deploy/skill-runner/entrypoint.sh

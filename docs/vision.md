@@ -32,9 +32,10 @@ These user stories describe Nestor's target product capabilities; see [Roadmap](
 shipped today versus planned in upcoming milestones.
 
 **Primary interface and channels**
-- As a user, I can interact with Nestor through a first-party interactive UI (planned: chat with
-  rich formatting, dedicated views for pending approvals, tasks, reminders, briefings, people notes,
-  and activity inspection) as well as messaging channels.
+- As a user, I can review past `telegram` and `email` conversations in the first-party read-only
+  Web UI (Slice 1 shipped; interactive chat with rich formatting, dedicated views for pending
+  approvals, tasks, reminders, briefings, people notes, and activity inspection are planned) as well
+  as messaging channels.
 - As a user, I can chat via Telegram and email (`nestor@` owner intake with threaded replies)
   using the same user-scoped context and safety boundaries. Telegram remains a supported and
   currently required interface until a dedicated OpenSpec change makes it optional.
@@ -190,15 +191,21 @@ archived OpenSpec changes in [`openspec/changes/archive/`](../openspec/changes/a
   [`add-people-notes`](../openspec/changes/archive/2026-11-30-add-people-notes/),
   [`add-persona-prompt`](../openspec/changes/archive/2026-11-28-add-persona-prompt/)).
 
+- **First-party HTTP API and read-only Web UI (Slice 1):** PostgreSQL-backed Argon2id password
+  credentials and SHA-256 session cookies (`internal/httpauth`, `nestor auth` CLI), user-scoped
+  read-only JSON REST endpoints (`internal/httpapi`) for `telegram` and `email` conversations and
+  transcripts, embedded zero-dependency vanilla TypeScript SPA (`web/`), and isolated `caddy` +
+  Tailscale `*.ts.net` TLS reverse proxy in Compose (implemented under
+  [`add-http-conversation-ui`](../openspec/changes/add-http-conversation-ui/), pending archive).
+
 ### Next milestones
 
 Each milestone is delivered through one or more OpenSpec changes:
 
-1. **First-party UI and HTTP API:** Authenticated Web/app interface alongside Telegram and email,
-   with channel-agnostic approval routing, rich chat, task/reminder/briefing/people management,
-   and audit/spend visibility. Frontend stack and packaging are left open for a dedicated UI
-   design proposal. Telegram remains supported and mandatory until a dedicated spec makes it
-   optional.
+1. **First-party interactive Web UI (Slices 2+):** Extend the Slice 1 HTTP API and vanilla
+   TypeScript UI from read-only conversation viewing to channel-agnostic interactive chat, inline
+   pending approvals, and dedicated task/reminder/briefing/people/audit views. Telegram remains
+   supported and mandatory until a dedicated spec makes it optional.
 2. **Runtime configurability and admin controls:** Implement the 3-tier configuration model,
    moving routine user settings (persona/tone preferences separate from core safety prompt rules,
    briefings, mail/OAuth connections, trusted contacts) and audited admin management out of static
@@ -232,8 +239,9 @@ Each milestone is delivered through one or more OpenSpec changes:
 
 ## Open questions
 
-- Frontend technology stack, serving/packaging model, and authentication mechanism (local accounts,
-  OIDC, or reverse-proxy auth) for the first-party UI.
+- Whether future UI slices continue with vanilla TypeScript embedded in `cmd/nestor` or split
+  into a separate frontend container / framework behind Caddy, and whether OIDC joins local
+  PostgreSQL Argon2id credentials.
 - Per-capability boundary between git-reviewed YAML policy files and admin-UI-managed policy for
   MCP server allowlists, tool risk overrides, and skill approvals.
 - Monthly model budget defaults and enforcement behavior (soft alert vs. hard cap).

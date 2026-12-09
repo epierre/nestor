@@ -29,7 +29,7 @@ const (
 )
 
 var appTables = []string{
-	"briefing_mail_cursors", "briefing_runs", "briefing_schedules", "conversations", "email_attachments", "email_inbox_events", "email_messages", "email_sync_state", "mail_accounts", "mail_indexer_accounts", "mail_indexer_active_users", "mail_indexer_imap_credentials", "mail_send_log", "mcp_tool_pins", "messages", "model_calls", "pending_actions", "people", "person_notes", "person_tags", "reminders", "schema_migrations", "tasks", "tool_calls", "trusted_contact_send_log", "trusted_email_contacts", "user_credentials", "user_identities", "users",
+	"briefing_mail_cursors", "briefing_runs", "briefing_schedules", "conversations", "email_attachments", "email_inbox_events", "email_messages", "email_sync_state", "http_sessions", "mail_accounts", "mail_indexer_accounts", "mail_indexer_active_users", "mail_indexer_imap_credentials", "mail_send_log", "mcp_tool_pins", "messages", "model_calls", "pending_actions", "people", "person_notes", "person_tags", "reminders", "schema_migrations", "tasks", "tool_calls", "trusted_contact_send_log", "trusted_email_contacts", "user_credentials", "user_identities", "users", "web_credentials",
 }
 
 func tables(t *testing.T, pool *pgxpool.Pool) []string {
@@ -1377,5 +1377,137 @@ func TestExternalIdentity(t *testing.T) {
 	syncAllowlist(t, st, "telegram", AllowedIdentity{ExternalID: "200", DisplayName: "Ben"})
 	if _, err := st.ExternalIdentity(ctxA, a, "telegram"); !errors.Is(err, store.ErrIdentityNotFound) {
 		t.Errorf("disabled identity: err = %v, want ErrIdentityNotFound", err)
+	}
+}
+
+func TestMigration0018UpDown(t *testing.T) {
+	ctx := context.Background()
+	pool := migrated(t)
+
+	// Verify expected partial and FK indexes exist.
+	for _, idx := range []string{
+		"http_sessions_user_id_idx",
+		"http_sessions_expires_at_idx",
+		"conversations_owner_user_id_idx",
+		"email_messages_user_msg_id_idx",
+		"email_messages_user_in_reply_to_idx",
+	} {
+		var exists bool
+		if err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = $1
+			)`, idx).Scan(&exists); err != nil {
+			t.Fatalf("check index %s: %v", idx, err)
+		}
+		if !exists {
+			t.Errorf("expected index %s to exist after migration 0018", idx)
+		}
+	}
+
+	ana, _ := twoUsers(t, pool)
+	// CHECK constraints reject invalid login_name, short password_hash, and wrong token_hash length.
+	_, err := pool.Exec(ctx, `INSERT INTO web_credentials (user_id, login_name, password_hash) VALUES ($1, 'Bad Login!', $2)`,
+		ana, "$argon2id$v=19$m=32768,t=2,p=1$c2FsdHNhbHRzYWx0$a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2U")
+	assertCode(t, err, checkViolation)
+
+	_, err = pool.Exec(ctx, `INSERT INTO web_credentials (user_id, login_name, password_hash) VALUES ($1, 'ana', 'short')`, ana)
+	assertCode(t, err, checkViolation)
+
+	_, err = pool.Exec(ctx, `INSERT INTO http_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + interval '1 hour')`,
+		[]byte("too-short"), ana)
+	assertCode(t, err, checkViolation)
+
+	if err := MigrateDown(ctx, pool); err != nil {
+		t.Fatalf("MigrateDown: %v", err)
+	}
+	if got, want := tables(t, pool), []string{"schema_migrations"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("after down: tables %v, want %v", got, want)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate after down: %v", err)
+	}
+	if got := tables(t, pool); !reflect.DeepEqual(got, appTables) {
+		t.Errorf("after re-up: tables %v, want %v", got, appTables)
+	}
+}
+
+func TestSyncAllowlistDisablesUserAndRevokesHTTPSessions(t *testing.T) {
+	ctx := context.Background()
+	pool := migrated(t)
+	st := New(pool)
+	syncAllowlist(t, st, "telegram", ana, ben)
+
+	ids := identities(t, pool, "telegram")
+	anaID := ids["100"].UserID
+	benID := ids["200"].UserID
+
+	// Seed a conversation/message for Ben to confirm data is kept.
+	conv := openConversation(t, pool, benID)
+	if _, err := pool.Exec(ctx, `INSERT INTO messages (user_id, conversation_id, role, content) VALUES ($1, $2, 'user', 'keep me')`,
+		benID, conv); err != nil {
+		t.Fatalf("insert message: %v", err)
+	}
+	// Seed active HTTP sessions for both Ana and Ben.
+	hashA := make([]byte, 32)
+	hashA[0] = 1
+	hashB := make([]byte, 32)
+	hashB[0] = 2
+	if _, err := pool.Exec(ctx, `INSERT INTO http_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + interval '1 day'), ($3, $4, now() + interval '1 day')`,
+		hashA, anaID, hashB, benID); err != nil {
+		t.Fatalf("insert http_sessions: %v", err)
+	}
+
+	// Remove Ben from allowlist.
+	syncAllowlist(t, st, "telegram", ana)
+
+	var anaDisabledAt, benDisabledAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT disabled_at FROM users WHERE id = $1`, anaID).Scan(&anaDisabledAt); err != nil {
+		t.Fatalf("query ana disabled_at: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT disabled_at FROM users WHERE id = $1`, benID).Scan(&benDisabledAt); err != nil {
+		t.Fatalf("query ben disabled_at: %v", err)
+	}
+	if anaDisabledAt != nil {
+		t.Errorf("Ana users.disabled_at = %v, want nil", anaDisabledAt)
+	}
+	if benDisabledAt == nil {
+		t.Fatal("Ben users.disabled_at = nil, want non-nil")
+	}
+
+	if n := count(t, pool, `SELECT count(*) FROM http_sessions WHERE user_id = $1`, benID); n != 0 {
+		t.Errorf("Ben has %d http_sessions remaining, want 0", n)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM http_sessions WHERE user_id = $1`, anaID); n != 1 {
+		t.Errorf("Ana has %d http_sessions, want 1", n)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM messages WHERE user_id = $1`, benID); n != 1 {
+		t.Errorf("Ben has %d messages, want 1 (kept)", n)
+	}
+}
+
+func TestSyncAllowlistReenablesUser(t *testing.T) {
+	ctx := context.Background()
+	pool := migrated(t)
+	st := New(pool)
+	syncAllowlist(t, st, "telegram", ana, ben)
+	benID := identities(t, pool, "telegram")["200"].UserID
+
+	// Disable Ben, then re-add Ben.
+	syncAllowlist(t, st, "telegram", ana)
+	syncAllowlist(t, st, "telegram", ana, AllowedIdentity{ExternalID: "200", DisplayName: "Ben Updated"})
+
+	var userDisabledAt *time.Time
+	var displayName string
+	if err := pool.QueryRow(ctx, `SELECT display_name, disabled_at FROM users WHERE id = $1`, benID).Scan(&displayName, &userDisabledAt); err != nil {
+		t.Fatalf("query ben: %v", err)
+	}
+	if userDisabledAt != nil {
+		t.Errorf("Ben users.disabled_at = %v, want nil after re-allowlist", userDisabledAt)
+	}
+	if displayName != "Ben Updated" {
+		t.Errorf("Ben display_name = %q, want %q", displayName, "Ben Updated")
+	}
+	if got := identities(t, pool, "telegram")["200"]; got.Disabled || got.UserID != benID {
+		t.Errorf("Ben identity = %+v, want active with same user ID %d", got, benID)
 	}
 }

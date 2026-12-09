@@ -2,6 +2,7 @@
 package testutil
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -690,4 +691,259 @@ func (s *FakeStore) FailStaleApprovals(ctx context.Context, user identity.UserID
 		}
 	}
 	return failed, nil
+}
+
+// SetConversationTimes adjusts a conversation's timestamps for deterministic unit tests.
+func (s *FakeStore) SetConversationTimes(id int64, startedAt time.Time, endedAt *time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.conversations {
+		if s.conversations[i].ID == id {
+			s.conversations[i].StartedAt = startedAt
+			s.conversations[i].EndedAt = endedAt
+		}
+	}
+}
+
+// SetMessageCreatedAt adjusts a stored message timestamp for deterministic unit tests.
+func (s *FakeStore) SetMessageCreatedAt(id int64, createdAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		if s.messages[i].ID == id {
+			s.messages[i].CreatedAt = createdAt
+		}
+	}
+}
+
+func conversationChannel(c store.Conversation) string {
+	if c.Channel == "" {
+		return store.ChannelTelegram
+	}
+	return c.Channel
+}
+
+func isOwnerReadableChannel(ch string) bool {
+	return ch == store.ChannelTelegram || ch == store.ChannelEmail
+}
+
+func (s *FakeStore) buildConversationSummaryLocked(c store.Conversation) store.ConversationSummary {
+	ch := conversationChannel(c)
+	var (
+		count      int
+		lastAt     *time.Time
+		previewUA  *store.Message
+		previewAny *store.Message
+	)
+	for i := range s.messages {
+		m := &s.messages[i]
+		if m.UserID != c.UserID || m.ConversationID != c.ID {
+			continue
+		}
+		switch m.Role {
+		case model.RoleUser, model.RoleAssistant, model.RoleSystem, model.RoleTool:
+		default:
+			continue
+		}
+		count++
+		t := m.CreatedAt
+		if lastAt == nil || t.After(*lastAt) {
+			lastAt = &t
+		}
+		if m.Role == model.RoleUser || m.Role == model.RoleAssistant {
+			if previewUA == nil || m.ID > previewUA.ID {
+				previewUA = m
+			}
+		} else if previewAny == nil || m.ID > previewAny.ID {
+			previewAny = m
+		}
+	}
+
+	activityAt := c.StartedAt
+	if lastAt != nil {
+		activityAt = *lastAt
+	}
+	var preview string
+	if previewUA != nil {
+		preview = store.FormatConversationPreview(previewUA.Role, previewUA.Content)
+	} else if previewAny != nil {
+		preview = store.FormatConversationPreview(previewAny.Role, previewAny.Content)
+	}
+	var title string
+	if ch == store.ChannelEmail && c.ThreadKey != "" {
+		var best *fakeIndexedEmail
+		for i := range s.indexedMail {
+			em := &s.indexedMail[i]
+			if em.user != c.UserID {
+				continue
+			}
+			matchesMsgID := em.msg.MessageID != "" && em.msg.MessageID == c.ThreadKey
+			matchesReply := em.msg.InReplyTo != "" && em.msg.InReplyTo == c.ThreadKey
+			if !matchesMsgID && !matchesReply {
+				continue
+			}
+			if best == nil || em.msg.SentAt.Before(best.msg.SentAt) || (em.msg.SentAt.Equal(best.msg.SentAt) && em.id < best.id) {
+				best = em
+			}
+		}
+		if best != nil {
+			title = store.SanitizeConversationTitle(best.msg.Subject)
+		}
+	}
+	return store.ConversationSummary{
+		ID:            c.ID,
+		UserID:        c.UserID,
+		Channel:       ch,
+		Title:         title,
+		Preview:       preview,
+		MessageCount:  count,
+		StartedAt:     c.StartedAt,
+		EndedAt:       c.EndedAt,
+		LastMessageAt: lastAt,
+		ActivityAt:    activityAt,
+	}
+}
+
+// ListConversations implements store.Store.
+func (s *FakeStore) ListConversations(ctx context.Context, user identity.UserID, filter store.ConversationListFilter) (store.ConversationListPage, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.ConversationListPage{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = store.DefaultConversationsLimit
+	}
+	if limit > store.MaxConversationsLimit {
+		limit = store.MaxConversationsLimit
+	}
+
+	var all []store.ConversationSummary
+	for _, c := range s.conversations {
+		ch := conversationChannel(c)
+		if c.UserID != user || !isOwnerReadableChannel(ch) {
+			continue
+		}
+		all = append(all, s.buildConversationSummaryLocked(c))
+	}
+	slices.SortFunc(all, func(a, b store.ConversationSummary) int {
+		if c := b.ActivityAt.Compare(a.ActivityAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID, a.ID)
+	})
+
+	filtered := make([]store.ConversationSummary, 0, len(all))
+	for _, c := range all {
+		if filter.Cursor != nil {
+			if c.ActivityAt.After(filter.Cursor.ActivityAt) {
+				continue
+			}
+			if c.ActivityAt.Equal(filter.Cursor.ActivityAt) && c.ID >= filter.Cursor.ID {
+				continue
+			}
+		}
+		filtered = append(filtered, c)
+	}
+
+	var nextCursor *store.ConversationCursor
+	if len(filtered) > limit {
+		filtered = filtered[:limit]
+		last := filtered[len(filtered)-1]
+		nextCursor = &store.ConversationCursor{
+			ActivityAt: last.ActivityAt.UTC(),
+			ID:         last.ID,
+		}
+	}
+	return store.ConversationListPage{
+		Conversations: filtered,
+		NextCursor:    nextCursor,
+	}, nil
+}
+
+// GetConversationSummary implements store.Store.
+func (s *FakeStore) GetConversationSummary(ctx context.Context, user identity.UserID, id int64) (store.ConversationSummary, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.ConversationSummary{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.conversations {
+		if c.ID == id && c.UserID == user && isOwnerReadableChannel(conversationChannel(c)) {
+			return s.buildConversationSummaryLocked(c), nil
+		}
+	}
+	return store.ConversationSummary{}, store.ErrConversationNotFound
+}
+
+// ListConversationMessages implements store.Store.
+func (s *FakeStore) ListConversationMessages(ctx context.Context, user identity.UserID, conversationID int64, beforeID int64, limit int) (store.ConversationMessagePage, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.ConversationMessagePage{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var owned bool
+	for _, c := range s.conversations {
+		if c.ID == conversationID && c.UserID == user && isOwnerReadableChannel(conversationChannel(c)) {
+			owned = true
+			break
+		}
+	}
+	if !owned {
+		return store.ConversationMessagePage{}, store.ErrConversationNotFound
+	}
+
+	if limit <= 0 {
+		limit = store.DefaultConversationMessagesLimit
+	}
+	if limit > store.MaxConversationMessagesLimit {
+		limit = store.MaxConversationMessagesLimit
+	}
+	if beforeID < 0 {
+		beforeID = 0
+	}
+
+	var matching []store.Message
+	for _, m := range s.messages {
+		if m.UserID != user || m.ConversationID != conversationID {
+			continue
+		}
+		switch m.Role {
+		case model.RoleUser, model.RoleAssistant, model.RoleSystem, model.RoleTool:
+		default:
+			continue
+		}
+		if beforeID > 0 && m.ID >= beforeID {
+			continue
+		}
+		matching = append(matching, m)
+	}
+	slices.SortFunc(matching, func(a, b store.Message) int {
+		return cmp.Compare(b.ID, a.ID)
+	})
+
+	hasMore := false
+	if len(matching) > limit {
+		hasMore = true
+		matching = matching[:limit]
+	}
+	slices.Reverse(matching)
+
+	out := make([]store.ConversationMessage, len(matching))
+	for i, m := range matching {
+		out[i] = store.ClassifyConversationMessage(m)
+	}
+	var nextBeforeID int64
+	if hasMore && len(out) > 0 {
+		nextBeforeID = out[0].ID
+	}
+	return store.ConversationMessagePage{
+		Messages:     out,
+		HasMore:      hasMore,
+		NextBeforeID: nextBeforeID,
+	}, nil
 }
