@@ -545,8 +545,10 @@ func TestTailscaleSidecarAndCaddyIsolated(t *testing.T) {
 	if !strings.HasPrefix(ts.Image, "tailscale/tailscale:") || !strings.Contains(ts.Image, "@sha256:") {
 		t.Errorf("tailscale image %q must be pinned by @sha256 digest", ts.Image)
 	}
-	if ts.Hostname != "${TAILSCALE_HOSTNAME:-nestor}" {
-		t.Errorf("tailscale hostname = %q, want ${TAILSCALE_HOSTNAME:-nestor}", ts.Hostname)
+	// Setting Docker hostname to "nestor" writes 172.x "nestor" entries into the shared
+	// /etc/hosts and shadows Docker DNS for the nestor backend service; use TS_HOSTNAME instead.
+	if ts.Hostname != "" {
+		t.Errorf("tailscale hostname = %q, want empty (use TS_HOSTNAME env var instead)", ts.Hostname)
 	}
 	if !slices.Equal(ts.Networks, []string{"tailscale-egress", "web"}) {
 		t.Errorf("tailscale networks = %v, want [tailscale-egress web]", ts.Networks)
@@ -570,6 +572,7 @@ func TestTailscaleSidecarAndCaddyIsolated(t *testing.T) {
 		t.Errorf("tailscale ports = %v, want none", ts.Ports)
 	}
 	wantTSEnv := map[string]string{
+		"TS_HOSTNAME":     "${TAILSCALE_HOSTNAME:-nestor}",
 		"TS_AUTHKEY":      "${TS_AUTHKEY:-}",
 		"TS_EXTRA_ARGS":   "${TS_EXTRA_ARGS:-}",
 		"TS_STATE_DIR":    "/var/lib/tailscale",

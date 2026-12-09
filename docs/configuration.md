@@ -68,7 +68,7 @@ paths and URLs), read and validated by [`internal/config/config.go`](../internal
 | `HTTP_SESSION_TTL` | No | Lifetime of HTTP browser sessions (positive duration, default `168h`) |
 | `HTTP_INSECURE_COOKIE` | No | Allow non-`Secure` `nestor_session` cookies strictly when `HTTP_LISTEN_ADDR` binds loopback (`127.0.0.1`, `::1`, `localhost`). Default `false`; fatal startup error on non-loopback addresses |
 | `HTTP_TRUST_PROXY_HEADERS` | No | Trust rightmost `X-Forwarded-For` IP from Caddy for login rate limiting. Default `false` (`true` in Compose) |
-| `TAILSCALE_HOSTNAME` | No | Tailscale MagicDNS node name for the Compose sidecar (`hostname`). Default `nestor` (served at `https://<hostname>.<tailnet>.ts.net`) |
+| `TAILSCALE_HOSTNAME` | No | Tailscale MagicDNS node name for the Compose sidecar (`TS_HOSTNAME`). Default `nestor` (served at `https://<hostname>.<tailnet>.ts.net`) |
 | `TS_AUTHKEY` | No | Optional Tailscale pre-auth key or OAuth client secret for headless sidecar enrollment. If empty, `containerboot` prints an interactive login URL in `docker compose logs tailscale` |
 | `TS_EXTRA_ARGS` | No | Optional extra flags passed to `tailscale up` (e.g. `--advertise-tags=tag:nestor` when pairing with an OAuth client secret) |
 
