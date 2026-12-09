@@ -195,8 +195,8 @@ archived OpenSpec changes in [`openspec/changes/archive/`](../openspec/changes/a
   credentials and SHA-256 session cookies (`internal/httpauth`, `nestor auth` CLI), user-scoped
   read-only JSON REST endpoints (`internal/httpapi`) for `telegram` and `email` conversations and
   transcripts, embedded zero-dependency vanilla TypeScript SPA (`web/`), and isolated `caddy` +
-  Tailscale `*.ts.net` TLS reverse proxy in Compose (implemented under
-  [`add-http-conversation-ui`](../openspec/changes/add-http-conversation-ui/), pending archive).
+  Tailscale `*.ts.net` TLS reverse proxy in Compose
+  ([`add-http-conversation-ui`](../openspec/changes/archive/2026-12-09-add-http-conversation-ui/)).
 
 ### Next milestones
 

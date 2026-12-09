@@ -33,14 +33,18 @@ The system SHALL store the cost reported by the proxy for each call when present
 - **THEN** total cost per user can be computed from the call log alone
 
 ### Requirement: No secrets in logs
-The system MUST NOT write API keys or the Telegram bot token to application logs or to the call log.
+The system MUST NOT write API keys, the Telegram bot token, user passwords, password hashes, HTTP session tokens, or `Cookie` and `Set-Cookie` header values to application logs or to the call log.
 
 #### Scenario: Request logging
 - **WHEN** a model request is recorded
 - **THEN** the stored request contains no Authorization header or API key value
 
+#### Scenario: HTTP auth and session requests omit passwords and cookies from logs
+- **WHEN** a client submits `POST /api/auth/login` with password `"super-secret-pass"` and subsequently calls `GET /api/conversations` carrying `__Host-nestor_session=secret-cookie-token`
+- **THEN** zero emitted application log lines contain `"super-secret-pass"`, its Argon2id hash, `"secret-cookie-token"`, or raw `Cookie` / `Set-Cookie` headers
+
 ### Requirement: Structured application logs
-The system SHALL emit application logs as structured JSON lines carrying a request ID and, when acting for a user, the internal user ID across channel events, model calls, tool dispatches, outcome notices, and background sweeps or reminder ticks, without logging message text or tool contents.
+The system SHALL emit application logs as structured JSON lines carrying a request ID and, when acting for a user, the internal user ID across channel events, HTTP API requests and authentication events, model calls, tool dispatches, outcome notices, and background sweeps or reminder ticks, without logging message text, conversation previews, email `thread_key` values, or tool contents.
 
 #### Scenario: Trace one message
 - **WHEN** a user sends one message that results in one model call
@@ -53,3 +57,7 @@ The system SHALL emit application logs as structured JSON lines carrying a reque
 #### Scenario: Background sweep and reminder tick carry request ID
 - **WHEN** a stale-approval sweep fails an action or a reminder tick delivers a due reminder
 - **THEN** the structured log lines emitted during that run carry both a non-empty `request_id` and the owner's `user_id`
+
+#### Scenario: Authenticated HTTP conversation reads log request_id and user_id without transcript contents
+- **WHEN** authenticated user A requests `GET /api/conversations` and `GET /api/conversations/{id}/messages` for a conversation containing `"private-transcript-body"` and email thread key `"<secret-thread@example.com>"`
+- **THEN** the structured HTTP request log lines carry a non-empty `request_id`, user A's `user_id`, `method`, route pattern, `status`, and `latency_ms`, and no log line contains `"private-transcript-body"` or `"<secret-thread@example.com>"`
