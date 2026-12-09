@@ -1,5 +1,5 @@
 ## Purpose
-Exposes an optional HTTP server, read-only user-scoped JSON REST endpoints for listing and reading `telegram` and `email` conversations, an embedded vanilla TypeScript conversation reader UI, and an isolated Caddy + Tailscale TLS reverse proxy in Docker Compose.
+Exposes an optional HTTP server, read-only user-scoped JSON REST endpoints for listing and reading `telegram` and `email` conversations, an embedded vanilla TypeScript conversation reader UI, and an isolated Tailscale sidecar and Caddy reverse proxy in Docker Compose.
 
 ## ADDED Requirements
 
@@ -54,9 +54,9 @@ When `HTTP_LISTEN_ADDR` is unset or empty, `cmd/nestor` SHALL NOT start an HTTP 
 - **WHEN** user A is viewing a conversation transcript in the UI, their session expires or is revoked, and user A selects another conversation
 - **THEN** receiving HTTP `401` immediately clears the rendered conversation list and transcript DOM and displays the sign-in screen
 
-### Requirement: Isolated Caddy and Tailscale TLS reverse proxy in Compose
-`deploy/docker-compose.yml` SHALL set `mem_limit: 512m` and zero published ports on `nestor`, and define an isolated `caddy` service with `cap_drop: [ALL]`, `no-new-privileges:true`, zero Nestor secret env vars, access restricted to `caddy-ingress` and an `internal: true` `web` network shared solely with `nestor`, host binding `${CADDY_BIND_IP:-127.0.0.1}:443:443`, and Tailscale `get_certificate` over `tailscaled.sock`.
+### Requirement: Isolated Tailscale sidecar and Caddy reverse proxy in Compose
+`deploy/docker-compose.yml` SHALL set `mem_limit: 512m` and zero ports on `nestor`, define a digest-pinned `tailscale` sidecar (`TS_USERSPACE=true`, `cap_drop: [ALL]`, `no-new-privileges:true`, zero host ports or Nestor secrets, `AllowFunnel` false, networks `tailscale-egress` and `internal: true` `web`), and run `caddy` in `network_mode: service:tailscale` on `127.0.0.1:8080` with zero env vars, ports, or host socket mounts.
 
-#### Scenario: Compose topology isolates Caddy from backend networks and secrets
-- **WHEN** `deploy/docker-compose.yml` is parsed by `deploy/compose_test.go` and `docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml config`
-- **THEN** Compose validation succeeds, `nestor` has `mem_limit: 512m` and zero published ports, `web` is `internal: true` and attached only to `nestor` and `caddy`, `caddy` is absent from `default`, `database`, `mcp`, `mcp-egress`, and `sandbox`, `caddy` receives zero Nestor secret variables, and `caddy` binds `${CADDY_BIND_IP:-127.0.0.1}:443:443`
+#### Scenario: Compose topology isolates Tailscale sidecar and Caddy from backend networks and secrets
+- **WHEN** `deploy/docker-compose.yml` and `deploy/tailscale/serve.json` are parsed by `deploy/compose_test.go` and validated with `docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml config`
+- **THEN** Compose validation succeeds, zero services publish host ports, `nestor` has `mem_limit: 512m`, `web` is `internal: true` and attached only to `nestor` and `tailscale`, `tailscale` runs with `TS_USERSPACE=true`, `cap_drop: [ALL]`, `no-new-privileges:true`, zero Nestor secret env vars, and `deploy/tailscale/serve.json` proxying `${TS_CERT_DOMAIN}:443` to `http://127.0.0.1:8080` with `AllowFunnel` set to `false`, and `caddy` runs with `network_mode: service:tailscale`, `cap_drop: [ALL]`, `no-new-privileges:true`, zero env vars, zero host socket mounts, and `deploy/Caddyfile` forwarding `127.0.0.1:8080` to `nestor:8080` with strict loopback `trusted_proxies`

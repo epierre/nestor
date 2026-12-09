@@ -2,14 +2,17 @@
 
 ## Context and architecture overview
 
-Slice 1 introduces Nestor's first-party HTTP surface as a thin, read-only vertical slice focused on authentication, session isolation, conversation inspection, and end-to-end deployment behind Caddy over Tailscale:
+Slice 1 introduces Nestor's first-party HTTP surface as a thin, read-only vertical slice focused on authentication, session isolation, conversation inspection, and end-to-end deployment behind a dedicated Tailscale sidecar and Caddy reverse proxy:
 
 ```text
-Browser on tailnet (https://<node>.<tailnet>.ts.net)
-  │  TLS 1.3 (Let's Encrypt via /var/run/tailscale/tailscaled.sock)
+Browser on tailnet (https://<hostname>.<tailnet>.ts.net)
+  │  TLS 1.3 (Tailscale Serve via TS_SERVE_CONFIG, AllowFunnel: false, TS_USERSPACE=true)
   ▼
-caddy container (networks: caddy-ingress, web [internal: true]; zero Nestor secrets)
-  │  plain HTTP reverse_proxy http://nestor:8080
+tailscale sidecar container (networks: tailscale-egress, web [internal: true]; zero host ports, zero Nestor secrets)
+  │  plain HTTP proxy http://127.0.0.1:8080 (shared network namespace)
+  ▼
+caddy container (network_mode: service:tailscale; bind 127.0.0.1:8080; zero env vars, ports, or host socket mounts)
+  │  plain HTTP reverse_proxy http://nestor:8080 (over web [internal: true]; header_up X-Forwarded-For {client_ip})
   ▼
 nestor container (mem_limit: 512m, read_only: true, cap_drop: [ALL], zero published ports)
   ├── Static UI handler (fs.FS / web.DistFS(): index.html, app.js, app.css + strict CSP)
@@ -193,7 +196,7 @@ Status codes: `400` (`bad_request`), `401` (`unauthorized` / `invalid_credential
   2. `FROM golang:1.27.3-alpine@... AS build`: copies `go.*`, `cmd`, `internal`, `web/embed.go`, and `COPY --from=web-build /web/dist ./web/dist`, then builds static `/nestor`.
   3. `FROM scratch`: unchanged (`ca-certificates.crt` + `/nestor`, `USER 65534:65534`) — zero Node binary or `node_modules` in the runtime image.
 
-## Deployment, Caddy + Tailscale TLS, and observability (`deploy/`, `cmd/nestor`)
+## Deployment, Tailscale sidecar + Caddy proxy, and observability (`deploy/`, `cmd/nestor`)
 
 ### Configuration (`internal/config/config.go`, `deploy/.env.example`)
 
@@ -203,38 +206,70 @@ Tier 1 Host / Bootstrap optional environment variables on `nestor`:
 - `HTTP_INSECURE_COOKIE`: boolean (default `false`); valid **only** when `HTTP_LISTEN_ADDR` host is loopback (`127.0.0.1`, `::1`, `localhost`).
 - `HTTP_TRUST_PROXY_HEADERS`: boolean (default `false`; set to `true` in `deploy/docker-compose.yml` where `nestor` is reachable only from `caddy` on the `internal: true` `web` network so per-IP rate limiting uses the right client IP).
 
-Tier 1 Host variables for `caddy` in `deploy/.env.example`:
-- `CADDY_DOMAIN`: Tailscale MagicDNS hostname (`nestor-host.example-tailnet.ts.net`; defaults to `localhost` in `.env.example` so `docker compose config` passes).
-- `CADDY_BIND_IP`: host IP to bind port `443` (defaults to `127.0.0.1` in `docker-compose.yml`; set to the host's `100.x.y.z` Tailscale IP in `deploy/.env`—never `0.0.0.0`).
-- `TAILSCALE_SOCKET_PATH`: host path to `tailscaled.sock` (default `/var/run/tailscale/tailscaled.sock`).
+Tier 1 Host variables for the Tailscale sidecar in `deploy/.env.example`:
+- `TAILSCALE_HOSTNAME`: Tailnet MagicDNS node name (`hostname` on the `tailscale` Compose service; defaults to `nestor`, producing `https://<hostname>.<tailnet>.ts.net`).
+- `TS_AUTHKEY`: Optional Tailscale pre-auth key or OAuth client secret for headless enrollment (`tskey-auth-...`); when empty, `containerboot` prints an interactive login URL in `docker compose logs tailscale`.
+- `TS_EXTRA_ARGS`: Optional extra flags appended to `tailscale up` (for example `--advertise-tags=tag:nestor` when authenticating with an OAuth client secret).
 
-### Docker Compose isolation (`deploy/docker-compose.yml`, `deploy/Caddyfile`, `deploy/compose_test.go`)
+### Docker Compose isolation (`deploy/docker-compose.yml`, `deploy/tailscale/serve.json`, `deploy/Caddyfile`, `deploy/compose_test.go`)
 
 - **`nestor` service:**
   - `mem_limit: 512m` (doubled from `256m`).
   - `ports`: none (`len(Ports) == 0`).
   - Joins new `web` (`internal: true`) network alongside its existing networks; sets `HTTP_LISTEN_ADDR: ${HTTP_LISTEN_ADDR:-:8080}` and `HTTP_TRUST_PROXY_HEADERS: "true"`.
-- **`caddy` service:**
+- **`tailscale` service (dedicated sidecar):**
+  - Digest-pinned `tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4`, `hostname: ${TAILSCALE_HOSTNAME:-nestor}`, `mem_limit: 128m`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, zero published host ports.
+  - Networks: **only** `tailscale-egress` (outbound WireGuard/DERP/control-plane and Let's Encrypt connectivity) and `web` (`internal: true`, shared solely with `nestor`). Zero connectivity to `database`, `default` (LiteLLM), `mcp`, `mcp-egress`, or `sandbox`.
+  - Environment: **only** `TS_USERSPACE: "true"` (avoids `/dev/net/tun` and `NET_ADMIN`/`NET_RAW`), `TS_STATE_DIR: /var/lib/tailscale`, `TS_SERVE_CONFIG: /config/serve.json`, `TS_AUTHKEY: ${TS_AUTHKEY:-}`, and `TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}` (zero Nestor, DB, LLM, Telegram, or encryption secrets).
+  - Volumes: `./tailscale:/config:ro` (directory mount per Tailscale containerboot guidance so Serve config updates cleanly) and persistent `tailscale-state:/var/lib/tailscale`.
+  - `deploy/tailscale/serve.json`:
+    ```json
+    {
+      "TCP": {
+        "443": {
+          "HTTPS": true
+        }
+      },
+      "Web": {
+        "${TS_CERT_DOMAIN}:443": {
+          "Handlers": {
+            "/": {
+              "Proxy": "http://127.0.0.1:8080"
+            }
+          }
+        }
+      },
+      "AllowFunnel": {
+        "${TS_CERT_DOMAIN}:443": false
+      }
+    }
+    ```
+- **`caddy` service (isolated reverse proxy in `tailscale` netns):**
   - Pinned `caddy:2.10.2-alpine@sha256:...` image, `mem_limit: 128m`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`.
-  - Networks: **only** `caddy-ingress` and `web` (`internal: true`). Zero connectivity to `database`, `default` (LiteLLM), `mcp`, `mcp-egress`, or `sandbox`.
-  - Ports: `"${CADDY_BIND_IP:-127.0.0.1}:443:443"`.
-  - Environment: **only** `CADDY_DOMAIN` and `TAILSCALE_SOCKET=/var/run/tailscale/tailscaled.sock` (zero Nestor/DB/LLM/Telegram secrets, enforced in `deploy/compose_test.go`).
-  - Volumes: `./Caddyfile:/etc/caddy/Caddyfile:ro`, `${TAILSCALE_SOCKET_PATH:-/var/run/tailscale/tailscaled.sock}:/var/run/tailscale/tailscaled.sock`, `caddy-data:/data`, `caddy-config:/config`.
+  - `depends_on: { tailscale: { condition: service_started } }` and `network_mode: "service:tailscale"` (zero `networks`, zero `ports`, zero host `tailscaled.sock` mounts, and **zero environment variables**, enforced in `deploy/compose_test.go`). Sharing the `tailscale` container's network namespace lets Tailscale Serve proxy to `127.0.0.1:8080` while Caddy reaches `nestor:8080` over the `web` (`internal: true`) network, keeping `nestor` off the `tailscale` namespace and keeping Caddy positioned for future `/api/*` vs `/*` routing.
+  - Volumes: `./Caddyfile:/etc/caddy/Caddyfile:ro`, `caddy-data:/data`, `caddy-config:/config`.
   - `deploy/Caddyfile`:
     ```caddyfile
     {
         admin off
-        auto_https disable_redirects
+        auto_https off
+        servers {
+            trusted_proxies static 127.0.0.1/32 ::1/128
+            trusted_proxies_strict
+        }
     }
 
-    https://{$CADDY_DOMAIN} {
-        tls {
-            get_certificate tailscale
-        }
+    :8080 {
+        bind 127.0.0.1
         encode zstd gzip
-        reverse_proxy nestor:8080
+        reverse_proxy nestor:8080 {
+            header_up X-Forwarded-For {client_ip}
+        }
     }
     ```
+    Why this Caddyfile configuration matters:
+    - `:8080` with `bind 127.0.0.1` accepts plain HTTP strictly on loopback inside the sidecar network namespace while preserving the incoming `Host: <hostname>.<tailnet>.ts.net` header needed by Go's `http.NewCrossOriginProtection()`.
+    - `trusted_proxies static 127.0.0.1/32 ::1/128` + `trusted_proxies_strict` resolves the rightmost untrusted IP from Tailscale Serve's `X-Forwarded-For`, and `header_up X-Forwarded-For {client_ip}` overwrites the upstream header instead of letting Caddy append `127.0.0.1` (which would otherwise cause `httpauth.ClientIP`'s rightmost-IP parser to collapse all tailnet clients into a single `127.0.0.1` rate-limit key).
 
 ### Daemon lifecycle and observability (`cmd/nestor/main.go`, `internal/httpapi`)
 
@@ -252,7 +287,8 @@ Tier 1 Host variables for `caddy` in `deploy/.env.example`:
 | `esbuild` | `web/` npm `devDependencies` (build/CI only) | Bundles `web/src/app.ts` into static `web/dist/app.js` for `embed.FS` with zero runtime JS dependencies. |
 | `vitest` + `jsdom` | `web/` npm `devDependencies` (test/CI only) | Runs headless DOM unit tests for API auth state, pagination, plain-text rendering, and XSS/no-`innerHTML` checks in CI. |
 | `node:22-alpine` (digest-pinned) | `deploy/Dockerfile` build stage only | Compiles `web/` TypeScript assets during `docker compose build nestor`; omitted from the `FROM scratch` runtime image. |
-| `caddy:2.10-alpine` (digest-pinned) | `deploy/docker-compose.yml` `caddy` service | Terminates TLS 1.3 for `<node>.<tailnet>.ts.net` via native Tailscale certificate socket (`get_certificate tailscale`) in front of plain-HTTP `nestor`. |
+| `tailscale/tailscale:v1.104.7` (digest-pinned) | `deploy/docker-compose.yml` `tailscale` service | Dedicated userspace Tailscale sidecar (`TS_USERSPACE=true`, `AllowFunnel: false`) terminating `*.ts.net` TLS via Tailscale Serve with zero host ports or host socket mounts. |
+| `caddy:2.10-alpine` (digest-pinned) | `deploy/docker-compose.yml` `caddy` service | Loopback reverse proxy in `network_mode: service:tailscale` (`bind 127.0.0.1:8080`) compressing responses and forwarding client IPs to `nestor:8080` over the `internal: true` `web` network. |
 
 ## Failure modes
 
@@ -262,5 +298,5 @@ Tier 1 Host variables for `caddy` in `deploy/.env.example`:
   - Static shell assets (`/`, `/app.js`, `/styles.css`) continue serving from in-memory `embed.FS` so the browser renders an actionable error banner rather than a blank white page.
   - `nestor auth` CLI commands exit non-zero with a connection error before mutating state.
 - **Telegram API unreachable:** `httpServer` continues serving authenticated conversation reads while `bot.Run` retries long-polling independently; only a fatal unrecoverable channel exit cancels the daemon.
-- **Tailscale `tailscaled.sock` unavailable or HTTPS certificates disabled on tailnet:** `caddy` fails TLS handshake / certificate fetch loudly in `docker compose logs caddy` while `nestor`, Telegram polling, reminders, briefings, and `mail-indexer` continue operating normally (since `nestor` has no startup `depends_on: caddy`).
+- **Tailscale sidecar unauthenticated, invalid `TS_AUTHKEY`, or HTTPS certificates disabled on tailnet:** `tailscale` fails node enrollment or Serve TLS setup loudly in `docker compose logs tailscale` while `nestor`, Telegram polling, reminders, briefings, and `mail-indexer` continue operating normally (since `nestor` has no startup `depends_on: tailscale` or `caddy`).
 - **Concurrent login brute-force flood:** Per-IP and per-login `rate.Limiter` plus the 2-slot Argon2id semaphore (`250ms` timeout) cap authentication RAM at `<= 64 MiB` inside the `512m` container and shed excess login traffic with HTTP `429`, keeping Telegram turns, briefings, and mail intake responsive.

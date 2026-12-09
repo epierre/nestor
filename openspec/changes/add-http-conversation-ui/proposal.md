@@ -4,7 +4,7 @@
 
 Nestor currently serves users solely through Telegram long-polling and `nestor@` email threads. Reviewing earlier conversations across Telegram and email requires scrolling through a chat app or running raw SQL queries against PostgreSQL, and there is no HTTP authentication, session boundary, or frontend build/packaging foundation for upcoming first-party interactive web workflows.
 
-Introducing the smallest vertical HTTP foundation—PostgreSQL-backed password and session authentication provisioned via CLI, read-only JSON REST endpoints for listing and reading `telegram` and `email` conversations, a compiled vanilla TypeScript browser UI embedded into `cmd/nestor` (`embed.FS`) that communicates strictly over `/api/...`, and an isolated `caddy` TLS reverse proxy in `deploy/docker-compose.yml` integrated with Tailscale's `*.ts.net` certificate socket—establishes the end-to-end HTTP security boundary while keeping the UI cleanly decoupled for a future separate container or alternative API clients.
+Introducing the smallest vertical HTTP foundation—PostgreSQL-backed password and session authentication provisioned via CLI, read-only JSON REST endpoints for listing and reading `telegram` and `email` conversations, a compiled vanilla TypeScript browser UI embedded into `cmd/nestor` (`embed.FS`) that communicates strictly over `/api/...`, and an isolated `tailscale` sidecar + `caddy` reverse proxy in `deploy/docker-compose.yml` terminating `*.ts.net` TLS via Tailscale Serve with zero host ports or host socket mounts—establishes the end-to-end HTTP security boundary while keeping the UI cleanly decoupled for a future separate container or alternative API clients.
 
 ## What changes
 
@@ -25,9 +25,9 @@ Introducing the smallest vertical HTTP foundation—PostgreSQL-backed password a
 - **Embedded vanilla TypeScript UI (`web/`, `deploy/Dockerfile`, `.github/workflows/ci.yml`):**
   - Build a zero-runtime-dependency vanilla TypeScript SPA under `web/` calling strictly `/api/...` endpoints: login screen, signed-in header with `display_name` and Sign out, paginated conversation list with channel/active badges and derived previews/subjects, and paginated read-only transcript viewer rendering `user`, `assistant`, `system` approval notes, and `[data]` email/attachment blocks strictly via DOM `textContent` (zero `innerHTML`).
   - Keep a minimal committed `web/dist/index.html` stub behind an injectable `fs.FS` (`web.DistFS()`) so `go vet ./...` and `go test ./...` pass on clean Go checkouts without Node, while `deploy/Dockerfile` and `.github/workflows/ci.yml` run `npm ci`, `tsc --noEmit`, `vitest run`, and `esbuild` before compiling `cmd/nestor`.
-- **Caddy + Tailscale Compose integration & documentation (`deploy/docker-compose.yml`, `deploy/Caddyfile`, `deploy/.env.example`, `deploy/compose_test.go`, `AGENTS.md`, `README.md`, `docs/`):**
+- **Tailscale sidecar + Caddy Compose integration & documentation (`deploy/docker-compose.yml`, `deploy/tailscale/serve.json`, `deploy/Caddyfile`, `deploy/.env.example`, `deploy/compose_test.go`, `AGENTS.md`, `README.md`, `docs/`):**
   - Raise `nestor` `mem_limit` from `256m` to `512m` and keep `nestor` publishing zero host ports.
-  - Add an isolated `caddy` service (pinned image, zero Nestor secrets) attached only to an `internal: true` `web` network shared solely with `nestor` plus a dedicated `caddy-ingress` network publishing `${CADDY_BIND_IP:-127.0.0.1}:443:443`, terminating TLS for `${CADDY_DOMAIN}` (`<node>.<tailnet>.ts.net`) via `get_certificate tailscale` over mounted `/var/run/tailscale/tailscaled.sock`.
+  - Add an isolated `tailscale` sidecar service (digest-pinned, `TS_USERSPACE=true`, `AllowFunnel: false` via `deploy/tailscale/serve.json`, attached only to `tailscale-egress` and an `internal: true` `web` network shared solely with `nestor`, publishing zero host ports and holding zero Nestor secrets) and an isolated `caddy` reverse proxy running in `network_mode: service:tailscale` (`bind 127.0.0.1` on `:8080`, zero env vars, zero host ports, zero host socket mounts) forwarding requests to `http://nestor:8080`.
   - Add isolation tests in `deploy/compose_test.go` and update `README.md`, `AGENTS.md`, `openspec/config.yaml`, `docs/vision.md`, `docs/architecture.md`, `docs/configuration.md`, and `docs/operations.md`.
 
 ## Capabilities
@@ -47,7 +47,7 @@ Introducing the smallest vertical HTTP foundation—PostgreSQL-backed password a
 - **4. Personal data stays on the host:** All authentication credentials, sessions, conversations, and UI assets are served locally from the self-hosted stack over Tailscale TLS with zero third-party CDNs, fonts, or external auth providers.
 - **5. Everything is observable:** Every HTTP request carries an `obs` `request_id` (and `user_id` once authenticated) and emits content-free structured JSON logs (`method`, route, `status`, `latency_ms`) plus structured auth audit events (`login_ok`, `login_failed`, `logout`, `session_rejected`, CLI credential changes) without ever logging passwords, cookies, session tokens, `thread_key`, or message text.
 - **6. User-scoped by design:** External web login names and session tokens never pass the `internal/httpauth` middleware boundary; `store.ListConversations`, `store.GetConversation`, and `store.ListConversationMessages` enforce `store.RequireUser`, filter by `user_id`, return `store.ErrConversationNotFound` (`404`) indistinguishably for other-user or `'trusted_email'` conversations, `mail_indexer_role` has zero access to auth/session tables, and startup `SyncAllowlist` disables removed users and purges their HTTP sessions.
-- **7. Secrets never live in the repo:** Passwords are read exclusively via `stdin` in `nestor auth set-password` and stored as salted Argon2id hashes; raw session tokens exist only in `HttpOnly` cookies while PostgreSQL stores SHA-256 digests; `caddy` receives zero database, LLM, Telegram, or encryption secrets.
+- **7. Secrets never live in the repo:** Passwords are read exclusively via `stdin` in `nestor auth set-password` and stored as salted Argon2id hashes; raw session tokens exist only in `HttpOnly` cookies while PostgreSQL stores SHA-256 digests; `tailscale` receives only optional `TS_AUTHKEY`/`TS_EXTRA_ARGS` (zero Nestor, DB, LLM, Telegram, or encryption secrets), and `caddy` receives zero secrets or environment variables.
 - **8. Small, reversible steps:** Single additive migration (`0018`) with matching `down.sql` rollback, HTTP server disabled by default when `HTTP_LISTEN_ADDR` is empty, zero changes to existing `conversations` columns or Telegram/email runtime flows, and Beads tasks ordered to reach a running authenticated end-to-end slice early.
 
 ## Non-goals
@@ -56,7 +56,7 @@ Introducing the smallest vertical HTTP foundation—PostgreSQL-backed password a
 - Viewing pending action cards or approving/rejecting critical actions over HTTP.
 - Exposing `trusted_email` Tier 2 receptionist conversations in the HTTP API or Web UI.
 - Self-service user signup, password-reset emails, OIDC, or trusted reverse-proxy identity-header authentication.
-- Custom-domain ACME DNS-01 builds (`xcaddy`) or manual client root-CA installation (TLS uses Tailscale MagicDNS `*.ts.net` via `tailscaled.sock`).
+- Custom-domain ACME DNS-01 builds (`xcaddy`), Tailscale Funnel public exposure (`AllowFunnel` stays `false`), or manual client root-CA installation (TLS uses Tailscale MagicDNS `*.ts.net` via Tailscale Serve on the dedicated `tailscale` sidecar).
 - Splitting the frontend into a separate runtime container in Slice 1 (deferred while enforcing a strict JSON REST `/api/...` boundary).
 - Adding denormalized `title` or `last_message_at` columns or a `'web'` channel check value to `conversations` in Slice 1.
 
@@ -85,6 +85,7 @@ Introducing the smallest vertical HTTP foundation—PostgreSQL-backed password a
   - `cmd/nestor/main_test.go`
   - `web/` (new frontend workspace: `package.json`, `package-lock.json`, `tsconfig.json`, `embed.go`, `src/*.ts`, `src/*.css`, `src/*.test.ts`, `dist/index.html`)
   - `deploy/Dockerfile`
+  - `deploy/tailscale/serve.json` (new)
   - `deploy/Caddyfile` (new)
   - `deploy/docker-compose.yml`
   - `deploy/.env.example`
@@ -94,5 +95,5 @@ Introducing the smallest vertical HTTP foundation—PostgreSQL-backed password a
 - External dependencies:
   - Go (`go.mod`): promote already-present indirect modules `golang.org/x/crypto` (Argon2id password KDF) and `golang.org/x/time` (`rate.Limiter` login throttling) to direct `require` entries (zero new transitive Go modules).
   - Frontend build-only devDependencies (`web/package.json`, zero runtime npm dependencies): `typescript`, `esbuild`, `vitest`, `jsdom`.
-  - Docker Compose (`deploy/docker-compose.yml` / `deploy/Dockerfile`): pinned `caddy:2.10-alpine` reverse-proxy image and build-stage-only `node:22-alpine` image.
+  - Docker Compose (`deploy/docker-compose.yml` / `deploy/Dockerfile`): digest-pinned `tailscale/tailscale:v1.104.7` sidecar image, digest-pinned `caddy:2.10-alpine` reverse-proxy image, and build-stage-only `node:22-alpine` image.
 - Database migrations: one additive reversible migration (`0018_http_auth_and_conversations`).
