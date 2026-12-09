@@ -647,6 +647,11 @@ func TestTailscaleSidecarAndCaddyIsolated(t *testing.T) {
 	if !slices.Contains(caddy.CapDrop, "ALL") {
 		t.Error("caddy: capabilities not dropped")
 	}
+	// /usr/bin/caddy carries cap_net_bind_service=ep in upstream Alpine; under cap_drop: [ALL] +
+	// no-new-privileges:true, Linux rejects execve with EPERM unless NET_BIND_SERVICE is permitted.
+	if !slices.Equal(caddy.CapAdd, []string{"NET_BIND_SERVICE"}) {
+		t.Errorf("caddy cap_add = %v, want [NET_BIND_SERVICE]", caddy.CapAdd)
+	}
 	if !slices.Contains(caddy.SecurityOpt, "no-new-privileges:true") {
 		t.Error("caddy: no-new-privileges not set")
 	}
