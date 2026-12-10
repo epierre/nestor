@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,12 +22,17 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"github.com/epierre/nestor/internal/agent"
+	"github.com/epierre/nestor/internal/appconv"
 	"github.com/epierre/nestor/internal/approval"
 	"github.com/epierre/nestor/internal/briefings"
 	"github.com/epierre/nestor/internal/channel"
 	"github.com/epierre/nestor/internal/config"
 	"github.com/epierre/nestor/internal/credentials"
+	"github.com/epierre/nestor/internal/httpapi"
+	"github.com/epierre/nestor/internal/httpauth"
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/mail"
 	"github.com/epierre/nestor/internal/maildelegation"
@@ -36,6 +42,7 @@ import (
 	"github.com/epierre/nestor/internal/store/postgres"
 	"github.com/epierre/nestor/internal/testutil"
 	"github.com/epierre/nestor/internal/tools"
+	"github.com/epierre/nestor/web"
 )
 
 // fakeNotifier records the messages sent to chats.
@@ -1268,4 +1275,367 @@ func TestDaemonHTTPDisabledByDefaultAndGracefulShutdown(t *testing.T) {
 			t.Fatal("runDaemon did not drain within 2s")
 		}
 	})
+}
+
+func TestDaemonHTTPAppConversationEndToEnd(t *testing.T) {
+	st := testutil.NewFakeStore()
+	authStore := httpauth.NewFakeStore()
+	const (
+		userAna identity.UserID = 1
+		userBen identity.UserID = 2
+	)
+	ctxAna := identity.WithUser(context.Background(), userAna)
+	ctxBen := identity.WithUser(context.Background(), userBen)
+
+	// Ana has Telegram linked; Ben is web-only at first, then links Telegram later.
+	st.AddIdentity("telegram", "1001", userAna)
+	authStore.UpsertUser(userAna, "Ana", true)
+	authStore.UpsertUser(userBen, "Ben", true)
+	pwHash, err := httpauth.HashPassword("e2e-passphrase-123")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	if err := authStore.UpsertWebCredential(context.Background(), userAna, "ana", pwHash); err != nil {
+		t.Fatalf("UpsertWebCredential ana: %v", err)
+	}
+	if err := authStore.UpsertWebCredential(context.Background(), userBen, "ben", pwHash); err != nil {
+		t.Fatalf("UpsertWebCredential ben: %v", err)
+	}
+
+	taskAna, err := st.AddTask(ctxAna, userAna, store.Task{Title: "Old duplicate task"})
+	if err != nil {
+		t.Fatalf("AddTask Ana: %v", err)
+	}
+	taskBen, err := st.AddTask(ctxBen, userBen, store.Task{Title: "Ben private task"})
+	if err != nil {
+		t.Fatalf("AddTask Ben: %v", err)
+	}
+
+	var dmMu sync.Mutex
+	dmChats := map[identity.UserID]int64{userAna: 9001}
+	dmCtx := func(c context.Context, u identity.UserID) (context.Context, error) {
+		dmMu.Lock()
+		chatID, ok := dmChats[u]
+		dmMu.Unlock()
+		if !ok {
+			return c, errors.New("no linked telegram chat")
+		}
+		return channel.WithChat(c, chatID), nil
+	}
+
+	type sentCard struct {
+		chatID int64
+		action store.PendingAction
+	}
+	var cardMu sync.Mutex
+	var sentCards []sentCard
+	cards := &dmRecordingCardSender{onSend: func(c context.Context, a store.PendingAction) error {
+		chatID, _ := channel.ChatFrom(c)
+		cardMu.Lock()
+		sentCards = append(sentCards, sentCard{chatID: chatID, action: a})
+		cardMu.Unlock()
+		return nil
+	}}
+
+	fm := &testutil.FakeModel{Reply: func(req model.CompletionRequest) (model.CompletionResponse, error) {
+		if len(req.Tools) == 0 {
+			return model.CompletionResponse{Content: "Task Cleanup"}, nil
+		}
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == model.RoleTool {
+			if strings.Contains(last.Content, "no linked Telegram DM chat yet") {
+				return model.CompletionResponse{Content: "Message the Telegram bot first so I can send the approval button."}, nil
+			}
+			return model.CompletionResponse{Content: "Queued that deletion for Telegram approval."}, nil
+		}
+		switch {
+		case strings.Contains(last.Content, "Clean up old task"):
+			return model.CompletionResponse{Content: "Ready to help clean up tasks."}, nil
+		case strings.Contains(last.Content, "Delete Ana task"):
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "del-ana",
+				Name:      "task_delete",
+				Arguments: json.RawMessage(fmt.Sprintf(`{"id":%d}`, taskAna.ID)),
+			}}}, nil
+		case strings.Contains(last.Content, "Delete Ben task"):
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "del-ben",
+				Name:      "task_delete",
+				Arguments: json.RawMessage(fmt.Sprintf(`{"id":%d}`, taskBen.ID)),
+			}}}, nil
+		default:
+			return model.CompletionResponse{Content: "Done."}, nil
+		}
+	}}
+
+	reg := toolRegistry(false, &fakeNotifier{}, st, fm, "web-search", time.UTC, nil, nil, nil, false)
+	gate := approval.New(st, reg, time.Hour)
+	ag := agent.New(fm, st, agent.Options{
+		Model:         "cheap",
+		SystemPrompt:  "You are Nestor.",
+		HistoryLimit:  20,
+		MaxIterations: 8,
+		Tools:         reg,
+		Approvals:     gate,
+		Cards:         cards,
+	})
+	appRunner := appconv.NewRunner(appconv.Options{
+		Agent:      ag,
+		Store:      st,
+		Model:      fm,
+		TitleModel: "cheap",
+		DMContext:  dmCtx,
+	})
+	defer drainAppRunner(appRunner, 5*time.Second)
+
+	auth, err := httpauth.NewAuthenticator(httpauth.Options{
+		Store:          authStore,
+		SessionTTL:     time.Hour,
+		InsecureCookie: true,
+		IPRateLimit:    rate.Limit(100),
+		IPBurst:        100,
+		LoginRateLimit: rate.Limit(100),
+		LoginBurst:     100,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	srv, err := httpapi.NewServer(httpapi.ServerOptions{
+		Auth:          auth,
+		Store:         st,
+		StaticFS:      web.DistFS(),
+		Conversations: appRunner,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
+	defer cancelDaemon()
+	addrCh := make(chan string, 1)
+	daemonDone := make(chan error, 1)
+	go func() {
+		daemonDone <- runDaemon(
+			daemonCtx,
+			"127.0.0.1:0",
+			srv,
+			nil,
+			time.Hour,
+			func(a net.Addr) { addrCh <- a.String() },
+			func(botCtx context.Context) error {
+				<-botCtx.Done()
+				return nil
+			},
+		)
+	}()
+	baseURL := "http://" + <-addrCh
+
+	// 1. Ana signs in, creates 'app' conversation (202), polls for turn 1 reply & async auto-title.
+	jarA, _ := cookiejar.New(nil)
+	clientA := &http.Client{Jar: jarA}
+	loginResp, err := clientA.Post(baseURL+"/api/auth/login", "application/json", strings.NewReader(`{"login_name":"ana","password":"e2e-passphrase-123"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("Ana login = (%v, %v)", loginResp, err)
+	}
+	loginResp.Body.Close()
+
+	createResp, err := clientA.Post(baseURL+"/api/conversations", "application/json", strings.NewReader(`{"message":"Clean up old task","client_message_id":"e2e-1"}`))
+	if err != nil || createResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("Ana POST /api/conversations = (%v, %v)", createResp, err)
+	}
+	var created struct {
+		Conversation struct {
+			ID          int64  `json:"id"`
+			Title       string `json:"title"`
+			TitleSource string `json:"title_source"`
+		} `json:"conversation"`
+		UserMessage struct {
+			ID int64 `json:"id"`
+		} `json:"user_message"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&created)
+	createResp.Body.Close()
+	if created.Conversation.TitleSource != store.TitleSourceFallback {
+		t.Fatalf("initial title_source = %q, want fallback", created.Conversation.TitleSource)
+	}
+
+	var assistantMsgID int64
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := clientA.Get(fmt.Sprintf("%s/api/conversations/%d/messages?after_id=%d", baseURL, created.Conversation.ID, created.UserMessage.ID))
+		if err != nil {
+			t.Fatalf("poll messages: %v", err)
+		}
+		var page struct {
+			Conversation struct {
+				Title       string `json:"title"`
+				TitleSource string `json:"title_source"`
+				ActiveTurn  bool   `json:"active_turn"`
+			} `json:"conversation"`
+			Messages []struct {
+				ID      int64  `json:"id"`
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&page)
+		r.Body.Close()
+		if !page.Conversation.ActiveTurn && page.Conversation.TitleSource == store.TitleSourceAuto && len(page.Messages) == 1 {
+			if page.Conversation.Title != "Task Cleanup" || page.Messages[0].Content != "Ready to help clean up tasks." {
+				t.Fatalf("unexpected page = %+v", page)
+			}
+			assistantMsgID = page.Messages[0].ID
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if assistantMsgID == 0 {
+		t.Fatal("timed out waiting for async reply + auto-title")
+	}
+
+	var sawChat, sawTitle bool
+	for _, mc := range st.ModelCalls(userAna) {
+		if mc.Purpose == store.ModelPurposeChat {
+			sawChat = true
+		}
+		if mc.Purpose == store.ModelPurposeTitle {
+			sawTitle = true
+		}
+	}
+	if !sawChat || !sawTitle {
+		t.Errorf("Ana model calls missing chat=%v title=%v", sawChat, sawTitle)
+	}
+
+	// 2. Follow-up critical tool call -> card sent to Telegram DM; task deleted only after Telegram Decide.
+	followResp, err := clientA.Post(fmt.Sprintf("%s/api/conversations/%d/messages", baseURL, created.Conversation.ID), "application/json", strings.NewReader(`{"message":"Delete Ana task"}`))
+	if err != nil || followResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("Ana POST follow-up = (%v, %v)", followResp, err)
+	}
+	followResp.Body.Close()
+
+	deadline = time.Now().Add(3 * time.Second)
+	var anaActionID string
+	for time.Now().Before(deadline) {
+		cardMu.Lock()
+		n := len(sentCards)
+		if n == 1 {
+			anaActionID = sentCards[0].action.ID
+		}
+		cardMu.Unlock()
+		if anaActionID != "" && !appRunner.IsTurnActive(userAna, created.Conversation.ID) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if anaActionID == "" {
+		t.Fatal("expected Telegram DM approval card for Ana's critical task_delete")
+	}
+	if tasks, _ := st.ListTasks(ctxAna, userAna, false); len(tasks) != 1 {
+		t.Fatalf("task deleted before Telegram approval: %+v", tasks)
+	}
+
+	decided, err := gate.Decide(ctxAna, userAna, anaActionID, approval.Approve)
+	if err != nil || decided.State != store.PendingExecuted {
+		t.Fatalf("gate.Decide = (%+v, %v)", decided, err)
+	}
+	if tasks, _ := st.ListTasks(ctxAna, userAna, false); len(tasks) != 0 {
+		t.Fatalf("expected Ana task deleted after Telegram approval, got %+v", tasks)
+	}
+	afterApproveResp, err := clientA.Get(fmt.Sprintf("%s/api/conversations/%d/messages?after_id=%d", baseURL, created.Conversation.ID, assistantMsgID))
+	if err != nil {
+		t.Fatalf("GET after approve: %v", err)
+	}
+	var postApprovePage struct {
+		Messages []struct {
+			Role string `json:"role"`
+		} `json:"messages"`
+	}
+	_ = json.NewDecoder(afterApproveResp.Body).Decode(&postApprovePage)
+	afterApproveResp.Body.Close()
+	var sawSystem bool
+	for _, m := range postApprovePage.Messages {
+		if m.Role == string(model.RoleSystem) {
+			sawSystem = true
+		}
+	}
+	if !sawSystem {
+		t.Fatalf("expected RoleSystem approval notice in 'app' transcript: %+v", postApprovePage.Messages)
+	}
+
+	// 3. Unlinked Ben triggers critical tool -> deferred card (no immediate send), guidance reply, retry delivers once linked.
+	jarB, _ := cookiejar.New(nil)
+	clientB := &http.Client{Jar: jarB}
+	loginB, err := clientB.Post(baseURL+"/api/auth/login", "application/json", strings.NewReader(`{"login_name":"ben","password":"e2e-passphrase-123"}`))
+	if err != nil || loginB.StatusCode != http.StatusOK {
+		t.Fatalf("Ben login = (%v, %v)", loginB, err)
+	}
+	loginB.Body.Close()
+
+	createB, err := clientB.Post(baseURL+"/api/conversations", "application/json", strings.NewReader(`{"message":"Delete Ben task"}`))
+	if err != nil || createB.StatusCode != http.StatusAccepted {
+		t.Fatalf("Ben POST /api/conversations = (%v, %v)", createB, err)
+	}
+	var createdBen struct {
+		Conversation struct {
+			ID int64 `json:"id"`
+		} `json:"conversation"`
+		UserMessage struct {
+			ID int64 `json:"id"`
+		} `json:"user_message"`
+	}
+	_ = json.NewDecoder(createB.Body).Decode(&createdBen)
+	createB.Body.Close()
+
+	deadline = time.Now().Add(3 * time.Second)
+	var benReply string
+	for time.Now().Before(deadline) {
+		r, _ := clientB.Get(fmt.Sprintf("%s/api/conversations/%d/messages?after_id=%d", baseURL, createdBen.Conversation.ID, createdBen.UserMessage.ID))
+		var page struct {
+			Conversation struct {
+				ActiveTurn bool `json:"active_turn"`
+			} `json:"conversation"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&page)
+		r.Body.Close()
+		if !page.Conversation.ActiveTurn && len(page.Messages) == 1 {
+			benReply = page.Messages[0].Content
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(benReply, "Message the Telegram bot first") {
+		t.Fatalf("Ben reply = %q, want link-Telegram guidance", benReply)
+	}
+	cardMu.Lock()
+	cardsBeforeLink := len(sentCards)
+	cardMu.Unlock()
+	if cardsBeforeLink != 1 {
+		t.Fatalf("sentCards before Ben links Telegram = %d, want 1 (deferred for Ben)", cardsBeforeLink)
+	}
+
+	// Link Ben's Telegram DM chat and invoke RetryUnsentCards -> deferred card delivers to chat 9002.
+	dmMu.Lock()
+	dmChats[userBen] = 9002
+	dmMu.Unlock()
+	if err := approval.RetryUnsentCards(context.Background(), st, cards, dmCtx, time.Now()); err != nil {
+		t.Fatalf("RetryUnsentCards: %v", err)
+	}
+	cardMu.Lock()
+	defer cardMu.Unlock()
+	if len(sentCards) != 2 || sentCards[1].chatID != 9002 {
+		t.Fatalf("sentCards after RetryUnsentCards = %+v, want chatID 9002", sentCards)
+	}
+
+	cancelDaemon()
+	select {
+	case err := <-daemonDone:
+		if err != nil {
+			t.Fatalf("runDaemon shutdown error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runDaemon did not shut down within 2s")
+	}
 }

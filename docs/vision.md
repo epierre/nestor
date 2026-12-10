@@ -197,15 +197,24 @@ archived OpenSpec changes in [`openspec/changes/archive/`](../openspec/changes/a
   transcripts, embedded zero-dependency vanilla TypeScript SPA (`web/`), and isolated `caddy` +
   Tailscale `*.ts.net` TLS reverse proxy in Compose
   ([`add-http-conversation-ui`](../openspec/changes/archive/2026-12-09-add-http-conversation-ui/)).
+- **Interactive first-party `app` conversations in Web UI (Slice 2):** Lazy `"New conversation"`
+  creation (`POST /api/conversations` with idempotent `client_message_id`), follow-up `'app'`
+  messaging (`POST /api/conversations/{id}/messages` with `409 turn_in_progress` busy gating),
+  cross-channel manual renaming (`PATCH /api/conversations/{id}`), bounded background turn execution
+  ([`internal/appconv`](../internal/appconv/runner.go)), asynchronous zero-tool `TITLE_MODEL`
+  auto-titling, `model_calls.purpose` attribution (`chat`, `web_search`, `briefing`, `title`),
+  and incremental `after_id` DOM-preserving polling implemented under
+  [`add-app-conversations`](../openspec/changes/add-app-conversations/) (pending archive); critical
+  action approvals remain routed exclusively to Telegram DM.
 
 ### Next milestones
 
 Each milestone is delivered through one or more OpenSpec changes:
 
-1. **First-party interactive Web UI (Slices 2+):** Extend the Slice 1 HTTP API and vanilla
-   TypeScript UI from read-only conversation viewing to channel-agnostic interactive chat, inline
-   pending approvals, and dedicated task/reminder/briefing/people/audit views. Telegram remains
-   supported and mandatory until a dedicated spec makes it optional.
+1. **First-party Web UI (Slices 3+):** Extend the Web UI from `'app'` conversations and
+   cross-channel viewing to inline pending approvals, messaging-channel decoupling (making
+   Telegram optional), and dedicated task/reminder/briefing/people/audit views. Telegram remains
+   supported and mandatory for critical action approvals until a dedicated spec makes it optional.
 2. **Runtime configurability and admin controls:** Implement the 3-tier configuration model,
    moving routine user settings (persona/tone preferences separate from core safety prompt rules,
    briefings, mail/OAuth connections, trusted contacts) and audited admin management out of static
@@ -226,7 +235,7 @@ Each milestone is delivered through one or more OpenSpec changes:
   ([`deploy/litellm.yaml`](../deploy/litellm.yaml)), which defines logical aliases (`cheap`,
   `strong`, `web-search`). Go code references aliases rather than provider model IDs (defaulting to
   `cheap` and `web-search` in [`internal/config/config.go`](../internal/config/config.go), with
-  `strong` selectable via `LLM_MODEL`/`BRIEFING_MODEL` and exercised in `evals/`).
+  `strong` selectable via `LLM_MODEL`/`BRIEFING_MODEL`/`TITLE_MODEL` and exercised in `evals/`).
 - **Mail:** Standard TLS-verified IMAP/SMTP behind one pluggable
   [`mail.Provider`](../internal/mail/provider.go) interface with per-user split encrypted
   credentials and a least-privilege indexer.

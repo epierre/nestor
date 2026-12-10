@@ -32,19 +32,23 @@ the only service given the Docker socket, starts one throwaway container per run
 
 ## Using Nestor
 
-Send it a text message on Telegram ([`internal/channel/telegram`](../internal/channel/telegram/telegram.go))
-or email your configured `nestor@` assistant address to chat, manage tasks, set reminders, configure
-or trigger proactive briefings (`briefing_list`, `briefing_configure`, `briefing_run`, plus
-scheduled Morning Plan and Afternoon Email Digest runs), search the web, save people notes,
-read/draft/search email, inspect Google Workspace/Maps, or run skills such as `weekly-review`.
+Send it a text message on Telegram ([`internal/channel/telegram`](../internal/channel/telegram/telegram.go)),
+email your configured `nestor@` assistant address, or open the first-party Web UI (`web/`) and
+click **New conversation** to start an interactive `app` conversation to chat, manage tasks, set
+reminders, configure or trigger proactive briefings (`briefing_list`, `briefing_configure`,
+`briefing_run`, plus scheduled Morning Plan and Afternoon Email Digest runs), search the web, save
+people notes, read/draft/search email, inspect Google Workspace/Maps, or run skills such as
+`weekly-review`. Telegram and email threads appear read-only in the Web UI, and any conversation on
+`app`, `telegram`, or `email` can be manually renamed inline.
 Critical actions (`task_delete`, `reminder_cancel`, `person_delete`, `mail_send`, Workspace write
 tools `create_event`, `update_event`, `delete_event`, `respond_to_event`, `update_doc`,
 `create_file`, `copy_file`, `propose_trusted_meeting`, and `notify_self` when
 `ENABLE_DEMO_TOOLS=true`) always post an inline Telegram approval card
-([`internal/approval`](../internal/approval/approval.go)) with **Approve** and **Reject** buttons;
+([`internal/approval`](../internal/approval/approval.go)) with **Approve** and **Reject** buttons
+(queued and retried until the user messages the Telegram bot if their DM chat is not linked yet);
 replying in chat to adjust the request supersedes the earlier proposal with a fresh card. `/new`
-starts a fresh Telegram conversation without clearing email threads. Other Telegram message types
-get a short notice, and messages from anyone not on the allowlist are ignored and logged.
+starts a fresh Telegram conversation without clearing `app` or email threads. Other Telegram message
+types get a short notice, and messages from anyone not on the allowlist are ignored and logged.
 
 ## Querying the call and audit tables
 
@@ -66,8 +70,26 @@ docker compose -f deploy/docker-compose.yml exec postgres psql -U nestor nestor
 The latest calls:
 
 ```sql
-SELECT started_at, user_id, model, status, latency_ms, prompt_tokens, completion_tokens, cost_usd, error
+SELECT started_at, user_id, model, purpose, status, latency_ms, prompt_tokens, completion_tokens, cost_usd, error
 FROM model_calls ORDER BY started_at DESC LIMIT 20;
+```
+
+Call and cost breakdown by purpose (`chat`, `web_search`, `briefing`, `title`):
+
+```sql
+SELECT purpose, status, count(*) AS calls, sum(cost_usd) AS cost_usd
+FROM model_calls
+GROUP BY purpose, status
+ORDER BY purpose, status;
+```
+
+Recent interactive Web UI (`app`) conversations and any out-of-band turn errors:
+
+```sql
+SELECT id, user_id, title_source, length(title) AS title_len, message_count, activity_at, last_turn_error
+FROM conversations
+WHERE channel = 'app'
+ORDER BY activity_at DESC LIMIT 20;
 ```
 
 What each user has spent (`cost_usd` is null when the proxy reports no cost, so this total can be
@@ -126,9 +148,11 @@ docker compose -f deploy/docker-compose.yml exec nestor /nestor auth disable 1
 ## Reading the logs
 
 Logs are JSON lines. All lines for one message or HTTP request share a `request_id` and `user_id`
-(once authenticated), and they never contain message text, conversation previews, `thread_key`
-values, passwords, cookies, or session tokens. HTTP access logs record `method`, static `route`
-pattern, `status`, and `latency_ms`; auth events record `event` (`login_ok`, `login_failed`,
+(once authenticated), and they never contain message text, conversation titles or previews,
+`last_turn_error` text, `thread_key` values, passwords, cookies, or session tokens. HTTP access
+logs record `method`, static `route` pattern, `status`, and `latency_ms`; background `'app'`
+workers emit `origin_request_id`, `turn_id`, `conversation_id`, and `purpose` (`chat` or `title`);
+auth events record `event` (`login_ok`, `login_failed`,
 `login_rate_limited`, `login_shed`, `logout`, `session_rejected`) and bounded `reason` codes. To
 follow one message or HTTP request:
 
@@ -180,7 +204,7 @@ with `nestor` (outbound HTTPS to upstream APIs, read-only rootfs, user `65532:65
 `go test ./deploy/` ([`deploy/compose_test.go`](../deploy/compose_test.go)) verifies `mcp`, `mcp-egress`,
 `tailscale` / `caddy` / `web` internal network isolation (`TestMCPServersIsolated`,
 `TestMCPEgressServersIsolated`, `TestTailscaleSidecarAndCaddyIsolated`,
-`TestNestorHTTPConfigScopedAndZeroPublishedPorts`, `TestComposeConfigValid`), as well as `sandboxd`,
+`TestNestorHTTPConfigScopedAndZeroPublishedPorts`, `TestTitleModelScopedToNestor`, `TestComposeConfigValid`), as well as `sandboxd`,
 `mail-indexer`, secret scoping, LiteLLM `web-search`, system prompt, and briefings isolation. If the
 Web UI is unreachable over Tailscale or TLS handshakes fail, inspect
 `docker compose -f deploy/docker-compose.yml logs tailscale` and
