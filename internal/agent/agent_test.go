@@ -28,6 +28,7 @@ import (
 	mcpconfig "github.com/epierre/nestor/internal/mcp/config"
 	"github.com/epierre/nestor/internal/model"
 	"github.com/epierre/nestor/internal/obs"
+	"github.com/epierre/nestor/internal/reminders"
 	"github.com/epierre/nestor/internal/skills"
 	"github.com/epierre/nestor/internal/store"
 	"github.com/epierre/nestor/internal/testutil"
@@ -2446,5 +2447,191 @@ func TestAgentSurfacesOpenTrustedIntakeTasksAsData(t *testing.T) {
 	}
 	if !sawData {
 		t.Error("expected open trusted-contact intake task to be surfaced as [data] RoleTool message")
+	}
+}
+
+func TestHandleAppTurnTreatsSlashNewAsTextAndSurfacesTrustedIntake(t *testing.T) {
+	st := testutil.NewFakeStore()
+	const user identity.UserID = 21
+	ctx := identity.WithUser(context.Background(), user)
+
+	tgConv, err := st.ActiveConversation(ctx, user)
+	if err != nil {
+		t.Fatalf("ActiveConversation: %v", err)
+	}
+	if _, err := st.AppendMessage(ctx, user, tgConv.ID, model.RoleUser, "tg hello"); err != nil {
+		t.Fatalf("AppendMessage tg: %v", err)
+	}
+	if _, err := st.AddTask(ctx, user, store.Task{Title: "[From Alice] Review contract (thread <m1>)"}); err != nil {
+		t.Fatalf("AddTask: %v", err)
+	}
+
+	appConv, _, _, err := st.CreateAppConversation(ctx, user, "/new", "/new", "")
+	if err != nil {
+		t.Fatalf("CreateAppConversation: %v", err)
+	}
+
+	client := &testutil.FakeModel{Reply: func(model.CompletionRequest) (model.CompletionResponse, error) {
+		return model.CompletionResponse{Content: "Handled /new literally."}, nil
+	}}
+
+	// Holding the Telegram user-global ConversationLocker must NOT block HandleAppTurn.
+	locker := NewConversationLocker()
+	unlockTG := locker.Lock(user)
+	defer unlockTG()
+
+	opts := testOptions()
+	opts.ConversationLock = locker
+	a := New(client, st, opts)
+
+	dmCtx := channel.WithChat(ctx, 88801)
+	out, err := a.HandleAppTurn(dmCtx, appConv.ID)
+	if err != nil {
+		t.Fatalf("HandleAppTurn: %v", err)
+	}
+	if out.Reply != "Handled /new literally." || out.TurnNotice != "" {
+		t.Fatalf("outcome = %+v", out)
+	}
+
+	// Telegram conversation remains open and untouched.
+	gotTG, err := st.ActiveConversation(ctx, user)
+	if err != nil || gotTG.ID != tgConv.ID || gotTG.EndedAt != nil {
+		t.Fatalf("tgConv = %+v (%v), want unchanged open conv %d", gotTG, err, tgConv.ID)
+	}
+
+	// App messages were not double-appended: exactly 1 user "/new" + 1 assistant reply.
+	appMsgs, err := st.RecentMessages(ctx, user, appConv.ID, 10)
+	if err != nil || len(appMsgs) != 2 || appMsgs[0].Content != "/new" || appMsgs[1].Content != "Handled /new literally." {
+		t.Fatalf("appMsgs = %+v (%v)", appMsgs, err)
+	}
+
+	// Verify model request includes ChannelApp guidance, literal /new, and [data]-marked intake task.
+	reqs := client.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d, want 1", len(reqs))
+	}
+	var sawSysApp, sawUserSlashNew, sawDataIntake bool
+	for _, m := range reqs[0].Messages {
+		if m.Role == model.RoleSystem {
+			if strings.Contains(strings.ToLower(m.Content), "app conversation") {
+				sawSysApp = true
+			}
+			if strings.Contains(m.Content, "[From Alice]") {
+				t.Errorf("intake task leaked into system message: %s", m.Content)
+			}
+		}
+		if m.Role == model.RoleUser {
+			if m.Content == "/new" {
+				sawUserSlashNew = true
+			}
+			if strings.Contains(m.Content, "[From Alice]") {
+				t.Errorf("intake task leaked into user message: %s", m.Content)
+			}
+		}
+		if m.Role == model.RoleTool && strings.Contains(m.Content, "[data]") && strings.Contains(m.Content, "[From Alice] Review contract") {
+			sawDataIntake = true
+		}
+	}
+	if !sawSysApp || !sawUserSlashNew || !sawDataIntake {
+		t.Errorf("sawSysApp=%v sawUserSlashNew=%v sawDataIntake=%v", sawSysApp, sawUserSlashNew, sawDataIntake)
+	}
+
+	// ModelCalls records Purpose == ModelPurposeChat.
+	mcalls := st.ModelCalls(user)
+	if len(mcalls) != 1 || mcalls[0].Purpose != store.ModelPurposeChat || mcalls[0].ConversationID != appConv.ID {
+		t.Errorf("mcalls = %+v", mcalls)
+	}
+}
+
+func TestHandleAppTurnWithoutTelegramChatIDGuidesUserOnApprovalAndReminder(t *testing.T) {
+	st := testutil.NewFakeStore()
+	const user identity.UserID = 22
+	ctx := identity.WithUser(context.Background(), user)
+
+	reg := tools.NewRegistry()
+	var criticalExecuted atomic.Bool
+	_ = tools.RegisterDemoTools(reg, true, func(context.Context, identity.UserID, string) error {
+		criticalExecuted.Store(true)
+		return nil
+	})
+	for _, tl := range reminders.Tools(st, time.UTC, time.Now) {
+		_ = reg.Register(tl)
+	}
+
+	gate := approval.New(st, reg, time.Hour)
+	cards := &recordingCardSender{onSend: func(context.Context, store.PendingAction) error {
+		return errors.New("should not send card without dm chat")
+	}}
+
+	appConv, _, _, err := st.CreateAppConversation(ctx, user, "Check time and notify me", "Check time", "")
+	if err != nil {
+		t.Fatalf("CreateAppConversation: %v", err)
+	}
+
+	step := 0
+	var toolResults []string
+	client := &testutil.FakeModel{Reply: func(req model.CompletionRequest) (model.CompletionResponse, error) {
+		for _, m := range req.Messages {
+			if m.Role == model.RoleTool {
+				toolResults = append(toolResults, m.Content)
+			}
+		}
+		step++
+		switch step {
+		case 1:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID: "t_time", Name: "current_time", Arguments: json.RawMessage(`{}`),
+			}}}, nil
+		case 2:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID: "t_rem", Name: "reminder_add", Arguments: json.RawMessage(`{"text":"Dentist","due":"2099-01-01 15:00"}`),
+			}}}, nil
+		case 3:
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID: "t_notify", Name: "notify_self", Arguments: json.RawMessage(`{"text":"hello"}`),
+			}}}, nil
+		default:
+			return model.CompletionResponse{Content: "Please message the Telegram bot first to approve."}, nil
+		}
+	}}
+
+	opts := testOptions()
+	opts.Tools = reg
+	opts.Approvals = gate
+	opts.Cards = cards
+	a := New(client, st, opts)
+
+	// Intentionally pass ctx WITHOUT channel.WithChat (simulating unlinked Telegram DM).
+	out, err := a.HandleAppTurn(ctx, appConv.ID)
+	if err != nil {
+		t.Fatalf("HandleAppTurn: %v", err)
+	}
+	if criticalExecuted.Load() {
+		t.Fatal("critical tool executed without approval")
+	}
+	if out.Reply != "Please message the Telegram bot first to approve." {
+		t.Fatalf("reply = %q", out.Reply)
+	}
+	pending := st.PendingActions(user)
+	if len(pending) != 1 || pending[0].CardSentAt != nil {
+		t.Fatalf("pending = %+v, want 1 unsent pending action", pending)
+	}
+	if rems, err := st.ListReminders(ctx, user); err != nil || len(rems) != 0 {
+		t.Fatalf("reminders = %+v (%v), want 0 created without Telegram DM chat", rems, err)
+	}
+	var sawTimeResult, sawReminderGuidance, sawDMGuidance bool
+	for _, r := range toolResults {
+		if strings.Contains(r, "UTC") || strings.Contains(r, "202") {
+			sawTimeResult = true
+		}
+		if strings.Contains(strings.ToLower(r), "message the telegram bot first so reminders can be delivered") {
+			sawReminderGuidance = true
+		}
+		if strings.Contains(r, "pending approval "+pending[0].ID) && strings.Contains(strings.ToLower(r), "message the telegram bot first") {
+			sawDMGuidance = true
+		}
+	}
+	if !sawTimeResult || !sawReminderGuidance || !sawDMGuidance {
+		t.Errorf("sawTimeResult=%v sawReminderGuidance=%v sawDMGuidance=%v toolResults=%v", sawTimeResult, sawReminderGuidance, sawDMGuidance, toolResults)
 	}
 }

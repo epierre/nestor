@@ -17,6 +17,7 @@ import (
 const (
 	defaultLLMModel                 = "cheap"
 	defaultWebSearchModel           = "web-search"
+	defaultTitleModel               = "cheap"
 	defaultHistoryLimit             = 30
 	defaultMaxLoopIterations        = 8
 	defaultApprovalTTL              = 24 * time.Hour
@@ -44,6 +45,7 @@ type Config struct {
 	LLMAPIKey            string
 	LLMModel             string
 	WebSearchModel       string
+	TitleModel           string
 	HistoryLimit         int
 	MaxLoopIterations    int
 	EnableDemoTools      bool
@@ -152,6 +154,7 @@ func Load(getenv func(string) string) (Config, error) {
 		LLMAPIKey:                required("LLM_API_KEY"),
 		LLMModel:                 get("LLM_MODEL"),
 		WebSearchModel:           get("WEB_SEARCH_MODEL"),
+		TitleModel:               get("TITLE_MODEL"),
 		HistoryLimit:             positiveInt("HISTORY_LIMIT", defaultHistoryLimit),
 		MaxLoopIterations:        positiveInt("MAX_LOOP_ITERATIONS", defaultMaxLoopIterations),
 		EnableDemoTools:          boolean("ENABLE_DEMO_TOOLS", false),
@@ -175,6 +178,9 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if cfg.WebSearchModel == "" {
 		cfg.WebSearchModel = defaultWebSearchModel
+	}
+	if cfg.TitleModel == "" {
+		cfg.TitleModel = defaultTitleModel
 	}
 	cfg.Timezone = get("TIMEZONE")
 	if cfg.Timezone == "" {

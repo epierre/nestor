@@ -176,6 +176,7 @@ func (t *Tool) recordCalls(ctx context.Context, user identity.UserID, conversati
 		call := store.ModelCall{
 			ConversationID: conversationID,
 			Model:          t.opts.Model,
+			Purpose:        store.ModelPurposeWebSearch,
 			StartedAt:      attempt.StartedAt,
 			Latency:        attempt.Latency,
 			Status:         store.CallStatusOK,
@@ -197,7 +198,7 @@ func (t *Tool) recordCalls(ctx context.Context, user identity.UserID, conversati
 			return fmt.Errorf("record model call: %w", err)
 		}
 		slog.InfoContext(ctx, "model call finished",
-			"model", call.Model, "status", call.Status, "latency_ms", call.Latency.Milliseconds())
+			"model", call.Model, "purpose", call.Purpose, "status", call.Status, "latency_ms", call.Latency.Milliseconds())
 	}
 	return nil
 }

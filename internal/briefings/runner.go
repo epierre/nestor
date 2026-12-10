@@ -297,6 +297,7 @@ func (r *Runner) recordModelAttempts(ctx context.Context, user identity.UserID, 
 		call := store.ModelCall{
 			ConversationID: conversationID,
 			Model:          r.modelAlias,
+			Purpose:        store.ModelPurposeBriefing,
 			StartedAt:      att.StartedAt,
 			Latency:        att.Latency,
 			Status:         store.CallStatusOK,

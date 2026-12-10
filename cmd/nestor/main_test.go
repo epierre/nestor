@@ -556,7 +556,7 @@ func TestAdminSubcommandsSkipPromptAndBriefingsFiles(t *testing.T) {
 		if k == "DATABASE_URL" {
 			return "postgres://nestor:pw@127.0.0.1:1/nestor?connect_timeout=1"
 		}
-		// Explicitly leave SYSTEM_PROMPT_FILE, BRIEFINGS_DIR, TELEGRAM_BOT_TOKEN, LLM_*, CREDENTIALS_KEY unset.
+		// Explicitly leave SYSTEM_PROMPT_FILE, BRIEFINGS_DIR, TITLE_MODEL, TELEGRAM_BOT_TOKEN, LLM_*, CREDENTIALS_KEY unset.
 		return ""
 	}
 	fullBotEnv := func(k string) string {
@@ -623,6 +623,77 @@ func TestAdminSubcommandsSkipPromptAndBriefingsFiles(t *testing.T) {
 			t.Fatalf("skillsCommand: %v", err)
 		}
 	})
+}
+
+func TestRetryUnsentCardsRunsWithoutCredentialsKey(t *testing.T) {
+	st := testutil.NewFakeStore()
+	const user identity.UserID = 1
+	ctx := identity.WithUser(context.Background(), user)
+	appConv, _, _, err := st.CreateAppConversation(ctx, user, "send email", "send email", "")
+	if err != nil {
+		t.Fatalf("CreateAppConversation: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := st.ProposeAction(ctx, user, store.PendingAction{
+		ID:             "unsent-no-creds",
+		ConversationID: &appConv.ID,
+		ToolName:       "notify_self",
+		ArgsJSON:       json.RawMessage(`{"text":"hi"}`),
+		ArgsHash:       "h",
+		Preview:        "Notify hi",
+		State:          store.PendingProposed,
+		CreatedAt:      now,
+		ExpiresAt:      now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("ProposeAction: %v", err)
+	}
+
+	delivered := make(chan int64, 4)
+	cards := &dmRecordingCardSender{onSend: func(c context.Context, _ store.PendingAction) error {
+		chatID, _ := channel.ChatFrom(c)
+		delivered <- chatID
+		return nil
+	}}
+	dmCtx := func(c context.Context, _ identity.UserID) (context.Context, error) {
+		return channel.WithChat(c, 77701), nil
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// sealer is nil (CREDENTIALS_KEY unset): startCardRetrySweeper must still run periodically.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		startCardRetrySweeper(runCtx, nil, st, cards, dmCtx, 10*time.Millisecond)
+	}()
+
+	select {
+	case chatID := <-delivered:
+		if chatID != 77701 {
+			t.Fatalf("delivered chatID = %d, want 77701", chatID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for RetryUnsentCards sweep without CREDENTIALS_KEY")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("card retry sweeper did not exit on cancel")
+	}
+
+	got, err := st.GetPendingAction(ctx, user, "unsent-no-creds")
+	if err != nil || got.CardSentAt == nil || got.NotifyChatID != 77701 {
+		t.Fatalf("pending action after retry = (%+v, %v), want CardSentAt set and NotifyChatID=77701", got, err)
+	}
+}
+
+type dmRecordingCardSender struct {
+	onSend func(context.Context, store.PendingAction) error
+}
+
+func (d *dmRecordingCardSender) SendApprovalCard(ctx context.Context, action store.PendingAction) error {
+	return d.onSend(ctx, action)
 }
 
 type fakeCardSender struct {

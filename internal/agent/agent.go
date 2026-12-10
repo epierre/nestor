@@ -125,6 +125,14 @@ func New(client model.ModelClient, st store.Store, opts Options) *Agent {
 	return &Agent{client: client, store: st, opts: opts}
 }
 
+// AppTurnOutcome describes the result of running a detached first-party 'app' conversation turn.
+// When TurnNotice is non-empty, the turn failed with a model/iteration notice and no assistant
+// message was written to messages.
+type AppTurnOutcome struct {
+	Reply      string
+	TurnNotice string
+}
+
 // HandleMessage stores text in the active conversation of the user carried by ctx, and returns and
 // stores the model's reply. A failed or runaway model call yields a notice for the user, which is
 // not stored so that the model never reads it as its own words. An error means the message could
@@ -170,6 +178,26 @@ func (a *Agent) HandleTrustedThread(ctx context.Context, conversationID int64, c
 	return a.handleThread(ctx, conversationID, convStarted, store.ChannelTrustedEmail, userStub, dataPayload)
 }
 
+// HandleAppTurn runs one turn of an existing first-party 'app' conversation whose user message has
+// already been persisted. It never acquires Telegram's user-global ConversationLocker, never
+// intercepts /new, skips synchronous card resends, and separates terminal failure notices from replies.
+func (a *Agent) HandleAppTurn(ctx context.Context, conversationID int64) (AppTurnOutcome, error) {
+	user, err := identity.UserFrom(ctx)
+	if err != nil {
+		return AppTurnOutcome{}, fmt.Errorf("handle app turn: %w", err)
+	}
+	summary, err := a.store.GetConversationSummary(ctx, user, conversationID)
+	if err != nil {
+		return AppTurnOutcome{}, fmt.Errorf("load app conversation: %w", err)
+	}
+	if summary.Channel != store.ChannelApp {
+		return AppTurnOutcome{}, store.ErrConversationNotFound
+	}
+	ctx = approval.WithTurn(ctx)
+	ctx = store.WithConversation(ctx, conversationID)
+	return a.runConversationWithOutcome(ctx, user, conversationID, summary.StartedAt, store.ChannelApp)
+}
+
 func (a *Agent) handleThread(ctx context.Context, conversationID int64, convStarted time.Time, ch, userText, dataPayload string) (string, error) {
 	user, err := identity.UserFrom(ctx)
 	if err != nil {
@@ -190,17 +218,28 @@ func (a *Agent) handleThread(ctx context.Context, conversationID int64, convStar
 }
 
 func (a *Agent) runConversation(ctx context.Context, user identity.UserID, conversationID int64, convStarted time.Time, ch string) (string, error) {
+	out, err := a.runConversationWithOutcome(ctx, user, conversationID, convStarted, ch)
+	if err != nil {
+		return "", err
+	}
+	if out.TurnNotice != "" {
+		return out.TurnNotice, nil
+	}
+	return out.Reply, nil
+}
+
+func (a *Agent) runConversationWithOutcome(ctx context.Context, user identity.UserID, conversationID int64, convStarted time.Time, ch string) (AppTurnOutcome, error) {
 	history, err := a.store.RecentMessages(ctx, user, conversationID, a.opts.HistoryLimit)
 	if err != nil {
-		return "", fmt.Errorf("load history: %w", err)
+		return AppTurnOutcome{}, fmt.Errorf("load history: %w", err)
 	}
 	proposed, err := a.store.ProposedActions(ctx, user, a.now())
 	if err != nil {
-		return "", fmt.Errorf("load proposed actions: %w", err)
+		return AppTurnOutcome{}, fmt.Errorf("load proposed actions: %w", err)
 	}
 
 	messages := a.prompt(user, history, convStarted, proposed, ch, conversationID)
-	if ch == store.ChannelTelegram {
+	if ch == store.ChannelTelegram || ch == store.ChannelApp {
 		messages = a.appendTrustedIntakeContext(ctx, user, messages)
 	}
 	var modelTools []model.Tool
@@ -216,29 +255,29 @@ func (a *Agent) runConversation(ctx context.Context, user identity.UserID, conve
 		})
 		modelCallID, err := a.recordCalls(ctx, user, conversationID, resp)
 		if err != nil {
-			return "", err
+			return AppTurnOutcome{}, err
 		}
 		if callErr != nil {
 			slog.ErrorContext(ctx, "model call failed", "error", callErr)
-			return noticeModelFailure, nil
+			return AppTurnOutcome{TurnNotice: noticeModelFailure}, nil
 		}
 		if len(resp.ToolCalls) == 0 {
 			if _, err := a.store.AppendMessage(ctx, user, conversationID, model.RoleAssistant, resp.Content); err != nil {
-				return "", fmt.Errorf("store reply: %w", err)
+				return AppTurnOutcome{}, fmt.Errorf("store reply: %w", err)
 			}
-			return resp.Content, nil
+			return AppTurnOutcome{Reply: resp.Content}, nil
 		}
 		if a.opts.Tools == nil {
 			messages = appendToolRefusals(messages, resp)
 		} else {
-			messages, err = a.dispatchToolCalls(ctx, user, conversationID, modelCallID, messages, resp)
+			messages, err = a.dispatchToolCalls(ctx, user, conversationID, modelCallID, ch, messages, resp)
 			if err != nil {
-				return "", err
+				return AppTurnOutcome{}, err
 			}
 		}
 	}
 	slog.WarnContext(ctx, "model call limit reached", "max_iterations", a.opts.MaxIterations)
-	return noticeLoopLimit, nil
+	return AppTurnOutcome{TurnNotice: noticeLoopLimit}, nil
 }
 
 // recordCalls writes one call log row per attempt, so a retried call shows as two calls, and
@@ -250,6 +289,7 @@ func (a *Agent) recordCalls(ctx context.Context, user identity.UserID, conversat
 		call := store.ModelCall{
 			ConversationID: conversationID,
 			Model:          a.opts.Model,
+			Purpose:        store.ModelPurposeChat,
 			StartedAt:      attempt.StartedAt,
 			Latency:        attempt.Latency,
 			Status:         store.CallStatusOK,
@@ -273,7 +313,7 @@ func (a *Agent) recordCalls(ctx context.Context, user identity.UserID, conversat
 		}
 		lastID = &id
 		slog.InfoContext(ctx, "model call finished",
-			"model", call.Model, "status", call.Status, "latency_ms", call.Latency.Milliseconds())
+			"model", call.Model, "purpose", call.Purpose, "status", call.Status, "latency_ms", call.Latency.Milliseconds())
 	}
 	return lastID, nil
 }
@@ -307,7 +347,7 @@ func appendToolRefusals(messages []model.Message, resp model.CompletionResponse)
 	return messages
 }
 
-func (a *Agent) dispatchToolCalls(ctx context.Context, user identity.UserID, conversationID int64, modelCallID *int64, messages []model.Message, resp model.CompletionResponse) ([]model.Message, error) {
+func (a *Agent) dispatchToolCalls(ctx context.Context, user identity.UserID, conversationID int64, modelCallID *int64, ch string, messages []model.Message, resp model.CompletionResponse) ([]model.Message, error) {
 	messages = append(messages, model.Message{
 		Role:      model.RoleAssistant,
 		ToolCalls: resp.ToolCalls,
@@ -422,7 +462,16 @@ func (a *Agent) dispatchToolCalls(ctx context.Context, user identity.UserID, con
 				return nil, fmt.Errorf("link action tool call: %w", err)
 			}
 			proposed.ToolCallID = &toolCallID
-			a.showCard(ctx, user, *proposed)
+			if ch == store.ChannelApp {
+				if _, hasChat := channel.ChatFrom(ctx); !hasChat {
+					slog.WarnContext(ctx, "approval card deferred: no linked telegram dm chat", "action_id", proposed.ID)
+					content = tools.MarkData("pending approval " + proposed.ID + " (no linked Telegram DM chat yet: tell the user to message the Telegram bot first so the approval card can be delivered)")
+				} else {
+					a.showCard(ctx, user, *proposed)
+				}
+			} else {
+				a.showCard(ctx, user, *proposed)
+			}
 		}
 		logArgs := []any{"tool", call.Name, "risk", risk, "status", status, "latency_ms", latency.Milliseconds()}
 		if reason != "" {
@@ -514,8 +563,11 @@ func (a *Agent) systemPrompt(user identity.UserID, ch string) string {
 			parts = append(parts, block)
 		}
 	}
-	if ch == store.ChannelEmail {
+	switch ch {
+	case store.ChannelEmail:
 		parts = append(parts, "Channel: email thread. Reply concisely in plain text for email; critical approvals and reminders still route to Telegram.")
+	case store.ChannelApp:
+		parts = append(parts, "Channel: first-party Web UI app conversation. Reply clearly in plain text; critical action approvals and reminders deliver to Telegram DM.")
 	}
 	return strings.Join(parts, "\n")
 }

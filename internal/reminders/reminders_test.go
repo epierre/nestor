@@ -296,3 +296,28 @@ func TestEmailTurnReminderStoresTelegramDMChatID(t *testing.T) {
 		t.Fatalf("stored reminders = %+v (%v), want ChatID=%d", list, err, dmChat)
 	}
 }
+
+func TestAppTurnReminderWithoutTelegramChatGuidesUser(t *testing.T) {
+	st := testutil.NewFakeStore()
+	loc, _ := time.LoadLocation("Europe/Zurich")
+	now := time.Date(2026, 11, 30, 10, 0, 0, 0, loc)
+
+	reg := tools.NewRegistry()
+	for _, tl := range Tools(st, loc, func() time.Time { return now }) {
+		_ = reg.Register(tl)
+	}
+	const user identity.UserID = 9
+	ctx := identity.WithUser(context.Background(), user)
+	addTool, err := reg.Lookup("reminder_add")
+	if err != nil {
+		t.Fatalf("Lookup reminder_add: %v", err)
+	}
+	_, err = addTool.Execute(ctx, json.RawMessage(`{"text":"Dentist","due":"15:00"}`))
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "message the telegram bot first") {
+		t.Fatalf("Execute without chat err = %v, want guidance to message the Telegram bot first", err)
+	}
+	list, err := st.ListReminders(ctx, user)
+	if err != nil || len(list) != 0 {
+		t.Fatalf("stored reminders = %+v (%v), want 0", list, err)
+	}
+}

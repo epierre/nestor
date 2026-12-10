@@ -235,6 +235,8 @@ func run() error {
 			Log:        slog.Default(),
 		}
 		go mailintake.RunListenerAndSweeper(ctx, cfg.DatabaseURL, intakeWorker, st, bot, bot.ContextWithDMChat, cfg.MailIntakeSweepInterval, slog.Default())
+	} else {
+		go startCardRetrySweeper(ctx, sealer, st, bot, bot.ContextWithDMChat, cfg.MailIntakeSweepInterval)
 	}
 
 	var httpHandler http.Handler
@@ -422,10 +424,24 @@ func notifySelf(notifier chatNotifier) tools.MessageSender {
 	return func(ctx context.Context, _ identity.UserID, text string) error {
 		chatID, ok := channel.ChatFrom(ctx)
 		if !ok {
-			return errors.New("notify_self: no chat in the request")
+			return errors.New("notify_self: no linked Telegram DM chat; message the Telegram bot first")
 		}
 		return notifier.Notify(ctx, chatID, text)
 	}
+}
+
+func startCardRetrySweeper(
+	ctx context.Context,
+	sealer *credentials.Sealer,
+	st store.Store,
+	cards approval.CardSender,
+	dmCtx func(context.Context, identity.UserID) (context.Context, error),
+	every time.Duration,
+) {
+	if sealer != nil {
+		return
+	}
+	approval.RunCardRetries(ctx, st, cards, dmCtx, every)
 }
 
 // loadSystemPrompt validates SYSTEM_PROMPT_FILE and logs content-free provenance metadata.

@@ -51,6 +51,7 @@ func TestLoadValid(t *testing.T) {
 		LLMAPIKey:                testAPIKey,
 		LLMModel:                 "strong",
 		WebSearchModel:           "web-search",
+		TitleModel:               "cheap",
 		HistoryLimit:             12,
 		MaxLoopIterations:        3,
 		ApprovalTTL:              24 * time.Hour,
@@ -72,9 +73,36 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.LLMModel != "cheap" || cfg.WebSearchModel != "web-search" || cfg.HistoryLimit != 30 || cfg.MaxLoopIterations != 8 {
-		t.Errorf("unexpected defaults: model=%q web_search=%q history=%d iterations=%d",
-			cfg.LLMModel, cfg.WebSearchModel, cfg.HistoryLimit, cfg.MaxLoopIterations)
+	if cfg.LLMModel != "cheap" || cfg.WebSearchModel != "web-search" || cfg.TitleModel != "cheap" || cfg.HistoryLimit != 30 || cfg.MaxLoopIterations != 8 {
+		t.Errorf("unexpected defaults: model=%q web_search=%q title=%q history=%d iterations=%d",
+			cfg.LLMModel, cfg.WebSearchModel, cfg.TitleModel, cfg.HistoryLimit, cfg.MaxLoopIterations)
+	}
+}
+
+func TestLoadConfigTitleModelDefaultAndCLIExemption(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{"unset", "", "cheap"},
+		{"whitespace", "   ", "cheap"},
+		{"custom override", "strong", "strong"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			if tt.value != "" {
+				env["TITLE_MODEL"] = tt.value
+			}
+			cfg, err := load(env)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.TitleModel != tt.want {
+				t.Errorf("TitleModel = %q, want %q", cfg.TitleModel, tt.want)
+			}
+		})
 	}
 }
 
