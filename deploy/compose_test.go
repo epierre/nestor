@@ -807,3 +807,49 @@ func TestComposeConfigValid(t *testing.T) {
 		}
 	}
 }
+
+func TestTitleModelScopedToNestor(t *testing.T) {
+	raw, err := os.ReadFile("docker-compose.yml")
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	var c compose
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatalf("parse docker-compose.yml: %v", err)
+	}
+
+	nestorEnv := c.Services["nestor"].Environment
+	if got := nestorEnv["TITLE_MODEL"]; got != "${TITLE_MODEL:-}" {
+		t.Errorf("nestor.environment[TITLE_MODEL] = %q, want %q", got, "${TITLE_MODEL:-}")
+	}
+
+	for name, s := range c.Services {
+		if name == "nestor" {
+			continue
+		}
+		if _, ok := s.Environment["TITLE_MODEL"]; ok {
+			t.Errorf("service %s must not receive TITLE_MODEL", name)
+		}
+	}
+
+	envRaw, err := os.ReadFile(".env.example")
+	if err != nil {
+		t.Fatalf("read .env.example: %v", err)
+	}
+	var foundTitleModel bool
+	for _, line := range strings.Split(string(envRaw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(trimmed, "="); ok && strings.TrimSpace(k) == "TITLE_MODEL" {
+			foundTitleModel = true
+			if strings.TrimSpace(v) != "" {
+				t.Errorf(".env.example TITLE_MODEL = %q, want empty default", v)
+			}
+		}
+	}
+	if !foundTitleModel {
+		t.Error(".env.example missing TITLE_MODEL=")
+	}
+}

@@ -3,6 +3,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -10,33 +11,55 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/time/rate"
 
 	"github.com/epierre/nestor/internal/httpauth"
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/store"
 )
 
+const (
+	defaultWriteRateLimit rate.Limit = 1
+	defaultWriteBurst                = 10
+	maxWriteLimiterUsers             = 4096
+)
+
+// ConversationService executes and tracks detached background turns for first-party 'app'
+// conversations without coupling httpapi to agent or channel implementations.
+type ConversationService interface {
+	IsTurnActive(user identity.UserID, conversationID int64) bool
+	RunNewConversation(ctx context.Context, user identity.UserID, originRequestID string, createFn func() (store.ConversationSummary, store.Message, bool, error), firstMessageForTitle string) (store.ConversationSummary, store.Message, bool, error)
+	RunExistingConversationTurn(ctx context.Context, user identity.UserID, conversationID int64, originRequestID string, appendFn func() (store.ConversationSummary, store.Message, error)) (store.ConversationSummary, store.Message, error)
+}
+
 // ServerOptions configures the HTTP REST and static UI server.
 type ServerOptions struct {
-	Auth     *httpauth.Authenticator
-	Store    store.Store
-	StaticFS fs.FS
-	Logger   *slog.Logger
+	Auth           *httpauth.Authenticator
+	Store          store.Store
+	StaticFS       fs.FS
+	Conversations  ConversationService
+	WriteRateLimit rate.Limit
+	WriteBurst     int
+	Logger         *slog.Logger
 }
 
 // Server serves /api/... JSON endpoints and static browser assets.
 type Server struct {
-	auth     *httpauth.Authenticator
-	store    store.Store
-	staticFS fs.FS
-	logger   *slog.Logger
-	handler  http.Handler
+	auth          *httpauth.Authenticator
+	store         store.Store
+	staticFS      fs.FS
+	conversations ConversationService
+	writeLimiter  *httpauth.KeyedLimiter
+	logger        *slog.Logger
+	handler       http.Handler
 }
 
 // NewServer builds an HTTP handler enforcing security headers, CSRF protection, authentication,
-// user-scoped read-only conversation endpoints, and static UI asset serving.
+// user-scoped conversation endpoints, and static UI asset serving.
 func NewServer(opts ServerOptions) (*Server, error) {
 	if opts.Auth == nil {
 		return nil, errors.New("httpapi: auth is required")
@@ -51,12 +74,22 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	writeLimit := opts.WriteRateLimit
+	if writeLimit <= 0 {
+		writeLimit = defaultWriteRateLimit
+	}
+	writeBurst := opts.WriteBurst
+	if writeBurst <= 0 {
+		writeBurst = defaultWriteBurst
+	}
 
 	s := &Server{
-		auth:     opts.Auth,
-		store:    opts.Store,
-		staticFS: opts.StaticFS,
-		logger:   logger,
+		auth:          opts.Auth,
+		store:         opts.Store,
+		staticFS:      opts.StaticFS,
+		conversations: opts.Conversations,
+		writeLimiter:  httpauth.NewKeyedLimiter(writeLimit, writeBurst, maxWriteLimiterUsers),
+		logger:        logger,
 	}
 
 	requireUser := s.auth.Middleware(
@@ -75,9 +108,9 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	apiMux.HandleFunc("/api/auth/login", s.handleLogin)
 	apiMux.HandleFunc("/api/auth/logout", s.handleLogout)
 	apiMux.HandleFunc("/api/auth/me", s.handleMe)
-	apiMux.Handle("/api/conversations", requireUser(http.HandlerFunc(s.handleListConversations)))
-	apiMux.Handle("/api/conversations/{id}", requireUser(http.HandlerFunc(s.handleGetConversation)))
-	apiMux.Handle("/api/conversations/{id}/messages", requireUser(http.HandlerFunc(s.handleListConversationMessages)))
+	apiMux.Handle("/api/conversations", requireUser(http.HandlerFunc(s.handleConversations)))
+	apiMux.Handle("/api/conversations/{id}", requireUser(http.HandlerFunc(s.handleConversationByID)))
+	apiMux.Handle("/api/conversations/{id}/messages", requireUser(http.HandlerFunc(s.handleConversationMessages)))
 	apiMux.HandleFunc("/api/", s.handleAPIUnknown)
 	apiMux.HandleFunc("/api", s.handleAPIUnknown)
 
@@ -100,6 +133,13 @@ func NewServer(opts ServerOptions) (*Server, error) {
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
+}
+
+func (s *Server) allowWrite(user identity.UserID) bool {
+	if s.writeLimiter == nil {
+		return true
+	}
+	return s.writeLimiter.Allow(strconv.FormatInt(int64(user), 10), time.Now())
 }
 
 func (s *Server) handleAPIUnknown(w http.ResponseWriter, r *http.Request) {

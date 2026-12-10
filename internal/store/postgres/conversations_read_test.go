@@ -327,3 +327,208 @@ func TestListConversationMessagesRolesDataStrippingAndPagination(t *testing.T) {
 		t.Errorf("tgPage kinds = [%s, %s]", tgPage.Messages[0].Kind, tgPage.Messages[1].Kind)
 	}
 }
+
+func TestAppConversationCreateIdempotencyTitlePrecedenceAndDeltaMessages(t *testing.T) {
+	st, _, a, b, ctxA, ctxB := twoScoped(t)
+
+	longFirst := "  " + strings.Repeat("é", 75) + "\nsecond line  "
+	summary1, msg1, created1, err := st.CreateAppConversation(ctxA, a, longFirst, store.FallbackConversationTitle(longFirst), "client-key-1")
+	if err != nil {
+		t.Fatalf("CreateAppConversation 1: %v", err)
+	}
+	if !created1 {
+		t.Fatal("created1 = false, want true")
+	}
+	if summary1.Channel != store.ChannelApp || summary1.EndedAt != nil {
+		t.Errorf("summary1 = %+v, want channel='app' and EndedAt=nil", summary1)
+	}
+	if summary1.TitleSource != store.TitleSourceFallback || utf8.RuneCountInString(summary1.Title) != store.MaxAppFallbackTitleRunes {
+		t.Errorf("summary1 title = (%q, %q), want fallback truncated to %d runes", summary1.Title, summary1.TitleSource, store.MaxAppFallbackTitleRunes)
+	}
+	if summary1.MessageCount != 1 || msg1.Role != model.RoleUser || msg1.Content != longFirst {
+		t.Errorf("msg1=%+v summary1.MessageCount=%d", msg1, summary1.MessageCount)
+	}
+
+	// Idempotent replay with same (user_id, client_create_key) returns existing row without duplicate.
+	summaryReplay, msgReplay, createdReplay, err := st.CreateAppConversation(ctxA, a, "different text ignored", "ignored", "client-key-1")
+	if err != nil {
+		t.Fatalf("CreateAppConversation replay: %v", err)
+	}
+	if createdReplay || summaryReplay.ID != summary1.ID || msgReplay.ID != msg1.ID {
+		t.Fatalf("replay = (%+v, %+v, created=%v), want conv=%d msg=%d created=false", summaryReplay, msgReplay, createdReplay, summary1.ID, msg1.ID)
+	}
+
+	// Same client_create_key for user B creates an independent conversation.
+	summaryB, _, createdB, err := st.CreateAppConversation(ctxB, b, "Bob secret prompt", "Bob secret prompt", "client-key-1")
+	if err != nil || !createdB || summaryB.ID == summary1.ID {
+		t.Fatalf("CreateAppConversation user B = (%+v, created=%v, err=%v)", summaryB, createdB, err)
+	}
+
+	// Empty client_create_key creates distinct conversations without colliding.
+	c2, _, created2, err := st.CreateAppConversation(ctxA, a, "Second app chat", "Second app chat", "")
+	if err != nil || !created2 || c2.ID == summary1.ID {
+		t.Fatalf("CreateAppConversation empty key = (%+v, created=%v, err=%v)", c2, created2, err)
+	}
+
+	// ConditionalAutoTitle updates fallback -> auto, then skips if already auto or manual.
+	updated, err := st.ConditionalAutoTitle(ctxA, a, summary1.ID, "  \"Clean Auto Title\" \n ")
+	if err != nil || !updated {
+		t.Fatalf("ConditionalAutoTitle 1 = (%v, %v), want (true, nil)", updated, err)
+	}
+	afterAuto, err := st.GetConversationSummary(ctxA, a, summary1.ID)
+	if err != nil || afterAuto.Title != "Clean Auto Title" || afterAuto.TitleSource != store.TitleSourceAuto {
+		t.Fatalf("afterAuto = (%+v, %v)", afterAuto, err)
+	}
+	updated2, err := st.ConditionalAutoTitle(ctxA, a, summary1.ID, "Should Not Overwrite Auto")
+	if err != nil || updated2 {
+		t.Fatalf("ConditionalAutoTitle 2 = (%v, %v), want (false, nil)", updated2, err)
+	}
+
+	// Manual rename on c2 prevents subsequent ConditionalAutoTitle from overwriting it.
+	if _, err := st.RenameConversation(ctxA, a, c2.ID, "My Manual Title"); err != nil {
+		t.Fatalf("RenameConversation c2: %v", err)
+	}
+	updatedManual, err := st.ConditionalAutoTitle(ctxA, a, c2.ID, "Late Auto Title")
+	if err != nil || updatedManual {
+		t.Fatalf("ConditionalAutoTitle after manual = (%v, %v), want (false, nil)", updatedManual, err)
+	}
+	gotC2, err := st.GetConversationSummary(ctxA, a, c2.ID)
+	if err != nil || gotC2.Title != "My Manual Title" || gotC2.TitleSource != store.TitleSourceManual {
+		t.Fatalf("gotC2 = (%+v, %v)", gotC2, err)
+	}
+
+	// Out-of-band last_turn_error persistence & clearing.
+	if err := st.SetConversationTurnError(ctxA, a, summary1.ID, "model failed"); err != nil {
+		t.Fatalf("SetConversationTurnError: %v", err)
+	}
+	withErr, err := st.GetConversationSummary(ctxA, a, summary1.ID)
+	if err != nil || withErr.LastTurnError != "model failed" {
+		t.Fatalf("withErr = (%+v, %v)", withErr, err)
+	}
+	if err := st.SetConversationTurnError(ctxA, a, summary1.ID, ""); err != nil {
+		t.Fatalf("SetConversationTurnError clear: %v", err)
+	}
+
+	// Forward delta polling via ListConversationMessagesAfter.
+	m2, err := st.AppendMessage(ctxA, a, summary1.ID, model.RoleAssistant, "Reply 1")
+	if err != nil {
+		t.Fatalf("AppendMessage m2: %v", err)
+	}
+	m3, err := st.AppendMessage(ctxA, a, summary1.ID, model.RoleUser, "Follow-up")
+	if err != nil {
+		t.Fatalf("AppendMessage m3: %v", err)
+	}
+	m4, err := st.AppendMessage(ctxA, a, summary1.ID, model.RoleAssistant, "Reply 2")
+	if err != nil {
+		t.Fatalf("AppendMessage m4: %v", err)
+	}
+	delta1, err := st.ListConversationMessagesAfter(ctxA, a, summary1.ID, msg1.ID, 2)
+	if err != nil || !delta1.HasMore || len(delta1.Messages) != 2 || delta1.Messages[0].ID != m2.ID || delta1.Messages[1].ID != m3.ID {
+		t.Fatalf("delta1 = (%+v, %v), want [m2, m3] HasMore=true", delta1, err)
+	}
+	delta2, err := st.ListConversationMessagesAfter(ctxA, a, summary1.ID, m3.ID, 2)
+	if err != nil || delta2.HasMore || len(delta2.Messages) != 1 || delta2.Messages[0].ID != m4.ID {
+		t.Fatalf("delta2 = (%+v, %v), want [m4] HasMore=false", delta2, err)
+	}
+	deltaEmpty, err := st.ListConversationMessagesAfter(ctxA, a, summary1.ID, m4.ID, 10)
+	if err != nil || deltaEmpty.HasMore || len(deltaEmpty.Messages) != 0 {
+		t.Fatalf("deltaEmpty = (%+v, %v), want empty", deltaEmpty, err)
+	}
+}
+
+func TestRenameConversationTwoUserIsolationAndTrustedEmailExclusion(t *testing.T) {
+	st, pool, a, b, ctxA, ctxB := twoScoped(t)
+	idx := NewMailIndexStore(pool)
+
+	if _, err := st.UpsertMailAccount(ctxA, a, store.MailAccount{
+		Account: "primary", Role: store.MailRoleAssistant, Address: "nestor@example.com",
+		IMAPHost: "imap.example.com", IMAPPort: 993, IMAPUsername: "nestor@example.com",
+	}); err != nil {
+		t.Fatalf("UpsertMailAccount: %v", err)
+	}
+
+	tgA, err := st.ActiveConversation(ctxA, a)
+	if err != nil {
+		t.Fatalf("ActiveConversation A: %v", err)
+	}
+	emailA, err := st.EmailThreadConversation(ctxA, a, "<rename-tax@example.com>")
+	if err != nil {
+		t.Fatalf("EmailThreadConversation A: %v", err)
+	}
+	if err := idx.UpsertIndexedBatch(ctxA, a, store.EmailSyncState{
+		Account: "primary", Folder: "INBOX", UIDValidity: 1, LastUID: 1,
+	}, []store.IndexedEmailInput{{
+		Account: "primary", Folder: "INBOX", UIDValidity: 1, UID: 1,
+		MessageID: "<rename-tax@example.com>", Subject: "Original Subject",
+		SentAt: time.Now().UTC(), BodyText: "Body", DetectedLang: "english",
+	}}); err != nil {
+		t.Fatalf("UpsertIndexedBatch: %v", err)
+	}
+	appA, _, _, err := st.CreateAppConversation(ctxA, a, "Initial app", "Initial app", "")
+	if err != nil {
+		t.Fatalf("CreateAppConversation A: %v", err)
+	}
+	trustedA, err := st.TrustedEmailThreadConversation(ctxA, a, "friend@example.com", "<trusted-rename@example.com>")
+	if err != nil {
+		t.Fatalf("TrustedEmailThreadConversation A: %v", err)
+	}
+	tgB, err := st.ActiveConversation(ctxB, b)
+	if err != nil {
+		t.Fatalf("ActiveConversation B: %v", err)
+	}
+
+	// Rename across telegram, email (overrides indexed subject), and app.
+	sumTG, err := st.RenameConversation(ctxA, a, tgA.ID, "  Telegram\t Planning \n ")
+	if err != nil || sumTG.Title != "Telegram Planning" || sumTG.TitleSource != store.TitleSourceManual {
+		t.Fatalf("RenameConversation telegram = (%+v, %v)", sumTG, err)
+	}
+	sumEmail, err := st.RenameConversation(ctxA, a, emailA.ID, "Tax Review 2026")
+	if err != nil || sumEmail.Title != "Tax Review 2026" || sumEmail.TitleSource != store.TitleSourceManual {
+		t.Fatalf("RenameConversation email = (%+v, %v)", sumEmail, err)
+	}
+	sumApp, err := st.RenameConversation(ctxA, a, appA.ID, "App Renamed")
+	if err != nil || sumApp.Title != "App Renamed" || sumApp.TitleSource != store.TitleSourceManual {
+		t.Fatalf("RenameConversation app = (%+v, %v)", sumApp, err)
+	}
+
+	// ListConversations reflects custom title on email and telegram too.
+	listA, err := st.ListConversations(ctxA, a, store.ConversationListFilter{})
+	if err != nil {
+		t.Fatalf("ListConversations A: %v", err)
+	}
+	titles := make(map[int64]string)
+	for _, c := range listA.Conversations {
+		titles[c.ID] = c.Title
+	}
+	if titles[tgA.ID] != "Telegram Planning" || titles[emailA.ID] != "Tax Review 2026" || titles[appA.ID] != "App Renamed" {
+		t.Errorf("listed titles = %+v", titles)
+	}
+
+	// Blank or >120 rune titles are rejected with ErrInvalidConversationTitle.
+	if _, err := st.RenameConversation(ctxA, a, appA.ID, "   \t\n  "); !errors.Is(err, store.ErrInvalidConversationTitle) {
+		t.Errorf("blank rename err = %v, want ErrInvalidConversationTitle", err)
+	}
+	if _, err := st.RenameConversation(ctxA, a, appA.ID, strings.Repeat("a", 121)); !errors.Is(err, store.ErrInvalidConversationTitle) {
+		t.Errorf("oversized rename err = %v, want ErrInvalidConversationTitle", err)
+	}
+
+	// Missing, other-user, and trusted_email return indistinguishable ErrConversationNotFound (even when title is blank).
+	for _, tc := range []struct {
+		name string
+		id   int64
+	}{
+		{"missing", 999999},
+		{"other user", tgB.ID},
+		{"trusted_email", trustedA.ID},
+	} {
+		if _, err := st.RenameConversation(ctxA, a, tc.id, "Valid Title"); !errors.Is(err, store.ErrConversationNotFound) {
+			t.Errorf("RenameConversation(%s) err = %v, want ErrConversationNotFound", tc.name, err)
+		}
+		if _, err := st.RenameConversation(ctxA, a, tc.id, "   "); !errors.Is(err, store.ErrConversationNotFound) {
+			t.Errorf("RenameConversation(%s, blank) err = %v, want ErrConversationNotFound", tc.name, err)
+		}
+		if _, err := st.ListConversationMessagesAfter(ctxA, a, tc.id, 0, 50); !errors.Is(err, store.ErrConversationNotFound) {
+			t.Errorf("ListConversationMessagesAfter(%s) err = %v, want ErrConversationNotFound", tc.name, err)
+		}
+	}
+}

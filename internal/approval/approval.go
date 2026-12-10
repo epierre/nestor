@@ -498,7 +498,7 @@ func SweepStale(ctx context.Context, st store.Store, out Notifier, now time.Time
 		}
 		for _, f := range failed {
 			slog.WarnContext(owner, "stale approval failed as outcome unknown", "action_id", f.ID)
-			recordNote(owner, st, f.UserID, nil, fmt.Sprintf(noteUnknown, f.ID))
+			recordNote(owner, st, f.UserID, f.ConversationID, fmt.Sprintf(noteUnknown, f.ID))
 			SendOutcomeNotice(owner, st, out, store.PendingAction{
 				ID: f.ID, UserID: f.UserID, Preview: f.Preview, NotifyChatID: f.ChatID,
 			})
@@ -580,6 +580,32 @@ func RetryUnsentCards(
 		}
 	}
 	return retryErr
+}
+
+// RunCardRetries periodically calls RetryUnsentCards until ctx is canceled.
+func RunCardRetries(
+	ctx context.Context,
+	st store.Store,
+	cards CardSender,
+	dmCtx func(context.Context, identity.UserID) (context.Context, error),
+	every time.Duration,
+) {
+	if cards == nil || dmCtx == nil || every <= 0 {
+		return
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		tickCtx := obs.WithRequestID(ctx, obs.NewRequestID())
+		if err := RetryUnsentCards(tickCtx, st, cards, dmCtx, time.Now()); err != nil && ctx.Err() == nil {
+			slog.WarnContext(tickCtx, "retry unsent approval cards failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // RunSweeps runs SweepStale now and then every interval until ctx is done. A failed sweep is logged

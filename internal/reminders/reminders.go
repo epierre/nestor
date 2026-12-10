@@ -121,7 +121,7 @@ func (t *addTool) Execute(ctx context.Context, args json.RawMessage) (tools.Resu
 	}
 	chatID, ok := channel.ChatFrom(ctx)
 	if !ok {
-		return tools.Result{}, errors.New("no chat to send the reminder to")
+		return tools.Result{}, errors.New("no linked Telegram DM chat: ask the user to message the Telegram bot first so reminders can be delivered")
 	}
 	now := t.now()
 	due, err := parseDue(a.Due, t.loc, now)

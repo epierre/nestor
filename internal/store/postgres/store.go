@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,7 +34,14 @@ func New(pool *pgxpool.Pool) *Store {
 // Open connects to the database at url and applies pending migrations. The caller closes the
 // returned Store.
 func Open(ctx context.Context, url string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("connect to database: %w", err)
+	}
+	if !strings.Contains(strings.ToLower(url), "pool_max_conns=") {
+		cfg.MaxConns = 16
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect to database: %w", err)
 	}
@@ -302,13 +310,17 @@ func (s *Store) RecordModelCall(ctx context.Context, user identity.UserID, call 
 	if err := store.RequireUser(ctx, user); err != nil {
 		return 0, err
 	}
+	purpose := call.Purpose
+	if purpose == "" {
+		purpose = store.ModelPurposeChat
+	}
 	var id int64
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO model_calls (user_id, conversation_id, model, started_at, latency_ms,
+		INSERT INTO model_calls (user_id, conversation_id, model, purpose, started_at, latency_ms,
 			prompt_tokens, completion_tokens, cost_usd, status, error, request_json, response_json)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id`,
-		user, call.ConversationID, call.Model, call.StartedAt, roundLatencyMS(call.Latency),
+		user, call.ConversationID, call.Model, purpose, call.StartedAt, roundLatencyMS(call.Latency),
 		call.PromptTokens, call.CompletionTokens, call.CostUSD, call.Status, call.Error,
 		call.RequestJSON, call.ResponseJSON).Scan(&id)
 	if err != nil {
@@ -590,7 +602,7 @@ func (s *Store) FailStaleApprovals(ctx context.Context, user identity.UserID, cu
 		UPDATE pending_actions
 		SET state = 'failed', error = $3
 		WHERE user_id = $1 AND state = 'approved' AND decided_at < $2
-		RETURNING id, user_id, preview, COALESCE(notify_chat_id, 0)`,
+		RETURNING id, user_id, conversation_id, preview, COALESCE(notify_chat_id, 0)`,
 		user, cutoff, store.OutcomeUnknownError)
 	if err != nil {
 		return nil, fmt.Errorf("fail stale approvals: %w", err)
@@ -599,7 +611,7 @@ func (s *Store) FailStaleApprovals(ctx context.Context, user identity.UserID, cu
 	var failed []store.FailedApproval
 	for rows.Next() {
 		var f store.FailedApproval
-		if err := rows.Scan(&f.ID, &f.UserID, &f.Preview, &f.ChatID); err != nil {
+		if err := rows.Scan(&f.ID, &f.UserID, &f.ConversationID, &f.Preview, &f.ChatID); err != nil {
 			return nil, fmt.Errorf("scan failed approval: %w", err)
 		}
 		failed = append(failed, f)
