@@ -18,6 +18,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/epierre/nestor/internal/agent"
+	"github.com/epierre/nestor/internal/appconv"
 	"github.com/epierre/nestor/internal/approval"
 	"github.com/epierre/nestor/internal/briefings"
 	"github.com/epierre/nestor/internal/channel"
@@ -209,6 +210,17 @@ func run() error {
 	opts.Notices = bot
 	opts.ConversationLock = convLocker
 	assistant := agent.New(client, st, opts)
+	appRunner := appconv.NewRunner(appconv.Options{
+		Agent:      assistant,
+		Store:      st,
+		Model:      client,
+		TitleModel: cfg.TitleModel,
+		DMContext:  bot.ContextWithDMChat,
+		Logger:     slog.Default(),
+	})
+	// Deferred after stopMCP and st.Close so LIFO drains active 'app' turns and auto-titles BEFORE
+	// stopping MCP supervisors or closing PostgreSQL.
+	defer drainAppRunner(appRunner, 15*time.Second)
 	if sealer != nil {
 		delegationDeps := maildelegation.ReceptionistDeps{
 			Store:    st,
@@ -427,6 +439,17 @@ func notifySelf(notifier chatNotifier) tools.MessageSender {
 			return errors.New("notify_self: no linked Telegram DM chat; message the Telegram bot first")
 		}
 		return notifier.Notify(ctx, chatID, text)
+	}
+}
+
+func drainAppRunner(runner interface{ Shutdown(context.Context) error }, timeout time.Duration) {
+	if runner == nil {
+		return
+	}
+	drainCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := runner.Shutdown(drainCtx); err != nil {
+		slog.Warn("app conversation runner drain timed out", "error", err)
 	}
 }
 

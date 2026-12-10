@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -694,6 +695,36 @@ type dmRecordingCardSender struct {
 
 func (d *dmRecordingCardSender) SendApprovalCard(ctx context.Context, action store.PendingAction) error {
 	return d.onSend(ctx, action)
+}
+
+func TestAppRunnerDrainRunsBeforeMCPAndStoreClose(t *testing.T) {
+	var events []string
+	var mu sync.Mutex
+	record := func(ev string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, ev)
+	}
+
+	func() {
+		defer record("store_close")
+		defer record("stop_mcp")
+		defer drainAppRunner(&orderedShutdownStub{onShutdown: func() { record("app_drain") }}, time.Second)
+	}()
+
+	want := []string{"app_drain", "stop_mcp", "store_close"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("LIFO shutdown sequence = %v, want %v", events, want)
+	}
+}
+
+type orderedShutdownStub struct {
+	onShutdown func()
+}
+
+func (o *orderedShutdownStub) Shutdown(context.Context) error {
+	o.onShutdown()
+	return nil
 }
 
 type fakeCardSender struct {
