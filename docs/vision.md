@@ -203,9 +203,9 @@ archived OpenSpec changes in [`openspec/changes/archive/`](../openspec/changes/a
   cross-channel manual renaming (`PATCH /api/conversations/{id}`), bounded background turn execution
   ([`internal/appconv`](../internal/appconv/runner.go)), asynchronous zero-tool `TITLE_MODEL`
   auto-titling, `model_calls.purpose` attribution (`chat`, `web_search`, `briefing`, `title`),
-  and incremental `after_id` DOM-preserving polling implemented under
-  [`add-app-conversations`](../openspec/changes/add-app-conversations/) (pending archive); critical
-  action approvals remain routed exclusively to Telegram DM.
+  and incremental `after_id` DOM-preserving polling
+  ([`add-app-conversations`](../openspec/changes/archive/2026-12-10-add-app-conversations/));
+  critical action approvals remain routed exclusively to Telegram DM.
 
 ### Next milestones
 
