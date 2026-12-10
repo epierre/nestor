@@ -3,6 +3,8 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"strings"
@@ -17,12 +19,20 @@ const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 
 type metaContextKey struct{}
 
 type requestMeta struct {
-	userID identity.UserID
-	route  string
+	userID    identity.UserID
+	route     string
+	requestID string
 }
 
 func withRequestMeta(ctx context.Context, meta *requestMeta) context.Context {
 	return context.WithValue(ctx, metaContextKey{}, meta)
+}
+
+func requestIDFrom(ctx context.Context) string {
+	if meta, ok := ctx.Value(metaContextKey{}).(*requestMeta); ok && meta != nil {
+		return meta.requestID
+	}
+	return ""
 }
 
 func setRoute(ctx context.Context, route string) {
@@ -66,7 +76,7 @@ func (s *Server) withSecurityAndLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		reqID := obs.NewRequestID()
-		meta := &requestMeta{}
+		meta := &requestMeta{requestID: reqID}
 
 		h := w.Header()
 		h.Set("X-Request-Id", reqID)
@@ -141,4 +151,26 @@ func writeAPIError(w http.ResponseWriter, status int, code, message string) {
 func writeMethodNotAllowed(w http.ResponseWriter, allow string) {
 	w.Header().Set("Allow", allow)
 	writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+}
+
+func readJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) bool {
+	if !requireJSONContentType(w, r) {
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body too large")
+			return false
+		}
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "unable to read request body")
+		return false
+	}
+	if err := decodeStrictJSON(raw, dst); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return false
+	}
+	return true
 }

@@ -264,10 +264,11 @@ func run() error {
 			return fmt.Errorf("init http auth: %w", err)
 		}
 		srv, err := httpapi.NewServer(httpapi.ServerOptions{
-			Auth:     auth,
-			Store:    st,
-			StaticFS: web.DistFS(),
-			Logger:   slog.Default(),
+			Auth:          auth,
+			Store:         st,
+			StaticFS:      web.DistFS(),
+			Conversations: appRunner,
+			Logger:        slog.Default(),
 		})
 		if err != nil {
 			return fmt.Errorf("init http api: %w", err)
