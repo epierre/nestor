@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mountApp } from "./app";
 
 type MockResponseSpec = {
@@ -41,7 +41,12 @@ async function flushAsync(): Promise<void> {
   await new Promise((r) => setTimeout(r, 0));
 }
 
-describe("Nestor read-only conversation UI", () => {
+describe("Nestor conversation UI", () => {
+  beforeEach(() => {
+    window.location.hash = "";
+    document.body.replaceChildren();
+  });
+
   it("TestWebAuthLoginMeLogout", async () => {
     document.body.replaceChildren();
     const root = document.createElement("div");
@@ -125,7 +130,7 @@ describe("Nestor read-only conversation UI", () => {
     expect(root.querySelector("form")).toBeNull();
     expect(root.textContent).toContain("Ana");
     expect(root.textContent).toContain("No conversations yet");
-    expect(root.textContent).toContain("Read-only view");
+    expect(root.textContent).toContain("New conversation");
 
     // Verify credentials and Content-Type on login POST.
     expect(fetchCalls[0]?.credentials).toBe("same-origin");
@@ -264,13 +269,15 @@ describe("Nestor read-only conversation UI", () => {
 
     await mountApp(root, mockFetch);
 
-    // Page 1 shows Telegram Active badge ONLY on open telegram (id=10), not on email (id=20).
+    // Page 1 shows Telegram + Live on Telegram ONLY on open telegram (id=10), Email only on email (id=20).
     const rows = Array.from(root.querySelectorAll('[data-conversation-id]'));
     expect(rows.length).toBe(2);
     expect(rows[0]?.textContent).toContain("Telegram conversation");
-    expect(rows[0]?.textContent).toContain("Active");
+    expect(rows[0]?.textContent).toContain("Telegram");
+    expect(rows[0]?.textContent).toContain("Live on Telegram");
     expect(rows[1]?.textContent).toContain("Tax documents");
-    expect(rows[1]?.textContent).not.toContain("Active");
+    expect(rows[1]?.textContent).toContain("Email");
+    expect(rows[1]?.textContent).not.toContain("Live on Telegram");
 
     // Load older conversations appends page 2 and hides button.
     const loadOlderBtn = Array.from(root.querySelectorAll("button")).find((b) =>
@@ -283,7 +290,8 @@ describe("Nestor read-only conversation UI", () => {
     const rowsAfter = Array.from(root.querySelectorAll('[data-conversation-id]'));
     expect(rowsAfter.length).toBe(3);
     expect(rowsAfter[2]?.textContent).toContain("Closed chat preview");
-    expect(rowsAfter[2]?.textContent).not.toContain("Active");
+    expect(rowsAfter[2]?.textContent).toContain("Telegram");
+    expect(rowsAfter[2]?.textContent).not.toContain("Live on Telegram");
     expect(
       Array.from(root.querySelectorAll("button")).find((b) => b.textContent?.includes("Load older conversations")),
     ).toBeUndefined();
@@ -409,12 +417,28 @@ describe("Nestor read-only conversation UI", () => {
       },
       {
         method: "GET",
+        pathPrefix: "/api/conversations/6/messages",
+        handler: () => ({
+          status: 200,
+          body: {
+            conversation: { id: 6, channel: "app", title: payload, title_source: "manual", preview: payload, message_count: 1, started_at: "2026-12-08T10:00:00Z", ended_at: null, last_message_at: "2026-12-08T10:00:01Z", active_turn: false, last_turn_error: payload },
+            messages: [
+              { id: 3, role: "assistant", kind: "message", content: payload, created_at: "2026-12-08T10:00:01Z" },
+            ],
+            has_more: false,
+            next_before_id: 0,
+          },
+        }),
+      },
+      {
+        method: "GET",
         pathPrefix: "/api/conversations",
         handler: () => ({
           status: 200,
           body: {
             conversations: [
               { id: 5, channel: "email", title: payload, preview: payload, message_count: 2, started_at: "2026-12-08T10:00:00Z", ended_at: null, last_message_at: "2026-12-08T10:00:01Z" },
+              { id: 6, channel: "app", title: payload, title_source: "manual", preview: payload, message_count: 1, started_at: "2026-12-08T10:00:00Z", ended_at: null, last_message_at: "2026-12-08T10:00:01Z", active_turn: false, last_turn_error: payload },
             ],
             next_cursor: "",
           },
@@ -431,6 +455,527 @@ describe("Nestor read-only conversation UI", () => {
     const msgEl = root.querySelector('[data-message-id="1"]');
     expect(msgEl?.textContent).toContain(payload);
     expect(msgEl?.querySelectorAll("script, img").length).toBe(0);
+
+    (root.querySelector('[data-conversation-id="6"]') as HTMLButtonElement).click();
+    await flushAsync();
+    expect(root.querySelectorAll("script, img, iframe").length).toBe(0);
+    expect(root.querySelector("[data-turn-error]")?.textContent).toBe(payload);
+    expect(root.querySelector('[data-message-id="3"]')?.textContent).toContain(payload);
+  });
+
+  it("TestWebLazyNewConversationDraftAndFirstSend", async () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+
+    const postCreateCalls: Array<{ message: string; client_message_id?: string }> = [];
+    let convCreated = false;
+    const mockFetch = makeFetchMock([
+      {
+        method: "GET",
+        pathPrefix: "/api/auth/me",
+        handler: () => ({ status: 200, body: { user: { id: 1, display_name: "Ana", login_name: "ana" } } }),
+      },
+      {
+        method: "POST",
+        pathPrefix: "/api/conversations",
+        handler: (_url, init) => {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as { message: string; client_message_id?: string };
+          postCreateCalls.push(parsed);
+          convCreated = true;
+          return {
+            status: 202,
+            body: {
+              conversation: {
+                id: 501,
+                channel: "app",
+                title: parsed.message,
+                title_source: "fallback",
+                preview: parsed.message,
+                message_count: 1,
+                started_at: "2026-12-10T10:00:00Z",
+                ended_at: null,
+                last_message_at: "2026-12-10T10:00:00Z",
+                active_turn: true,
+                last_turn_error: "",
+              },
+              user_message: {
+                id: 9001,
+                role: "user",
+                kind: "message",
+                content: parsed.message,
+                created_at: "2026-12-10T10:00:00Z",
+              },
+            },
+          };
+        },
+      },
+      {
+        method: "GET",
+        pathPrefix: "/api/conversations/501/messages",
+        handler: () => ({
+          status: 200,
+          body: {
+            conversation: {
+              id: 501,
+              channel: "app",
+              title: "Summarize my open tasks",
+              title_source: "fallback",
+              preview: "Summarize my open tasks",
+              message_count: 1,
+              started_at: "2026-12-10T10:00:00Z",
+              ended_at: null,
+              last_message_at: "2026-12-10T10:00:00Z",
+              active_turn: true,
+              last_turn_error: "",
+            },
+            messages: [
+              {
+                id: 9001,
+                role: "user",
+                kind: "message",
+                content: "Summarize my open tasks",
+                created_at: "2026-12-10T10:00:00Z",
+              },
+            ],
+            has_more: false,
+            next_before_id: 0,
+          },
+        }),
+      },
+      {
+        method: "GET",
+        pathPrefix: "/api/conversations",
+        handler: () => ({
+          status: 200,
+          body: {
+            conversations: convCreated
+              ? [
+                  {
+                    id: 501,
+                    channel: "app",
+                    title: "Summarize my open tasks",
+                    title_source: "fallback",
+                    preview: "Summarize my open tasks",
+                    message_count: 1,
+                    started_at: "2026-12-10T10:00:00Z",
+                    ended_at: null,
+                    last_message_at: "2026-12-10T10:00:00Z",
+                    active_turn: true,
+                    last_turn_error: "",
+                  },
+                ]
+              : [],
+            next_cursor: "",
+          },
+        }),
+      },
+    ]);
+
+    await mountApp(root, mockFetch);
+
+    // Click "New conversation" -> enters lazy draft #new with ZERO POST /api/conversations calls.
+    const newBtn = Array.from(root.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("New conversation"),
+    ) as HTMLButtonElement;
+    expect(newBtn).toBeDefined();
+    newBtn.click();
+    expect(window.location.hash).toBe("#new");
+    expect(postCreateCalls.length).toBe(0);
+
+    const textarea = root.querySelector("textarea.composer-input") as HTMLTextAreaElement;
+    const sendBtn = root.querySelector("button.composer-send") as HTMLButtonElement;
+    expect(textarea).not.toBeNull();
+    expect(sendBtn).not.toBeNull();
+    expect(sendBtn.disabled).toBe(true);
+
+    // Whitespace-only input keeps Send disabled.
+    textarea.value = "   \n  ";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(sendBtn.disabled).toBe(true);
+
+    // Real first send creates 'app' conversation, sets #c/501, hides channel badge, shows processing indicator & disables Send.
+    textarea.value = "Summarize my open tasks";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(sendBtn.disabled).toBe(false);
+    sendBtn.click();
+    await flushAsync();
+
+    expect(postCreateCalls.length).toBe(1);
+    expect(postCreateCalls[0]?.message).toBe("Summarize my open tasks");
+    expect((postCreateCalls[0]?.client_message_id ?? "").length).toBeGreaterThan(4);
+    expect(window.location.hash).toBe("#c/501");
+
+    const convRow = root.querySelector('[data-conversation-id="501"]') as HTMLElement;
+    expect(convRow).not.toBeNull();
+    expect(convRow.textContent).toContain("Summarize my open tasks");
+    expect(convRow.textContent).not.toContain("Telegram");
+    expect(convRow.textContent).not.toContain("Email");
+    expect(convRow.textContent).not.toContain("Live on Telegram");
+
+    expect(root.querySelector('[data-message-id="9001"]')?.textContent).toContain("Summarize my open tasks");
+    expect(root.querySelector("[data-processing-indicator]")).not.toBeNull();
+    expect((root.querySelector("button.composer-send") as HTMLButtonElement).disabled).toBe(true);
+    expect(root.querySelector(".readonly-banner")).toBeNull();
+  });
+
+  it("TestWebIncrementalAfterIdPollingPreservesFocusAndTurnError", async () => {
+    vi.useFakeTimers();
+    try {
+      const root = document.createElement("div");
+      document.body.append(root);
+
+      let turnState: "turn1_active" | "turn1_done" | "turn2_active" | "turn2_err" = "turn1_active";
+      const afterIds: string[] = [];
+
+      const mockFetch = makeFetchMock([
+        {
+          method: "GET",
+          pathPrefix: "/api/auth/me",
+          handler: () => ({ status: 200, body: { user: { id: 1, display_name: "Ana", login_name: "ana" } } }),
+        },
+        {
+          method: "POST",
+          pathPrefix: "/api/conversations/501/messages",
+          handler: (_url, init) => {
+            const body = JSON.parse(String(init?.body ?? "{}")) as { message: string };
+            turnState = "turn2_active";
+            return {
+              status: 202,
+              body: {
+                conversation: {
+                  id: 501,
+                  channel: "app",
+                  title: "Open task summary",
+                  title_source: "auto",
+                  preview: body.message,
+                  message_count: 3,
+                  started_at: "2026-12-10T10:00:00Z",
+                  ended_at: null,
+                  last_message_at: "2026-12-10T10:02:00Z",
+                  active_turn: true,
+                  last_turn_error: "",
+                },
+                user_message: {
+                  id: 9003,
+                  role: "user",
+                  kind: "message",
+                  content: body.message,
+                  created_at: "2026-12-10T10:02:00Z",
+                },
+              },
+            };
+          },
+        },
+        {
+          method: "GET",
+          pathPrefix: "/api/conversations/501/messages",
+          handler: (url) => {
+            const u = new URL(url, "http://localhost");
+            const after = u.searchParams.get("after_id");
+            if (after) {
+              afterIds.push(after);
+              if (turnState === "turn1_active") {
+                turnState = "turn1_done";
+                return {
+                  status: 200,
+                  body: {
+                    conversation: {
+                      id: 501,
+                      channel: "app",
+                      title: "Open task summary",
+                      title_source: "auto",
+                      preview: "Here is your task summary.",
+                      message_count: 2,
+                      started_at: "2026-12-10T10:00:00Z",
+                      ended_at: null,
+                      last_message_at: "2026-12-10T10:01:00Z",
+                      active_turn: false,
+                      last_turn_error: "",
+                    },
+                    messages: [
+                      {
+                        id: 9002,
+                        role: "assistant",
+                        kind: "message",
+                        content: "Here is your task summary.",
+                        created_at: "2026-12-10T10:01:00Z",
+                      },
+                    ],
+                    has_more: false,
+                    next_before_id: 0,
+                  },
+                };
+              }
+              turnState = "turn2_err";
+              return {
+                status: 200,
+                body: {
+                  conversation: {
+                    id: 501,
+                    channel: "app",
+                    title: "Open task summary",
+                    title_source: "auto",
+                    preview: "Trigger error",
+                    message_count: 3,
+                    started_at: "2026-12-10T10:00:00Z",
+                    ended_at: null,
+                    last_message_at: "2026-12-10T10:02:00Z",
+                    active_turn: false,
+                    last_turn_error: "All configured AI models failed to respond.",
+                  },
+                  messages: [],
+                  has_more: false,
+                  next_before_id: 0,
+                },
+              };
+            }
+            return {
+              status: 200,
+              body: {
+                conversation: {
+                  id: 501,
+                  channel: "app",
+                  title: "Summarize my open tasks",
+                  title_source: "fallback",
+                  preview: "Summarize my open tasks",
+                  message_count: 1,
+                  started_at: "2026-12-10T10:00:00Z",
+                  ended_at: null,
+                  last_message_at: "2026-12-10T10:00:00Z",
+                  active_turn: true,
+                  last_turn_error: "",
+                },
+                messages: [
+                  {
+                    id: 9001,
+                    role: "user",
+                    kind: "message",
+                    content: "Summarize my open tasks",
+                    created_at: "2026-12-10T10:00:00Z",
+                  },
+                ],
+                has_more: false,
+                next_before_id: 0,
+              },
+            };
+          },
+        },
+        {
+          method: "GET",
+          pathPrefix: "/api/conversations",
+          handler: () => ({
+            status: 200,
+            body: {
+              conversations: [
+                {
+                  id: 501,
+                  channel: "app",
+                  title: "Summarize my open tasks",
+                  title_source: "fallback",
+                  preview: "Summarize my open tasks",
+                  message_count: 1,
+                  started_at: "2026-12-10T10:00:00Z",
+                  ended_at: null,
+                  last_message_at: "2026-12-10T10:00:00Z",
+                  active_turn: true,
+                  last_turn_error: "",
+                },
+              ],
+              next_cursor: "",
+            },
+          }),
+        },
+      ]);
+
+      window.location.hash = "#c/501";
+      await mountApp(root, mockFetch);
+
+      // Focus composer textarea and type draft while turn 1 is running.
+      const textarea = root.querySelector("textarea.composer-input") as HTMLTextAreaElement;
+      textarea.focus();
+      textarea.value = "Draft typed mid-turn";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      expect(document.activeElement).toBe(textarea);
+
+      // Advance fake clock to trigger incremental after_id=9001 poll.
+      await vi.advanceTimersByTimeAsync(1100);
+
+      expect(afterIds).toEqual(["9001"]);
+      expect(root.querySelector("textarea.composer-input")).toBe(textarea);
+      expect(textarea.value).toBe("Draft typed mid-turn");
+      expect(document.activeElement).toBe(textarea);
+      expect(root.querySelector('[data-message-id="9002"]')?.textContent).toContain("Here is your task summary.");
+      expect(root.querySelector(".transcript-title")?.textContent).toBe("Open task summary");
+      expect(root.querySelector('[data-conversation-id="501"]')?.textContent).toContain("Open task summary");
+      expect(root.querySelector("[data-processing-indicator]")).toBeNull();
+
+      // Send follow-up triggering last_turn_error out-of-band.
+      textarea.value = "Trigger error";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      const sendBtn = root.querySelector("button.composer-send") as HTMLButtonElement;
+      sendBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(afterIds).toEqual(["9001", "9003"]);
+      const errBanner = root.querySelector("[data-turn-error]") as HTMLElement;
+      expect(errBanner).not.toBeNull();
+      expect(errBanner.textContent).toContain("All configured AI models failed to respond.");
+      expect(root.querySelectorAll(".msg-assistant").length).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("TestWebHashRoutingReloadAndInlineRenameAcrossChannels", async () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+
+    const renameCalls: Array<{ id: number; title: string }> = [];
+    const convs: Record<number, { id: number; channel: "app" | "telegram" | "email"; title: string; title_source: string; preview: string; message_count: number; started_at: string; ended_at: string | null; last_message_at: string; active_turn: boolean; last_turn_error: string }> = {
+      77: {
+        id: 77,
+        channel: "app",
+        title: "Deep link chat",
+        title_source: "auto",
+        preview: "Saved reply",
+        message_count: 1,
+        started_at: "2026-12-08T10:00:00Z",
+        ended_at: null,
+        last_message_at: "2026-12-08T10:00:00Z",
+        active_turn: false,
+        last_turn_error: "",
+      },
+      10: {
+        id: 10,
+        channel: "telegram",
+        title: "",
+        title_source: "none",
+        preview: "Telegram thread",
+        message_count: 1,
+        started_at: "2026-12-09T10:00:00Z",
+        ended_at: null,
+        last_message_at: "2026-12-09T10:00:00Z",
+        active_turn: false,
+        last_turn_error: "",
+      },
+      20: {
+        id: 20,
+        channel: "email",
+        title: "Tax documents",
+        title_source: "none",
+        preview: "Email thread",
+        message_count: 1,
+        started_at: "2026-12-09T09:00:00Z",
+        ended_at: null,
+        last_message_at: "2026-12-09T09:00:00Z",
+        active_turn: false,
+        last_turn_error: "",
+      },
+    };
+
+    const mockFetch = makeFetchMock([
+      {
+        method: "GET",
+        pathPrefix: "/api/auth/me",
+        handler: () => ({ status: 200, body: { user: { id: 1, display_name: "Ana", login_name: "ana" } } }),
+      },
+      {
+        method: "PATCH",
+        pathPrefix: "/api/conversations/",
+        handler: (url, init) => {
+          const id = Number(url.split("/").pop());
+          const body = JSON.parse(String(init?.body ?? "{}")) as { title: string };
+          renameCalls.push({ id, title: body.title });
+          convs[id] = { ...convs[id]!, title: body.title, title_source: "manual" };
+          return { status: 200, body: { conversation: convs[id] } };
+        },
+      },
+      {
+        method: "GET",
+        pathPrefix: "/api/conversations/77/messages",
+        handler: () => ({
+          status: 200,
+          body: {
+            conversation: convs[77],
+            messages: [{ id: 1, role: "assistant", kind: "message", content: "Restored on hash reload", created_at: "2026-12-08T10:00:00Z" }],
+            has_more: false,
+            next_before_id: 0,
+          },
+        }),
+      },
+      {
+        method: "GET",
+        pathPrefix: "/api/conversations/10/messages",
+        handler: () => ({ status: 200, body: { conversation: convs[10], messages: [], has_more: false, next_before_id: 0 } }),
+      },
+      {
+        method: "GET",
+        pathPrefix: "/api/conversations/20/messages",
+        handler: () => ({ status: 200, body: { conversation: convs[20], messages: [], has_more: false, next_before_id: 0 } }),
+      },
+      {
+        method: "GET",
+        pathPrefix: "/api/conversations/77",
+        handler: () => ({ status: 200, body: { conversation: convs[77] } }),
+      },
+      {
+        method: "GET",
+        pathPrefix: "/api/conversations",
+        handler: () => ({
+          status: 200,
+          body: {
+            conversations: [convs[10], convs[20]],
+            next_cursor: "",
+          },
+        }),
+      },
+    ]);
+
+    window.location.hash = "#c/77";
+    await mountApp(root, mockFetch);
+
+    // Reloaded directly to #c/77 even though it wasn't on page 1.
+    expect(root.textContent).toContain("Deep link chat");
+    expect(root.textContent).toContain("Restored on hash reload");
+
+    // Rename across app (77), telegram (10), and email (20); reject blank titles client-side.
+    for (const tc of [
+      { id: 77, next: "App Renamed" },
+      { id: 10, next: "Telegram Renamed" },
+      { id: 20, next: "Email Renamed" },
+    ]) {
+      if (tc.id !== 77) {
+        (root.querySelector(`[data-conversation-id="${tc.id}"]`) as HTMLButtonElement).click();
+        await flushAsync();
+      }
+      const renameBtn = Array.from(root.querySelectorAll("button")).find((b) =>
+        b.textContent?.trim() === "Rename",
+      ) as HTMLButtonElement;
+      expect(renameBtn).toBeDefined();
+      renameBtn.click();
+
+      const renameInput = root.querySelector("input.rename-input") as HTMLInputElement;
+      const saveBtn = root.querySelector("button.rename-save") as HTMLButtonElement;
+      expect(renameInput).not.toBeNull();
+
+      renameInput.value = "   ";
+      saveBtn.click();
+      expect(renameCalls.some((c) => c.title.trim() === "")).toBe(false);
+      expect(root.textContent).toContain("Title cannot be empty");
+
+      renameInput.value = tc.next;
+      saveBtn.click();
+      await flushAsync();
+      expect(root.querySelector(".transcript-title")?.textContent).toBe(tc.next);
+    }
+
+    expect(renameCalls).toEqual([
+      { id: 77, title: "App Renamed" },
+      { id: 10, title: "Telegram Renamed" },
+      { id: 20, title: "Email Renamed" },
+    ]);
   });
 
   it("TestWebSourceForbidsInnerHTML", () => {

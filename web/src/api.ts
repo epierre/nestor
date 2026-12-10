@@ -4,15 +4,20 @@ export interface AuthUser {
   login_name: string;
 }
 
+export type ConversationChannel = "telegram" | "email" | "app";
+
 export interface ConversationSummary {
   id: number;
-  channel: "telegram" | "email";
+  channel: ConversationChannel;
   title: string;
+  title_source?: string;
   preview: string;
   message_count: number;
   started_at: string;
   ended_at: string | null;
   last_message_at: string | null;
+  active_turn?: boolean;
+  last_turn_error?: string;
 }
 
 export interface ConversationsPage {
@@ -29,9 +34,15 @@ export interface ConversationMessage {
 }
 
 export interface MessagesPage {
+  conversation?: ConversationSummary;
   messages: ConversationMessage[];
   has_more: boolean;
   next_before_id: number;
+}
+
+export interface ConversationMutationResult {
+  conversation: ConversationSummary;
+  user_message: ConversationMessage;
 }
 
 export class UnauthorizedError extends Error {
@@ -66,7 +77,10 @@ export interface ApiClient {
   logout(): Promise<void>;
   listConversations(cursor?: string, limit?: number): Promise<ConversationsPage>;
   getConversation(id: number): Promise<ConversationSummary>;
-  listMessages(id: number, beforeId?: number, limit?: number): Promise<MessagesPage>;
+  listMessages(id: number, beforeId?: number, limit?: number, afterId?: number): Promise<MessagesPage>;
+  createConversation(message: string, clientMessageId?: string): Promise<ConversationMutationResult>;
+  sendMessage(id: number, message: string, clientMessageId?: string): Promise<ConversationMutationResult>;
+  renameConversation(id: number, title: string): Promise<ConversationSummary>;
 }
 
 export function createApiClient(fetchFn: typeof fetch): ApiClient {
@@ -151,15 +165,56 @@ export function createApiClient(fetchFn: typeof fetch): ApiClient {
       return data.conversation;
     },
 
-    async listMessages(id: number, beforeId = 0, limit = 50): Promise<MessagesPage> {
+    async listMessages(id: number, beforeId = 0, limit = 50, afterId = 0): Promise<MessagesPage> {
       const params = new URLSearchParams({ limit: String(limit) });
-      if (beforeId > 0) {
+      if (afterId > 0) {
+        params.set("after_id", String(afterId));
+      } else if (beforeId > 0) {
         params.set("before_id", String(beforeId));
       }
       return requestJSON<MessagesPage>(
         `/api/conversations/${encodeURIComponent(String(id))}/messages?${params.toString()}`,
         { method: "GET" },
       );
+    },
+
+    async createConversation(message: string, clientMessageId = ""): Promise<ConversationMutationResult> {
+      const payload: { message: string; client_message_id?: string } = { message };
+      if (clientMessageId !== "") {
+        payload.client_message_id = clientMessageId;
+      }
+      return requestJSON<ConversationMutationResult>("/api/conversations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    async sendMessage(id: number, message: string, clientMessageId = ""): Promise<ConversationMutationResult> {
+      const payload: { message: string; client_message_id?: string } = { message };
+      if (clientMessageId !== "") {
+        payload.client_message_id = clientMessageId;
+      }
+      return requestJSON<ConversationMutationResult>(
+        `/api/conversations/${encodeURIComponent(String(id))}/messages`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+      );
+    },
+
+    async renameConversation(id: number, title: string): Promise<ConversationSummary> {
+      const data = await requestJSON<{ conversation: ConversationSummary }>(
+        `/api/conversations/${encodeURIComponent(String(id))}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title }),
+        },
+      );
+      return data.conversation;
     },
   };
 }
