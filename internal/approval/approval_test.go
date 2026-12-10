@@ -1362,3 +1362,55 @@ func TestGateRunSetsApprovedCriticalExecutionContext(t *testing.T) {
 		t.Fatal("IsApprovedCriticalExecution(WithoutApprovedCriticalExecution) = true, want false")
 	}
 }
+
+func TestSweepStaleRecordsNoteInOriginatingAppConversation(t *testing.T) {
+	st := testutil.NewFakeStore()
+	const user identity.UserID = 1
+	st.AddIdentity("telegram", "1001", user)
+	ctx := identity.WithUser(context.Background(), user)
+
+	tgConv, err := st.ActiveConversation(ctx, user)
+	if err != nil {
+		t.Fatalf("ActiveConversation: %v", err)
+	}
+	appConv, _, _, err := st.CreateAppConversation(ctx, user, "Delete old task", "Delete old task", "")
+	if err != nil {
+		t.Fatalf("CreateAppConversation: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	err = st.ProposeAction(ctx, user, store.PendingAction{
+		ID:             "stale-app-act",
+		ConversationID: &appConv.ID,
+		ToolName:       "notify_self",
+		ArgsJSON:       json.RawMessage(`{"text":"hi"}`),
+		ArgsHash:       "h",
+		Preview:        "Notify hi",
+		State:          store.PendingProposed,
+		CreatedAt:      now.Add(-time.Hour),
+		ExpiresAt:      now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("ProposeAction: %v", err)
+	}
+	decided := now.Add(-10 * time.Minute)
+	if ok, err := st.UpdatePendingAction(ctx, user, "stale-app-act", store.PendingProposed, store.PendingUpdate{
+		State: store.PendingApproved, DecidedAt: &decided,
+	}); err != nil || !ok {
+		t.Fatalf("UpdatePendingAction: ok=%v err=%v", ok, err)
+	}
+
+	n, err := SweepStale(context.Background(), st, nil, now, 5*time.Minute)
+	if err != nil || n != 1 {
+		t.Fatalf("SweepStale = (%d, %v), want (1, nil)", n, err)
+	}
+
+	appMsgs, err := st.RecentMessages(ctx, user, appConv.ID, 10)
+	if err != nil || len(appMsgs) != 2 || appMsgs[1].Role != model.RoleSystem || !strings.Contains(appMsgs[1].Content, "stale-app-act") {
+		t.Fatalf("appMsgs = %+v (%v), want RoleSystem outcome-unknown note in appConv", appMsgs, err)
+	}
+	tgMsgs, err := st.RecentMessages(ctx, user, tgConv.ID, 10)
+	if err != nil || len(tgMsgs) != 0 {
+		t.Fatalf("tgMsgs = %+v (%v), want empty (note must not go to Telegram)", tgMsgs, err)
+	}
+}

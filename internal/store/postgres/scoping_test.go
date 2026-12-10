@@ -352,6 +352,25 @@ func TestUnscopedCallReturnsError(t *testing.T) {
 				_, err := st.ListConversationMessages(ctx, user, 1, 0, 10)
 				return err
 			}},
+			{"CreateAppConversation", func(ctx context.Context) error {
+				_, _, _, err := st.CreateAppConversation(ctx, user, "hello", "hello", "key-1")
+				return err
+			}},
+			{"RenameConversation", func(ctx context.Context) error {
+				_, err := st.RenameConversation(ctx, user, 1, "New title")
+				return err
+			}},
+			{"ConditionalAutoTitle", func(ctx context.Context) error {
+				_, err := st.ConditionalAutoTitle(ctx, user, 1, "Auto title")
+				return err
+			}},
+			{"SetConversationTurnError", func(ctx context.Context) error {
+				return st.SetConversationTurnError(ctx, user, 1, "turn error")
+			}},
+			{"ListConversationMessagesAfter", func(ctx context.Context) error {
+				_, err := st.ListConversationMessagesAfter(ctx, user, 1, 0, 10)
+				return err
+			}},
 		}
 	}
 

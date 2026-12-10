@@ -101,6 +101,42 @@ func TestMigrateUpAndDown(t *testing.T) {
 		t.Fatalf("second Migrate: %v", err)
 	}
 
+	// Verify 0019 non-destructive rollback preserves child audit FKs when 'app' rows exist.
+	ana, _ := twoUsers(t, pool)
+	appConvID := insertID(t, pool, `INSERT INTO conversations (user_id, channel, title, title_source, client_create_key) VALUES ($1, 'app', 'App Chat', 'fallback', 'ck-down') RETURNING id`, ana)
+	_ = insertID(t, pool, `INSERT INTO messages (user_id, conversation_id, role, content) VALUES ($1, $2, 'user', 'hello app') RETURNING id`, ana, appConvID)
+	mcID := insertID(t, pool, `INSERT INTO model_calls (user_id, conversation_id, model, purpose, started_at, latency_ms, status, request_json) VALUES ($1, $2, 'cheap', 'title', now(), 10, 'ok', '{}') RETURNING id`, ana, appConvID)
+	tcID := insertID(t, pool, `INSERT INTO tool_calls (user_id, conversation_id, model_call_id, tool_name, args_json, risk, status, started_at, latency_ms) VALUES ($1, $2, $3, 'notify_self', '{}', 'critical', 'proposed', now(), 1) RETURNING id`, ana, appConvID, mcID)
+	if _, err := pool.Exec(ctx, `INSERT INTO pending_actions (id, user_id, conversation_id, tool_call_id, tool_name, args_json, args_hash, preview, state, created_at, expires_at) VALUES ('pa-down', $1, $2, $3, 'notify_self', '{}', 'h', 'p', 'proposed', now(), now() + interval '1 hour')`, ana, appConvID, tcID); err != nil {
+		t.Fatalf("insert pending_action: %v", err)
+	}
+	migs, err := loadMigrations(migrationFiles)
+	if err != nil {
+		t.Fatalf("loadMigrations: %v", err)
+	}
+	if err := migrateDown(ctx, pool, migs[len(migs)-1:]); err != nil {
+		t.Fatalf("revert 0019 non-destructively: %v", err)
+	}
+	var gotCh string
+	var gotEndedAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT channel, ended_at FROM conversations WHERE id = $1`, appConvID).Scan(&gotCh, &gotEndedAt); err != nil {
+		t.Fatalf("query converted app conv: %v", err)
+	}
+	if gotCh != store.ChannelTelegram || gotEndedAt == nil {
+		t.Errorf("converted app row = (channel=%q, ended_at=%v), want closed telegram", gotCh, gotEndedAt)
+	}
+	if got := count(t, pool, `SELECT count(*) FROM messages WHERE conversation_id = $1`, appConvID); got != 1 {
+		t.Errorf("messages preserved after 0019 down = %d, want 1", got)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO conversations (user_id, channel) VALUES ($1, 'app')`, ana); err == nil {
+		t.Fatal("inserting 'app' channel after 0019 down succeeded, want check violation")
+	} else {
+		assertCode(t, err, checkViolation)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("re-apply 0019: %v", err)
+	}
+
 	if err := MigrateDown(ctx, pool); err != nil {
 		t.Fatalf("MigrateDown: %v", err)
 	}
@@ -459,6 +495,9 @@ func TestOpenMigrates(t *testing.T) {
 	st, err := Open(context.Background(), url.String())
 	if err != nil {
 		t.Fatalf("Open: %v", err)
+	}
+	if got := st.pool.Config().MaxConns; got != 16 {
+		t.Errorf("Open MaxConns = %d, want 16", got)
 	}
 	st.Close()
 
@@ -1382,9 +1421,22 @@ func TestExternalIdentity(t *testing.T) {
 
 func TestMigration0018UpDown(t *testing.T) {
 	ctx := context.Background()
-	pool := migrated(t)
+	pool := newDatabase(t)
+	migs, err := loadMigrations(migrationFiles)
+	if err != nil {
+		t.Fatalf("loadMigrations: %v", err)
+	}
+	var upTo18 []migration
+	for _, m := range migs {
+		if m.version <= 18 {
+			upTo18 = append(upTo18, m)
+		}
+	}
+	if err := migrateUp(ctx, pool, upTo18); err != nil {
+		t.Fatalf("migrateUp <= 18: %v", err)
+	}
 
-	// Verify expected partial and FK indexes exist.
+	// Verify expected partial and FK indexes exist at 0018 before 0019 replaces conversations_owner_user_id_idx.
 	for _, idx := range []string{
 		"http_sessions_user_id_idx",
 		"http_sessions_expires_at_idx",
@@ -1406,7 +1458,7 @@ func TestMigration0018UpDown(t *testing.T) {
 
 	ana, _ := twoUsers(t, pool)
 	// CHECK constraints reject invalid login_name, short password_hash, and wrong token_hash length.
-	_, err := pool.Exec(ctx, `INSERT INTO web_credentials (user_id, login_name, password_hash) VALUES ($1, 'Bad Login!', $2)`,
+	_, err = pool.Exec(ctx, `INSERT INTO web_credentials (user_id, login_name, password_hash) VALUES ($1, 'Bad Login!', $2)`,
 		ana, "$argon2id$v=19$m=32768,t=2,p=1$c2FsdHNhbHRzYWx0$a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2U")
 	assertCode(t, err, checkViolation)
 
@@ -1510,4 +1562,120 @@ func TestSyncAllowlistReenablesUser(t *testing.T) {
 	if got := identities(t, pool, "telegram")["200"]; got.Disabled || got.UserID != benID {
 		t.Errorf("Ben identity = %+v, want active with same user ID %d", got, benID)
 	}
+}
+
+func TestFailStaleApprovalsPreservesConversationID(t *testing.T) {
+	st, _, a, b, ctxA, ctxB := twoScoped(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	appSummary, _, _, err := st.CreateAppConversation(ctxA, a, "delete note", "delete note", "stale-app-1")
+	if err != nil {
+		t.Fatalf("CreateAppConversation: %v", err)
+	}
+	emailConv, err := st.EmailThreadConversation(ctxB, b, "<stale-email@example.com>")
+	if err != nil {
+		t.Fatalf("EmailThreadConversation: %v", err)
+	}
+
+	proposeStale := func(ctx context.Context, user identity.UserID, id string, convID *int64) {
+		t.Helper()
+		err := st.ProposeAction(ctx, user, store.PendingAction{
+			ID:             id,
+			ConversationID: convID,
+			ToolName:       "notify_self",
+			ArgsJSON:       json.RawMessage(`{"text":"hi"}`),
+			ArgsHash:       "h-" + id,
+			Preview:        "Preview " + id,
+			State:          store.PendingProposed,
+			CreatedAt:      now.Add(-2 * time.Hour),
+			ExpiresAt:      now.Add(time.Hour),
+		})
+		if err != nil {
+			t.Fatalf("ProposeAction %s: %v", id, err)
+		}
+		decided := now.Add(-time.Hour)
+		ok, err := st.UpdatePendingAction(ctx, user, id, store.PendingProposed, store.PendingUpdate{
+			State:     store.PendingApproved,
+			DecidedAt: &decided,
+		})
+		if err != nil || !ok {
+			t.Fatalf("approve %s: ok=%v err=%v", id, ok, err)
+		}
+	}
+
+	proposeStale(ctxA, a, "stale-app", &appSummary.ID)
+	proposeStale(ctxA, a, "stale-nil", nil)
+	proposeStale(ctxB, b, "stale-email", &emailConv.ID)
+
+	cutoff := now.Add(-5 * time.Minute)
+	failedA, err := st.FailStaleApprovals(ctxA, a, cutoff)
+	if err != nil {
+		t.Fatalf("FailStaleApprovals A: %v", err)
+	}
+	if len(failedA) != 2 {
+		t.Fatalf("failedA = %+v, want 2 rows", failedA)
+	}
+	byID := make(map[string]store.FailedApproval)
+	for _, f := range failedA {
+		byID[f.ID] = f
+	}
+	if f := byID["stale-app"]; f.ConversationID == nil || *f.ConversationID != appSummary.ID {
+		t.Errorf("stale-app ConversationID = %v, want %d", f.ConversationID, appSummary.ID)
+	}
+	if f := byID["stale-nil"]; f.ConversationID != nil {
+		t.Errorf("stale-nil ConversationID = %v, want nil", *f.ConversationID)
+	}
+
+	failedB, err := st.FailStaleApprovals(ctxB, b, cutoff)
+	if err != nil {
+		t.Fatalf("FailStaleApprovals B: %v", err)
+	}
+	if len(failedB) != 1 || failedB[0].ConversationID == nil || *failedB[0].ConversationID != emailConv.ID {
+		t.Errorf("failedB = %+v, want ConversationID=%d", failedB, emailConv.ID)
+	}
+}
+
+func TestModelCallsRecordPurpose(t *testing.T) {
+	st, pool, a, _, ctxA, _ := twoScoped(t)
+	conv := active(t, st, ctxA, a)
+
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"", store.ModelPurposeChat},
+		{store.ModelPurposeChat, store.ModelPurposeChat},
+		{store.ModelPurposeWebSearch, store.ModelPurposeWebSearch},
+		{store.ModelPurposeBriefing, store.ModelPurposeBriefing},
+		{store.ModelPurposeTitle, store.ModelPurposeTitle},
+	} {
+		id, err := st.RecordModelCall(ctxA, a, store.ModelCall{
+			ConversationID: conv.ID,
+			Model:          "cheap",
+			Purpose:        tc.input,
+			StartedAt:      time.Now().UTC(),
+			Status:         store.CallStatusOK,
+			RequestJSON:    json.RawMessage(`{}`),
+		})
+		if err != nil {
+			t.Fatalf("RecordModelCall(%q): %v", tc.input, err)
+		}
+		var got string
+		if err := pool.QueryRow(context.Background(), `SELECT purpose FROM model_calls WHERE id = $1`, id).Scan(&got); err != nil {
+			t.Fatalf("query purpose: %v", err)
+		}
+		if got != tc.want {
+			t.Errorf("purpose(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+
+	_, err := st.RecordModelCall(ctxA, a, store.ModelCall{
+		ConversationID: conv.ID,
+		Model:          "cheap",
+		Purpose:        "invalid_purpose",
+		StartedAt:      time.Now().UTC(),
+		Status:         store.CallStatusOK,
+		RequestJSON:    json.RawMessage(`{}`),
+	})
+	assertCode(t, err, checkViolation)
 }

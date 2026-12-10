@@ -11,7 +11,9 @@ flowchart LR
     tailscale -->|HTTP 127.0.0.1:8080| caddy["caddy (shared netns)"]
     caddy -->|HTTP :8080| httpapi["httpapi + httpauth"]
     httpapi -->|embed.FS| web["web/ (vanilla TS SPA)"]
-    httpapi -->|read-only queries| store
+    httpapi -->|conversations & transcripts| store
+    httpapi -->|detached 'app' turns| appconv["appconv runner"]
+    appconv -->|HandleAppTurn| agent
 
     telegram["Telegram"] -->|long poll| channel["channel (Telegram)"]
     channel --> agent["agent"]
@@ -100,8 +102,14 @@ flowchart LR
     [`briefings.Runner`](../internal/briefings/runner.go): Morning Plan and Afternoon Email Digest
     synthesis invoking the model client and read tools directly using
     [`config/briefings/`](../config/briefings/).
-  - [`approval.RunSweeps`](../internal/approval/approval.go): startup and periodic stale-approval
-    recovery.
+  - [`approval.RunSweeps`](../internal/approval/approval.go) and
+    [`approval.RunCardRetries`](../internal/approval/approval.go): startup and periodic
+    stale-approval recovery (`SweepStale`) plus deferred Telegram DM approval-card retry
+    sweeps running independently of `CREDENTIALS_KEY`.
+  - [`appconv.Runner`](../internal/appconv/runner.go): bounded worker pool (`4` global / `2`
+    per-user) running detached `'app'` agent turns (`3m` timeout) and asynchronous zero-tool
+    `TITLE_MODEL` refinement (`10s` timeout), drained gracefully before MCP supervisors or
+    PostgreSQL shut down.
   - [`mailintake.RunListenerAndSweeper`](../internal/mailintake/listen.go): `LISTEN email_inbox_events`
     for real-time `nestor@` intake wakeups, periodic fallback sweeps, and `approval.RetryUnsentCards`.
 - **Interfaces and channels:** [`internal/channel`](../internal/channel/channel.go) is currently
@@ -114,13 +122,16 @@ flowchart LR
   (replying over SMTP via [`internal/mail.Provider`](../internal/mail/provider.go)), and allowlisted
   external contacts are dispatched to the isolated Tier 2 receptionist handler
   ([`internal/maildelegation`](../internal/maildelegation/handler.go)); approvals and reminders
-  route to Telegram. A first-party read-only Web UI ([`web/`](../web/embed.go)) backed by
-  [`internal/httpapi`](../internal/httpapi/server.go) and
-  [`internal/httpauth`](../internal/httpauth/auth.go) runs alongside Telegram and email, resolving
-  `__Host-nestor_session` cookies once at the HTTP middleware boundary into `identity.UserID` and
-  serving user-scoped `telegram` and `email` conversation lists and transcripts (excluding
-  `trusted_email`). Interactive Web UI chat and approvals remain planned in
-  [`docs/vision.md`](vision.md).
+  route to Telegram. A first-party Web UI ([`web/`](../web/embed.go)) backed by
+  [`internal/httpapi`](../internal/httpapi/server.go),
+  [`internal/httpauth`](../internal/httpauth/auth.go), and
+  [`internal/appconv`](../internal/appconv/runner.go) runs alongside Telegram and email,
+  resolving `__Host-nestor_session` cookies once at the HTTP middleware boundary into
+  `identity.UserID`. It serves interactive first-party `'app'` conversations (lazy creation,
+  concurrent-turn `409` gating, incremental `after_id` polling, and async `TITLE_MODEL`
+  auto-titling), cross-channel manual renaming, and read-only viewing of `telegram` and `email`
+  transcripts (excluding `trusted_email`). Critical action approvals remain routed exclusively
+  to Telegram DM; inline Web UI approvals remain planned in [`docs/vision.md`](vision.md).
 - **Hosting and isolation:** Runs on Linux via Docker Compose (~4 GB RAM baseline for the core
   stack; [`deploy/docker-compose.yml`](../deploy/docker-compose.yml)) with zero published host ports
   across every service, isolated internal networks (`database`, `mcp`, `sandbox`, and `web` shared

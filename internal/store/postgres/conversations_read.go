@@ -14,6 +14,10 @@ import (
 	"github.com/epierre/nestor/internal/store"
 )
 
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 func normalizeConversationsLimit(limit int) int {
 	if limit <= 0 {
 		return store.DefaultConversationsLimit
@@ -52,41 +56,30 @@ func (s *Store) ListConversations(ctx context.Context, user identity.UserID, fil
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		WITH owner_convs AS (
-			SELECT c.id, c.user_id, c.channel, c.thread_key, c.started_at, c.ended_at,
-			       COALESCE(agg.message_count, 0)::integer AS message_count,
-			       agg.last_message_at,
-			       COALESCE(agg.last_message_at, c.started_at) AS activity_at
+		WITH paged AS (
+			SELECT c.id, c.user_id, c.channel, c.thread_key, c.title, c.title_source,
+			       c.message_count, c.started_at, c.ended_at, c.last_message_at,
+			       c.activity_at, c.last_turn_error
 			FROM conversations c
-			LEFT JOIN LATERAL (
-				SELECT count(*)::integer AS message_count,
-				       max(m.created_at) AS last_message_at
-				FROM messages m
-				WHERE m.user_id = c.user_id
-				  AND m.conversation_id = c.id
-				  AND m.role IN ('user', 'assistant', 'system', 'tool')
-			) agg ON true
 			WHERE c.user_id = $1
-			  AND c.channel IN ('telegram', 'email')
-		),
-		paged AS (
-			SELECT oc.*
-			FROM owner_convs oc
-			WHERE ($2::boolean = false OR (oc.activity_at, oc.id) < ($3::timestamptz, $4::bigint))
-			ORDER BY oc.activity_at DESC, oc.id DESC
+			  AND c.channel IN ('telegram', 'email', 'app')
+			  AND ($2::boolean = false OR (c.activity_at, c.id) < ($3::timestamptz, $4::bigint))
+			ORDER BY c.activity_at DESC, c.id DESC
 			LIMIT $5
 		)
 		SELECT p.id,
 		       p.user_id,
 		       p.channel,
-		       COALESCE(subj.subject, '') AS title,
+		       COALESCE(NULLIF(p.title, ''), subj.subject, '') AS title,
+		       p.title_source,
 		       COALESCE(prev_ua.role, prev_any.role, '') AS preview_role,
 		       COALESCE(prev_ua.raw_preview, prev_any.raw_preview, '') AS preview_raw,
 		       p.message_count,
 		       p.started_at,
 		       p.ended_at,
 		       p.last_message_at,
-		       p.activity_at
+		       p.activity_at,
+		       p.last_turn_error
 		FROM paged p
 		LEFT JOIN LATERAL (
 			SELECT em.subject
@@ -167,27 +160,25 @@ func (s *Store) GetConversationSummary(ctx context.Context, user identity.UserID
 	if err := store.RequireUser(ctx, user); err != nil {
 		return store.ConversationSummary{}, err
 	}
-	item, err := scanConversationSummary(s.pool.QueryRow(ctx, `
+	return queryConversationSummary(ctx, s.pool, user, id)
+}
+
+func queryConversationSummary(ctx context.Context, q rowQuerier, user identity.UserID, id int64) (store.ConversationSummary, error) {
+	item, err := scanConversationSummary(q.QueryRow(ctx, `
 		SELECT c.id,
 		       c.user_id,
 		       c.channel,
-		       COALESCE(subj.subject, '') AS title,
+		       COALESCE(NULLIF(c.title, ''), subj.subject, '') AS title,
+		       c.title_source,
 		       COALESCE(prev_ua.role, prev_any.role, '') AS preview_role,
 		       COALESCE(prev_ua.raw_preview, prev_any.raw_preview, '') AS preview_raw,
-		       COALESCE(agg.message_count, 0)::integer AS message_count,
+		       c.message_count,
 		       c.started_at,
 		       c.ended_at,
-		       agg.last_message_at,
-		       COALESCE(agg.last_message_at, c.started_at) AS activity_at
+		       c.last_message_at,
+		       c.activity_at,
+		       c.last_turn_error
 		FROM conversations c
-		LEFT JOIN LATERAL (
-			SELECT count(*)::integer AS message_count,
-			       max(m.created_at) AS last_message_at
-			FROM messages m
-			WHERE m.user_id = c.user_id
-			  AND m.conversation_id = c.id
-			  AND m.role IN ('user', 'assistant', 'system', 'tool')
-		) agg ON true
 		LEFT JOIN LATERAL (
 			SELECT em.subject
 			FROM (
@@ -229,7 +220,7 @@ func (s *Store) GetConversationSummary(ctx context.Context, user identity.UserID
 		) prev_any ON true
 		WHERE c.id = $2
 		  AND c.user_id = $1
-		  AND c.channel IN ('telegram', 'email')`,
+		  AND c.channel IN ('telegram', 'email', 'app')`,
 		user, id,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -246,13 +237,25 @@ func (s *Store) ListConversationMessages(ctx context.Context, user identity.User
 	if err := store.RequireUser(ctx, user); err != nil {
 		return store.ConversationMessagePage{}, err
 	}
+	return s.listConversationMessages(ctx, user, conversationID, beforeID, limit, false)
+}
+
+// ListConversationMessagesAfter implements store.Store.
+func (s *Store) ListConversationMessagesAfter(ctx context.Context, user identity.UserID, conversationID int64, afterID int64, limit int) (store.ConversationMessagePage, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.ConversationMessagePage{}, err
+	}
+	return s.listConversationMessages(ctx, user, conversationID, afterID, limit, true)
+}
+
+func (s *Store) listConversationMessages(ctx context.Context, user identity.UserID, conversationID int64, anchorID int64, limit int, forward bool) (store.ConversationMessagePage, error) {
 	var exists int
 	if err := s.pool.QueryRow(ctx, `
 		SELECT 1
 		FROM conversations
 		WHERE id = $1
 		  AND user_id = $2
-		  AND channel IN ('telegram', 'email')`,
+		  AND channel IN ('telegram', 'email', 'app')`,
 		conversationID, user,
 	).Scan(&exists); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -261,12 +264,12 @@ func (s *Store) ListConversationMessages(ctx context.Context, user identity.User
 		return store.ConversationMessagePage{}, fmt.Errorf("verify conversation ownership: %w", err)
 	}
 
-	if beforeID < 0 {
-		beforeID = 0
+	if anchorID < 0 {
+		anchorID = 0
 	}
 	lim := normalizeMessagesLimit(limit)
 
-	rows, err := s.pool.Query(ctx, `
+	query := `
 		SELECT id, user_id, conversation_id, role, content, created_at
 		FROM messages
 		WHERE user_id = $1
@@ -274,9 +277,20 @@ func (s *Store) ListConversationMessages(ctx context.Context, user identity.User
 		  AND role IN ('user', 'assistant', 'system', 'tool')
 		  AND ($3::bigint = 0 OR id < $3)
 		ORDER BY id DESC
-		LIMIT $4`,
-		user, conversationID, beforeID, lim+1,
-	)
+		LIMIT $4`
+	if forward {
+		query = `
+		SELECT id, user_id, conversation_id, role, content, created_at
+		FROM messages
+		WHERE user_id = $1
+		  AND conversation_id = $2
+		  AND role IN ('user', 'assistant', 'system', 'tool')
+		  AND id > $3
+		ORDER BY id ASC
+		LIMIT $4`
+	}
+
+	rows, err := s.pool.Query(ctx, query, user, conversationID, anchorID, lim+1)
 	if err != nil {
 		return store.ConversationMessagePage{}, fmt.Errorf("list conversation messages: %w", err)
 	}
@@ -294,14 +308,16 @@ func (s *Store) ListConversationMessages(ctx context.Context, user identity.User
 		hasMore = true
 		rawMsgs = rawMsgs[:lim]
 	}
-	slices.Reverse(rawMsgs)
+	if !forward {
+		slices.Reverse(rawMsgs)
+	}
 
 	out := make([]store.ConversationMessage, len(rawMsgs))
 	for i, m := range rawMsgs {
 		out[i] = store.ClassifyConversationMessage(m)
 	}
 	var nextBeforeID int64
-	if hasMore && len(out) > 0 {
+	if !forward && hasMore && len(out) > 0 {
 		nextBeforeID = out[0].ID
 	}
 	return store.ConversationMessagePage{
@@ -323,6 +339,7 @@ func scanConversationSummary(row pgx.Row) (store.ConversationSummary, error) {
 		&c.UserID,
 		&c.Channel,
 		&rawTitle,
+		&c.TitleSource,
 		&previewRole,
 		&previewRaw,
 		&c.MessageCount,
@@ -330,12 +347,11 @@ func scanConversationSummary(row pgx.Row) (store.ConversationSummary, error) {
 		&c.EndedAt,
 		&c.LastMessageAt,
 		&c.ActivityAt,
+		&c.LastTurnError,
 	); err != nil {
 		return store.ConversationSummary{}, err
 	}
-	if c.Channel == store.ChannelEmail {
-		c.Title = store.SanitizeConversationTitle(rawTitle)
-	}
+	c.Title = store.SanitizeConversationTitle(rawTitle)
 	if previewRole != "" {
 		c.Preview = store.FormatConversationPreview(model.Role(previewRole), previewRaw)
 	}

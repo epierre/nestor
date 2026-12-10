@@ -40,6 +40,7 @@ paths and URLs), read and validated by [`internal/config/config.go`](../internal
 | `CREDENTIALS_KEY` | Yes (`mail-indexer`, OAuth2/header MCP) | Base64 of 32 random bytes (`openssl rand -base64 32`) encrypting per-user mail, Google OAuth, and MCP credentials. Required by `mail-indexer` and fatal to `nestor` daemon startup whenever an enabled MCP server uses `header` or `oauth2` delivery (including Google servers when `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` are set); also needed for mail tools, mail intake, and `credentials set`/`google-auth`/`mail` CLI commands (`credentials mail-contacts` does not require it) |
 | `LLM_MODEL` | No | Model alias to use. Default `cheap` |
 | `WEB_SEARCH_MODEL` | No | Model alias used by the `web_search` tool. Default `web-search` |
+| `TITLE_MODEL` | No | Model alias used for asynchronous zero-tool auto-titling of new Web UI `app` conversations. Default `cheap` |
 | `HISTORY_LIMIT` | No | Messages of the conversation sent to the model. Default `30` |
 | `MAX_LOOP_ITERATIONS` | No | Model calls allowed for one message. Default `8` |
 | `ENABLE_DEMO_TOOLS` | No | Register `current_time` and `notify_self` demo tools. Default `false` |
@@ -108,7 +109,7 @@ and `HTTP_INSECURE_COOKIE=true`.
 LLM requests go exclusively through [`deploy/litellm.yaml`](../deploy/litellm.yaml), which maps
 the logical aliases `cheap`, `strong`, and `web-search` to concrete provider models. Swapping a
 model is a config change in `deploy/litellm.yaml` (and `LLM_MODEL` / `WEB_SEARCH_MODEL` /
-`BRIEFING_MODEL` if changing which alias is used) with no Go code changes.
+`BRIEFING_MODEL` / `TITLE_MODEL` if changing which alias is used) with no Go code changes.
 
 ## MCP servers
 

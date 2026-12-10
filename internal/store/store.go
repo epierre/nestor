@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/model"
@@ -61,6 +62,13 @@ var (
 	ErrHTTPSessionNotFound = errors.New("http session not found")
 	// ErrLoginNameTaken is returned when a web login name is already assigned to another user.
 	ErrLoginNameTaken = errors.New("login name already taken")
+	// ErrInvalidConversationTitle is returned when a manual conversation title is blank, malformed,
+	// or exceeds MaxManualTitleRunes.
+	ErrInvalidConversationTitle = errors.New("conversation title must be 1 to 120 characters")
+	// ErrTurnInProgress is returned when a message is submitted to an active 'app' conversation.
+	ErrTurnInProgress = errors.New("conversation turn already in progress")
+	// ErrTurnCapacityExceeded is returned when background 'app' turn concurrency limits are full.
+	ErrTurnCapacityExceeded = errors.New("conversation turn capacity exceeded")
 )
 
 // WebCredentialRecord holds a pre-authentication login credential row resolved by login_name.
@@ -97,27 +105,44 @@ const (
 	DefaultConversationMessagesLimit = 50
 	MaxConversationMessagesLimit     = 200
 	MaxConversationPreviewRunes      = 160
+	MaxAppFallbackTitleRunes         = 60
+	MaxAppAutoTitleRunes             = 80
+	MaxManualTitleRunes              = 120
+	MaxConversationTitleRunes        = 200
+	MaxClientCreateKeyRunes          = 128
 
 	MessageKindMessage          = "message"
 	MessageKindSyntheticTrigger = "synthetic_trigger"
 	MessageKindEmailData        = "email_data"
 	MessageKindApprovalStatus   = "approval_status"
+
+	TitleSourceNone     = "none"
+	TitleSourceFallback = "fallback"
+	TitleSourceAuto     = "auto"
+	TitleSourceManual   = "manual"
+
+	ModelPurposeChat      = "chat"
+	ModelPurposeWebSearch = "web_search"
+	ModelPurposeBriefing  = "briefing"
+	ModelPurposeTitle     = "title"
 )
 
 const pureForwardUserPlaceholder = "[Owner forwarded an email without additional commentary. Inspect the untrusted email data below.]"
 
-// ConversationSummary summarizes one owner telegram or email conversation for read-only listing.
+// ConversationSummary summarizes one owner conversation for listing and detail APIs.
 type ConversationSummary struct {
 	ID            int64
 	UserID        identity.UserID
 	Channel       string
 	Title         string
+	TitleSource   string
 	Preview       string
 	MessageCount  int
 	StartedAt     time.Time
 	EndedAt       *time.Time
 	LastMessageAt *time.Time
 	ActivityAt    time.Time
+	LastTurnError string
 }
 
 // ConversationCursor identifies a keyset pagination position in ListConversations.
@@ -220,11 +245,51 @@ func SanitizeConversationTitle(raw string) string {
 	return strings.Join(strings.Fields(b.String()), " ")
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxRunes])
+}
+
+// FallbackConversationTitle derives a sanitized opening title capped at MaxAppFallbackTitleRunes.
+func FallbackConversationTitle(firstMessage string) string {
+	return truncateRunes(SanitizeConversationTitle(firstMessage), MaxAppFallbackTitleRunes)
+}
+
+// ValidateManualTitle validates and sanitizes a user-supplied conversation title.
+func ValidateManualTitle(raw string) (string, error) {
+	if !utf8.ValidString(raw) || strings.ContainsRune(raw, 0) {
+		return "", ErrInvalidConversationTitle
+	}
+	cleaned := SanitizeConversationTitle(raw)
+	n := utf8.RuneCountInString(cleaned)
+	if n == 0 || n > MaxManualTitleRunes {
+		return "", ErrInvalidConversationTitle
+	}
+	return cleaned, nil
+}
+
+// FormatAutoTitle normalizes model-generated titles by stripping surrounding matching quotes,
+// removing control characters, collapsing whitespace, and capping at MaxAppAutoTitleRunes.
+func FormatAutoTitle(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = s[1 : len(s)-1]
+	}
+	return truncateRunes(SanitizeConversationTitle(s), MaxAppAutoTitleRunes)
+}
+
 // Channel constants for conversations.
 const (
 	ChannelTelegram     = "telegram"
 	ChannelEmail        = "email"
 	ChannelTrustedEmail = "trusted_email"
+	ChannelApp          = "app"
 )
 
 // Trusted-contact capability and intake task constants.
@@ -250,12 +315,16 @@ type TrustedEmailContact struct {
 
 // Conversation is a sequence of messages owned by one user.
 type Conversation struct {
-	ID        int64
-	UserID    identity.UserID
-	Channel   string
-	ThreadKey string
-	StartedAt time.Time
-	EndedAt   *time.Time // nil while the conversation is open
+	ID              int64
+	UserID          identity.UserID
+	Channel         string
+	ThreadKey       string
+	Title           string
+	TitleSource     string
+	LastTurnError   string
+	ClientCreateKey string
+	StartedAt       time.Time
+	EndedAt         *time.Time // nil while the conversation is open
 }
 
 // Message is one stored message of a conversation.
@@ -280,6 +349,7 @@ type ModelCall struct {
 	UserID           identity.UserID
 	ConversationID   int64
 	Model            string
+	Purpose          string
 	StartedAt        time.Time
 	Latency          time.Duration
 	PromptTokens     int
@@ -364,10 +434,11 @@ type PendingAction struct {
 
 // FailedApproval is an approved action that the sweep marked failed as outcome unknown.
 type FailedApproval struct {
-	ID      string
-	UserID  identity.UserID
-	Preview string
-	ChatID  int64 // 0 when no card chat was recorded
+	ID             string
+	UserID         identity.UserID
+	ConversationID *int64
+	Preview        string
+	ChatID         int64 // 0 when no card chat was recorded
 }
 
 // PendingUpdate sets the fields that a decision changes. A nil time leaves the stored one alone.
@@ -1061,15 +1132,30 @@ type Store interface {
 	// (user, account, folder, uidvalidity, uid IN uids).
 	GetIndexedEmailsByUIDs(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, uids []uint32) ([]IndexedEmailDetail, error)
 
-	// ListConversations returns a keyset-paginated slice of the user's telegram and email
-	// conversations ordered by COALESCE(last_message_at, started_at) DESC, id DESC.
+	// ListConversations returns a keyset-paginated slice of the user's telegram, email, and app
+	// conversations ordered by activity_at DESC, id DESC.
 	ListConversations(ctx context.Context, user identity.UserID, filter ConversationListFilter) (ConversationListPage, error)
-	// GetConversationSummary returns the user's summary for one telegram or email conversation, or
-	// ErrConversationNotFound.
+	// GetConversationSummary returns the user's summary for one telegram, email, or app
+	// conversation, or ErrConversationNotFound.
 	GetConversationSummary(ctx context.Context, user identity.UserID, id int64) (ConversationSummary, error)
-	// ListConversationMessages returns chronological messages for one telegram or email conversation
-	// owned by user, paginating backward with beforeID.
+	// ListConversationMessages returns chronological messages for one telegram, email, or app
+	// conversation owned by user, paginating backward with beforeID.
 	ListConversationMessages(ctx context.Context, user identity.UserID, conversationID int64, beforeID int64, limit int) (ConversationMessagePage, error)
+	// ListConversationMessagesAfter returns chronological messages after afterID for one telegram,
+	// email, or app conversation owned by user.
+	ListConversationMessagesAfter(ctx context.Context, user identity.UserID, conversationID int64, afterID int64, limit int) (ConversationMessagePage, error)
+	// CreateAppConversation atomically creates a new 'app' conversation (idempotent per
+	// (user, clientCreateKey) when non-empty) with a fallback title and its first user message.
+	CreateAppConversation(ctx context.Context, user identity.UserID, firstMessage, fallbackTitle, clientCreateKey string) (ConversationSummary, Message, bool, error)
+	// RenameConversation sets a custom manual title (title_source = 'manual') on one telegram,
+	// email, or app conversation owned by user.
+	RenameConversation(ctx context.Context, user identity.UserID, conversationID int64, title string) (ConversationSummary, error)
+	// ConditionalAutoTitle sets title and title_source = 'auto' on an 'app' conversation owned by
+	// user only while title_source = 'fallback'. Reports whether the row was updated.
+	ConditionalAutoTitle(ctx context.Context, user identity.UserID, conversationID int64, title string) (bool, error)
+	// SetConversationTurnError persists or clears out-of-band last_turn_error on an 'app'
+	// conversation owned by user.
+	SetConversationTurnError(ctx context.Context, user identity.UserID, conversationID int64, errText string) error
 }
 
 // RequireUser returns an error unless ctx carries user, so that a call made outside a user's
