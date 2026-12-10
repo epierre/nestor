@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/epierre/nestor/internal/channel"
 	"github.com/epierre/nestor/internal/identity"
@@ -350,6 +352,9 @@ func (s *FakeStore) RecordModelCall(ctx context.Context, user identity.UserID, c
 	if !s.owns(user, call.ConversationID) {
 		return 0, store.ErrConversationNotFound
 	}
+	if call.Purpose == "" {
+		call.Purpose = store.ModelPurposeChat
+	}
 	call.ID = s.id()
 	call.UserID = user
 	s.modelCalls = append(s.modelCalls, call)
@@ -687,7 +692,18 @@ func (s *FakeStore) FailStaleApprovals(ctx context.Context, user identity.UserID
 		if a.UserID == user && a.State == store.PendingApproved && a.DecidedAt != nil && a.DecidedAt.Before(cutoff) {
 			a.State = store.PendingFailed
 			a.Error = store.OutcomeUnknownError
-			failed = append(failed, store.FailedApproval{ID: a.ID, UserID: a.UserID, Preview: a.Preview, ChatID: a.NotifyChatID})
+			var convID *int64
+			if a.ConversationID != nil {
+				idCopy := *a.ConversationID
+				convID = &idCopy
+			}
+			failed = append(failed, store.FailedApproval{
+				ID:             a.ID,
+				UserID:         a.UserID,
+				ConversationID: convID,
+				Preview:        a.Preview,
+				ChatID:         a.NotifyChatID,
+			})
 		}
 	}
 	return failed, nil
@@ -724,7 +740,7 @@ func conversationChannel(c store.Conversation) string {
 }
 
 func isOwnerReadableChannel(ch string) bool {
-	return ch == store.ChannelTelegram || ch == store.ChannelEmail
+	return ch == store.ChannelTelegram || ch == store.ChannelEmail || ch == store.ChannelApp
 }
 
 func (s *FakeStore) buildConversationSummaryLocked(c store.Conversation) store.ConversationSummary {
@@ -769,8 +785,8 @@ func (s *FakeStore) buildConversationSummaryLocked(c store.Conversation) store.C
 	} else if previewAny != nil {
 		preview = store.FormatConversationPreview(previewAny.Role, previewAny.Content)
 	}
-	var title string
-	if ch == store.ChannelEmail && c.ThreadKey != "" {
+	title := store.SanitizeConversationTitle(c.Title)
+	if title == "" && ch == store.ChannelEmail && c.ThreadKey != "" {
 		var best *fakeIndexedEmail
 		for i := range s.indexedMail {
 			em := &s.indexedMail[i]
@@ -790,17 +806,23 @@ func (s *FakeStore) buildConversationSummaryLocked(c store.Conversation) store.C
 			title = store.SanitizeConversationTitle(best.msg.Subject)
 		}
 	}
+	titleSource := c.TitleSource
+	if titleSource == "" {
+		titleSource = store.TitleSourceNone
+	}
 	return store.ConversationSummary{
 		ID:            c.ID,
 		UserID:        c.UserID,
 		Channel:       ch,
 		Title:         title,
+		TitleSource:   titleSource,
 		Preview:       preview,
 		MessageCount:  count,
 		StartedAt:     c.StartedAt,
 		EndedAt:       c.EndedAt,
 		LastMessageAt: lastAt,
 		ActivityAt:    activityAt,
+		LastTurnError: c.LastTurnError,
 	}
 }
 
@@ -883,6 +905,18 @@ func (s *FakeStore) ListConversationMessages(ctx context.Context, user identity.
 	if err := store.RequireUser(ctx, user); err != nil {
 		return store.ConversationMessagePage{}, err
 	}
+	return s.listConversationMessages(user, conversationID, beforeID, limit, false)
+}
+
+// ListConversationMessagesAfter implements store.Store.
+func (s *FakeStore) ListConversationMessagesAfter(ctx context.Context, user identity.UserID, conversationID int64, afterID int64, limit int) (store.ConversationMessagePage, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.ConversationMessagePage{}, err
+	}
+	return s.listConversationMessages(user, conversationID, afterID, limit, true)
+}
+
+func (s *FakeStore) listConversationMessages(user identity.UserID, conversationID int64, anchorID int64, limit int, forward bool) (store.ConversationMessagePage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -903,8 +937,8 @@ func (s *FakeStore) ListConversationMessages(ctx context.Context, user identity.
 	if limit > store.MaxConversationMessagesLimit {
 		limit = store.MaxConversationMessagesLimit
 	}
-	if beforeID < 0 {
-		beforeID = 0
+	if anchorID < 0 {
+		anchorID = 0
 	}
 
 	var matching []store.Message
@@ -917,28 +951,40 @@ func (s *FakeStore) ListConversationMessages(ctx context.Context, user identity.
 		default:
 			continue
 		}
-		if beforeID > 0 && m.ID >= beforeID {
+		if forward {
+			if m.ID <= anchorID {
+				continue
+			}
+		} else if anchorID > 0 && m.ID >= anchorID {
 			continue
 		}
 		matching = append(matching, m)
 	}
-	slices.SortFunc(matching, func(a, b store.Message) int {
-		return cmp.Compare(b.ID, a.ID)
-	})
+	if forward {
+		slices.SortFunc(matching, func(a, b store.Message) int {
+			return cmp.Compare(a.ID, b.ID)
+		})
+	} else {
+		slices.SortFunc(matching, func(a, b store.Message) int {
+			return cmp.Compare(b.ID, a.ID)
+		})
+	}
 
 	hasMore := false
 	if len(matching) > limit {
 		hasMore = true
 		matching = matching[:limit]
 	}
-	slices.Reverse(matching)
+	if !forward {
+		slices.Reverse(matching)
+	}
 
 	out := make([]store.ConversationMessage, len(matching))
 	for i, m := range matching {
 		out[i] = store.ClassifyConversationMessage(m)
 	}
 	var nextBeforeID int64
-	if hasMore && len(out) > 0 {
+	if !forward && hasMore && len(out) > 0 {
 		nextBeforeID = out[0].ID
 	}
 	return store.ConversationMessagePage{
@@ -946,4 +992,125 @@ func (s *FakeStore) ListConversationMessages(ctx context.Context, user identity.
 		HasMore:      hasMore,
 		NextBeforeID: nextBeforeID,
 	}, nil
+}
+
+// CreateAppConversation implements store.Store.
+func (s *FakeStore) CreateAppConversation(ctx context.Context, user identity.UserID, firstMessage, fallbackTitle, clientCreateKey string) (store.ConversationSummary, store.Message, bool, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.ConversationSummary{}, store.Message{}, false, err
+	}
+	if !utf8.ValidString(firstMessage) || strings.ContainsRune(firstMessage, 0) || strings.TrimSpace(firstMessage) == "" {
+		return store.ConversationSummary{}, store.Message{}, false, errors.New("message must be non-empty UTF-8")
+	}
+	if clientCreateKey != "" && (!utf8.ValidString(clientCreateKey) || strings.ContainsRune(clientCreateKey, 0) || utf8.RuneCountInString(clientCreateKey) > store.MaxClientCreateKeyRunes) {
+		return store.ConversationSummary{}, store.Message{}, false, errors.New("invalid client_create_key")
+	}
+	title := store.FallbackConversationTitle(fallbackTitle)
+	if title == "" {
+		title = store.FallbackConversationTitle(firstMessage)
+	}
+	if title == "" {
+		return store.ConversationSummary{}, store.Message{}, false, errors.New("message must be non-empty UTF-8")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.touchUser(user)
+
+	if clientCreateKey != "" {
+		for _, c := range s.conversations {
+			if c.UserID == user && conversationChannel(c) == store.ChannelApp && c.ClientCreateKey == clientCreateKey {
+				var firstMsg store.Message
+				for _, m := range s.messages {
+					if m.UserID == user && m.ConversationID == c.ID && m.Role == model.RoleUser {
+						firstMsg = m
+						break
+					}
+				}
+				return s.buildConversationSummaryLocked(c), firstMsg, false, nil
+			}
+		}
+	}
+
+	c := store.Conversation{
+		ID:              s.id(),
+		UserID:          user,
+		Channel:         store.ChannelApp,
+		Title:           title,
+		TitleSource:     store.TitleSourceFallback,
+		ClientCreateKey: clientCreateKey,
+		StartedAt:       time.Now(),
+	}
+	s.conversations = append(s.conversations, c)
+	m := store.Message{
+		ID:             s.id(),
+		UserID:         user,
+		ConversationID: c.ID,
+		Role:           model.RoleUser,
+		Content:        firstMessage,
+		CreatedAt:      time.Now(),
+	}
+	s.messages = append(s.messages, m)
+	return s.buildConversationSummaryLocked(c), m, true, nil
+}
+
+// RenameConversation implements store.Store.
+func (s *FakeStore) RenameConversation(ctx context.Context, user identity.UserID, conversationID int64, title string) (store.ConversationSummary, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.ConversationSummary{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.conversations {
+		c := &s.conversations[i]
+		if c.ID == conversationID && c.UserID == user && isOwnerReadableChannel(conversationChannel(*c)) {
+			clean, err := store.ValidateManualTitle(title)
+			if err != nil {
+				return store.ConversationSummary{}, err
+			}
+			c.Title = clean
+			c.TitleSource = store.TitleSourceManual
+			return s.buildConversationSummaryLocked(*c), nil
+		}
+	}
+	return store.ConversationSummary{}, store.ErrConversationNotFound
+}
+
+// ConditionalAutoTitle implements store.Store.
+func (s *FakeStore) ConditionalAutoTitle(ctx context.Context, user identity.UserID, conversationID int64, title string) (bool, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.conversations {
+		c := &s.conversations[i]
+		if c.ID == conversationID && c.UserID == user && conversationChannel(*c) == store.ChannelApp {
+			clean := store.FormatAutoTitle(title)
+			if clean == "" || c.TitleSource != store.TitleSourceFallback {
+				return false, nil
+			}
+			c.Title = clean
+			c.TitleSource = store.TitleSourceAuto
+			return true, nil
+		}
+	}
+	return false, store.ErrConversationNotFound
+}
+
+// SetConversationTurnError implements store.Store.
+func (s *FakeStore) SetConversationTurnError(ctx context.Context, user identity.UserID, conversationID int64, errText string) error {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.conversations {
+		c := &s.conversations[i]
+		if c.ID == conversationID && c.UserID == user && conversationChannel(*c) == store.ChannelApp {
+			c.LastTurnError = store.SanitizeConversationTitle(errText)
+			return nil
+		}
+	}
+	return store.ErrConversationNotFound
 }
