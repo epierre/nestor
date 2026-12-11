@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/epierre/nestor/internal/prompt"
 	"gopkg.in/yaml.v3"
 )
 
@@ -682,8 +683,8 @@ func TestNestorHTTPConfigScopedAndZeroPublishedPorts(t *testing.T) {
 	if !ok {
 		t.Fatal("missing nestor service")
 	}
-	if nestor.MemLimit != "512m" {
-		t.Errorf("nestor mem_limit = %q, want 512m", nestor.MemLimit)
+	if nestor.MemLimit != "1g" {
+		t.Errorf("nestor mem_limit = %q, want 1g", nestor.MemLimit)
 	}
 	if len(nestor.Ports) != 0 {
 		t.Errorf("nestor must publish zero ports, got %v", nestor.Ports)
@@ -851,5 +852,53 @@ func TestTitleModelScopedToNestor(t *testing.T) {
 	}
 	if !foundTitleModel {
 		t.Error(".env.example missing TITLE_MODEL=")
+	}
+}
+
+func TestComposeConfigValidAndMemoryLimits(t *testing.T) {
+	raw, err := os.ReadFile("docker-compose.yml")
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	var c compose
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatalf("parse docker-compose.yml: %v", err)
+	}
+
+	nestor, ok := c.Services["nestor"]
+	if !ok {
+		t.Fatal("missing nestor service")
+	}
+	if nestor.MemLimit != "1g" {
+		t.Errorf("nestor mem_limit = %q, want 1g", nestor.MemLimit)
+	}
+	if got := nestor.Environment["GOMEMLIMIT"]; got != "800MiB" {
+		t.Errorf("nestor GOMEMLIMIT = %q, want 800MiB", got)
+	}
+
+	sandboxd, ok := c.Services["sandboxd"]
+	if !ok {
+		t.Fatal("missing sandboxd service")
+	}
+	if sandboxd.MemLimit != "128m" {
+		t.Errorf("sandboxd mem_limit = %q, want 128m", sandboxd.MemLimit)
+	}
+	if got := sandboxd.Environment["GOMEMLIMIT"]; got != "96MiB" {
+		t.Errorf("sandboxd GOMEMLIMIT = %q, want 96MiB", got)
+	}
+}
+
+func TestSystemPromptWithin4096Bytes(t *testing.T) {
+	loaded, err := prompt.LoadFile(filepath.Join("..", "config", "system_prompt.md"))
+	if err != nil {
+		t.Fatalf("LoadFile(config/system_prompt.md): %v", err)
+	}
+	if loaded.Bytes == 0 || loaded.Bytes > prompt.MaxBytes {
+		t.Fatalf("system_prompt.md bytes = %d, want 1..%d", loaded.Bytes, prompt.MaxBytes)
+	}
+	for _, want := range []string{"mail_read_attachment", "mail_create_draft", "mail_send"} {
+		if !strings.Contains(loaded.Text, want) {
+			t.Errorf("system_prompt.md missing guidance mentioning %q", want)
+		}
 	}
 }

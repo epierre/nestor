@@ -42,7 +42,7 @@ paths and URLs), read and validated by [`internal/config/config.go`](../internal
 | `WEB_SEARCH_MODEL` | No | Model alias used by the `web_search` tool. Default `web-search` |
 | `TITLE_MODEL` | No | Model alias used for asynchronous zero-tool auto-titling of new Web UI `app` conversations. Default `cheap` |
 | `HISTORY_LIMIT` | No | Messages of the conversation sent to the model. Default `30` |
-| `MAX_LOOP_ITERATIONS` | No | Model calls allowed for one message. Default `8` |
+| `MAX_LOOP_ITERATIONS` | No | Model calls allowed for one owner message. Default `32` (Tier 2 receptionist turns stay capped at `8`) |
 | `ENABLE_DEMO_TOOLS` | No | Register `current_time` and `notify_self` demo tools. Default `false` |
 | `APPROVAL_TTL` | No | How long a proposed critical action waits for an approval decision before expiring. Default `24h` |
 | `APPROVAL_STALE_AFTER` | No | How long an approved action may run before a sweep marks its outcome unknown and notifies the owner. Default `5m` |
@@ -55,7 +55,7 @@ paths and URLs), read and validated by [`internal/config/config.go`](../internal
 | `MCP_CONFIG` | No | Path of the reviewed `mcp.yaml`. Set by `docker-compose.yml`, which mounts [`config/mcp.yaml`](../config/mcp.yaml). Unset: no MCP servers |
 | `SKILLS_CONFIG` | Yes (`sandboxd`); No (`nestor`) | Path of the reviewed `skills.yaml`. Set by `docker-compose.yml`, which mounts [`config/skills.yaml`](../config/skills.yaml) read-only. Required by `sandboxd`; unset on `nestor` disables skills |
 | `SKILLS_DIR` | Yes (`sandboxd`); with `SKILLS_CONFIG` (`nestor`) | Folder with one subfolder per skill. Set by `docker-compose.yml`, which mounts [`skills/`](../skills/) read-only |
-| `SANDBOXD_URL` | No | Where `nestor` (skill scripts) and `mail-indexer` (PDF extraction) reach `sandboxd`; must be an `http` URL to an internal host. Set by `docker-compose.yml` to `http://sandboxd:8080` |
+| `SANDBOXD_URL` | No | Where `nestor` (skill scripts and on-demand `mail_read_attachment` PDF fallback) and `mail-indexer` (PDF extraction) reach `sandboxd`; must be an `http` URL to an internal host. Set by `docker-compose.yml` to `http://sandboxd:8080` |
 | `SANDBOXD_ADDR` | No | Listen address for `sandboxd` ([`cmd/sandboxd/main.go`](../cmd/sandboxd/main.go)). Default `:8080` |
 | `ADMIN_USER_ID` | No | Internal user ID (not a Telegram ID) who receives operational alerts, such as an MCP tool waiting for `nestor mcp approve`. Unset: alerts are only logged |
 | `GOOGLE_MAPS_API_KEY` | No | Optional API key for the `google-maps` MCP server in `config/mcp.yaml`. Unset: only `google-maps` is disabled |

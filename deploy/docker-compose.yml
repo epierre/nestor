@@ -47,6 +47,7 @@ services:
       HTTP_LISTEN_ADDR: ${HTTP_LISTEN_ADDR:-:8080}
       HTTP_SESSION_TTL: ${HTTP_SESSION_TTL:-}
       HTTP_TRUST_PROXY_HEADERS: "true"
+      GOMEMLIMIT: 800MiB
     volumes:
       - ../config/system_prompt.md:/etc/nestor/system_prompt.md:ro
       - ../config/briefings:/etc/nestor/briefings:ro
@@ -65,7 +66,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 512m
+    mem_limit: 1g
 
   # Dedicated userspace Tailscale sidecar terminating *.ts.net TLS via Serve (AllowFunnel: false).
   # Publishes zero host ports and receives zero Nestor, DB, LLM, Telegram, or encryption secrets.
@@ -192,6 +193,7 @@ services:
     environment:
       SKILLS_CONFIG: /etc/nestor/skills.yaml
       SKILLS_DIR: /etc/nestor/skills
+      GOMEMLIMIT: 96MiB
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ../config/skills.yaml:/etc/nestor/skills.yaml:ro
@@ -203,7 +205,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 64m
+    mem_limit: 128m
 
   # Image for skill scripts. Never started by Compose: sandboxd starts one container per run.
   # Build it with: docker compose --profile build build skill-runner

@@ -28,7 +28,8 @@ docker compose -f deploy/docker-compose.yml restart mail-indexer
 Nestor applies database migrations and syncs the allowlist each time it starts. Neither
 `skill-runner` nor `pdf-extractor` is started by Compose directly: [`sandboxd`](../cmd/sandboxd/main.go),
 the only service given the Docker socket, starts one throwaway container per run with no network
-(used by `nestor` for skill scripts and by `mail-indexer` for isolated `pdftotext` PDF extraction).
+(used by `nestor` for skill scripts and on-demand `mail_read_attachment` PDF fallback, and by
+`mail-indexer` for isolated `pdftotext` PDF extraction).
 
 ## Using Nestor
 
@@ -37,7 +38,9 @@ email your configured `nestor@` assistant address, or open the first-party Web U
 click **New conversation** to start an interactive `app` conversation to chat, manage tasks, set
 reminders, configure or trigger proactive briefings (`briefing_list`, `briefing_configure`,
 `briefing_run`, plus scheduled Morning Plan and Afternoon Email Digest runs), search the web, save
-people notes, read/draft/search email, inspect Google Workspace/Maps, or run skills such as
+people notes, read/draft/search email (including paginated `mail_read_attachment` reads and
+cross-account attachment forwarding via `mail_create_draft`/`mail_send` with `bound_json`
+verification and classified failure notices), inspect Google Workspace/Maps, or run skills such as
 `weekly-review`. Telegram and email threads appear read-only in the Web UI, and any conversation on
 `app`, `telegram`, or `email` can be manually renamed inline.
 Critical actions (`task_delete`, `reminder_cancel`, `person_delete`, `mail_send`, Workspace write
@@ -153,7 +156,9 @@ Logs are JSON lines. All lines for one message or HTTP request share a `request_
 logs record `method`, static `route` pattern, `status`, and `latency_ms`; background `'app'`
 workers emit `origin_request_id`, `turn_id`, `conversation_id`, and `purpose` (`chat` or `title`);
 auth events record `event` (`login_ok`, `login_failed`,
-`login_rate_limited`, `login_shed`, `logout`, `session_rejected`) and bounded `reason` codes. To
+`login_rate_limited`, `login_shed`, `logout`, `session_rejected`) and bounded `reason` codes;
+`sandboxd` `/extract-pdf` logs record content-free `request_id`, `caller`, `queue_wait_ms`, and
+`oom_killed` status (`exit_code == 137`) without attachment bytes or text. To
 follow one message or HTTP request:
 
 ```sh
@@ -204,7 +209,9 @@ with `nestor` (outbound HTTPS to upstream APIs, read-only rootfs, user `65532:65
 `go test ./deploy/` ([`deploy/compose_test.go`](../deploy/compose_test.go)) verifies `mcp`, `mcp-egress`,
 `tailscale` / `caddy` / `web` internal network isolation (`TestMCPServersIsolated`,
 `TestMCPEgressServersIsolated`, `TestTailscaleSidecarAndCaddyIsolated`,
-`TestNestorHTTPConfigScopedAndZeroPublishedPorts`, `TestTitleModelScopedToNestor`, `TestComposeConfigValid`), as well as `sandboxd`,
+`TestNestorHTTPConfigScopedAndZeroPublishedPorts`, `TestTitleModelScopedToNestor`,
+`TestComposeConfigValid`, `TestComposeConfigValidAndMemoryLimits`, and
+`TestSystemPromptWithin4096Bytes`), as well as `sandboxd`,
 `mail-indexer`, secret scoping, LiteLLM `web-search`, system prompt, and briefings isolation. If the
 Web UI is unreachable over Tailscale or TLS handshakes fail, inspect
 `docker compose -f deploy/docker-compose.yml logs tailscale` and
