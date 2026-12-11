@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -380,8 +381,22 @@ func TestMailIndexerRoleLeastPrivilege(t *testing.T) {
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("ListPendingAttachments = (%+v, %v)", pending, err)
 	}
-	if err := idx.UpdateAttachmentExtraction(ctxA, a, pending[0].ID, store.AttachmentStatusOK, "Extracted PDF text", "english"); err != nil {
+	if err := idx.UpdateAttachmentExtraction(ctxA, a, pending[0].ID, store.AttachmentExtractionUpdate{
+		Status:        store.AttachmentStatusOK,
+		Text:          "Extracted PDF text",
+		DetectedLang:  "english",
+		ContentSHA256: "abc123",
+		TextTruncated: true,
+	}); err != nil {
 		t.Fatalf("UpdateAttachmentExtraction: %v", err)
+	}
+	var gotSHA string
+	var gotTrunc bool
+	if err := pool.QueryRow(ctx, `SELECT content_sha256, text_truncated FROM email_attachments WHERE id = $1`, pending[0].ID).Scan(&gotSHA, &gotTrunc); err != nil {
+		t.Fatalf("query updated attachment columns: %v", err)
+	}
+	if gotSHA != "abc123" || !gotTrunc {
+		t.Errorf("updated attachment = (%q, %v), want (abc123, true)", gotSHA, gotTrunc)
 	}
 
 	// Denied: direct access to sensitive base tables must fail with SQLSTATE 42501 (insufficient_privilege).
@@ -403,11 +418,177 @@ func TestMailIndexerRoleLeastPrivilege(t *testing.T) {
 		`DELETE FROM http_sessions`,
 		`INSERT INTO conversations (user_id, channel, title, title_source) VALUES (1, 'app', 'evil', 'manual')`,
 		`UPDATE conversations SET title = 'hacked'`,
+		`SELECT bound_json FROM pending_actions LIMIT 1`,
 	} {
 		_, err := rolePool.Exec(ctx, stmt)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
 			t.Errorf("%q as indexer role got err=%v, want SQLSTATE 42501", stmt, err)
 		}
+	}
+}
+
+func TestGetIndexedAttachmentUserIsolationAndTruncation(t *testing.T) {
+	st, pool, a, b, ctxA, ctxB := twoScoped(t)
+	idx := NewMailIndexStore(pool)
+
+	for _, tc := range []struct {
+		ctx  context.Context
+		user identity.UserID
+		addr string
+	}{
+		{ctxA, a, "alice@example.com"},
+		{ctxB, b, "bob@example.com"},
+	} {
+		if _, err := st.UpsertMailAccount(tc.ctx, tc.user, store.MailAccount{
+			Account:      "primary",
+			Role:         store.MailRolePersonal,
+			Address:      tc.addr,
+			IMAPHost:     "imap.migadu.com",
+			IMAPPort:     993,
+			IMAPUsername: tc.addr,
+		}); err != nil {
+			t.Fatalf("UpsertMailAccount: %v", err)
+		}
+	}
+
+	// Build >256 KiB UTF-8 text ending in multi-byte runes near the boundary.
+	longText := strings.Repeat("é", (256*1024)/2+200)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	if err := idx.UpsertIndexedBatch(ctxA, a, store.EmailSyncState{
+		Account: "primary", Folder: "INBOX", UIDValidity: 500, LastUID: 10,
+	}, []store.IndexedEmailInput{{
+		Account:      "primary",
+		Folder:       "INBOX",
+		UIDValidity:  500,
+		UID:          10,
+		MessageID:    "<alice-10@example.com>",
+		Subject:      "Alice invoice",
+		SentAt:       now,
+		BodyText:     "See attached.",
+		DetectedLang: "french",
+		Attachments: []store.IndexedAttachmentInput{
+			{
+				PartID:           "1.2",
+				Filename:         "alice.txt",
+				MIMEType:         "text/plain",
+				SizeBytes:        int64(len(longText)),
+				ContentSHA256:    "sha256-alice-12",
+				ExtractionStatus: store.AttachmentStatusOK,
+				ExtractedText:    longText,
+				DetectedLang:     "french",
+			},
+			{
+				PartID:           "1.3",
+				Filename:         "pending.pdf",
+				MIMEType:         "application/pdf",
+				SizeBytes:        2048,
+				ContentSHA256:    "sha256-alice-13",
+				ExtractionStatus: store.AttachmentStatusPending,
+			},
+		},
+	}}); err != nil {
+		t.Fatalf("UpsertIndexedBatch A: %v", err)
+	}
+
+	if err := idx.UpsertIndexedBatch(ctxB, b, store.EmailSyncState{
+		Account: "primary", Folder: "INBOX", UIDValidity: 500, LastUID: 10,
+	}, []store.IndexedEmailInput{{
+		Account:      "primary",
+		Folder:       "INBOX",
+		UIDValidity:  500,
+		UID:          10,
+		MessageID:    "<bob-10@example.com>",
+		Subject:      "Bob secret",
+		SentAt:       now,
+		BodyText:     "Secret body.",
+		DetectedLang: "english",
+		Attachments: []store.IndexedAttachmentInput{{
+			PartID:           "1.2",
+			Filename:         "bob.txt",
+			MIMEType:         "text/plain",
+			SizeBytes:        50,
+			ContentSHA256:    "sha256-bob-12",
+			ExtractionStatus: store.AttachmentStatusOK,
+			ExtractedText:    "BOB CONFIDENTIAL",
+			DetectedLang:     "english",
+		}},
+	}}); err != nil {
+		t.Fatalf("UpsertIndexedBatch B: %v", err)
+	}
+
+	// Exact uidvalidity lookup for User A.
+	rec, err := st.GetIndexedAttachment(ctxA, a, "primary", "INBOX", 500, 10, "1.2")
+	if err != nil {
+		t.Fatalf("GetIndexedAttachment A exact: %v", err)
+	}
+	if rec.UIDValidity != 500 || rec.MessageID != "<alice-10@example.com>" || rec.ContentSHA256 != "sha256-alice-12" {
+		t.Errorf("rec metadata = %+v", rec)
+	}
+	if !rec.TextTruncated || len(rec.ExtractedText) > maxIndexedTextBytes || !utf8.ValidString(rec.ExtractedText) {
+		t.Errorf("rec truncation/UTF-8 invalid: truncated=%v len=%d valid=%v",
+			rec.TextTruncated, len(rec.ExtractedText), utf8.ValidString(rec.ExtractedText))
+	}
+	if strings.Contains(rec.ExtractedText, "BOB") {
+		t.Fatal("user A saw user B attachment text")
+	}
+
+	// uidvalidity == 0 resolves latest matching row for user A only.
+	recZero, err := st.GetIndexedAttachment(ctxA, a, "primary", "INBOX", 0, 10, "1.2")
+	if err != nil || recZero.UIDValidity != 500 || recZero.Filename != "alice.txt" {
+		t.Errorf("GetIndexedAttachment A uidvalidity=0 = (%+v, %v)", recZero, err)
+	}
+
+	// User B sees only B's row; missing part or wrong uidvalidity returns ErrIndexedEmailNotFound.
+	recB, err := st.GetIndexedAttachment(ctxB, b, "primary", "INBOX", 500, 10, "1.2")
+	if err != nil || recB.ExtractedText != "BOB CONFIDENTIAL" {
+		t.Errorf("GetIndexedAttachment B = (%+v, %v)", recB, err)
+	}
+	if _, err := st.GetIndexedAttachment(ctxB, b, "primary", "INBOX", 500, 10, "1.3"); !errors.Is(err, store.ErrIndexedEmailNotFound) {
+		t.Errorf("user B reading A's part 1.3 err = %v, want ErrIndexedEmailNotFound", err)
+	}
+	if _, err := st.GetIndexedAttachment(ctxA, a, "primary", "INBOX", 999, 10, "1.2"); !errors.Is(err, store.ErrIndexedEmailNotFound) {
+		t.Errorf("mismatched uidvalidity err = %v, want ErrIndexedEmailNotFound", err)
+	}
+
+	// UpdateAttachmentExtraction preserves existing SHA if empty, updates text_truncated when updated.
+	pending, err := idx.ListPendingAttachments(ctxA, a, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("ListPendingAttachments A = (%+v, %v)", pending, err)
+	}
+	if err := idx.UpdateAttachmentExtraction(ctxA, a, pending[0].ID, store.AttachmentExtractionUpdate{
+		Status:        store.AttachmentStatusOK,
+		Text:          "PDF content",
+		DetectedLang:  "english",
+		ContentSHA256: "",
+		TextTruncated: true,
+	}); err != nil {
+		t.Fatalf("UpdateAttachmentExtraction: %v", err)
+	}
+	rec13, err := st.GetIndexedAttachment(ctxA, a, "primary", "INBOX", 500, 10, "1.3")
+	if err != nil || rec13.ContentSHA256 != "sha256-alice-13" || !rec13.TextTruncated || rec13.ExtractedText != "PDF content" {
+		t.Errorf("rec13 after update = (%+v, %v)", rec13, err)
+	}
+
+	// GetIndexedMessageAttachmentMeta returns UIDValidity, RFCMessageID, Subject, and attachment metadata without text blobs.
+	metaA, err := st.GetIndexedMessageAttachmentMeta(ctxA, a, "primary", "INBOX", 0, 10)
+	if err != nil {
+		t.Fatalf("GetIndexedMessageAttachmentMeta A: %v", err)
+	}
+	if metaA.UIDValidity != 500 || metaA.RFCMessageID != "<alice-10@example.com>" || metaA.Subject != "Alice invoice" || len(metaA.Attachments) != 2 {
+		t.Errorf("metaA = %+v", metaA)
+	}
+	if metaA.Attachments[0].PartID != "1.2" || metaA.Attachments[0].ContentSHA256 != "sha256-alice-12" || !metaA.Attachments[0].TextTruncated {
+		t.Errorf("metaA.Attachments[0] = %+v", metaA.Attachments[0])
+	}
+	if _, err := st.GetIndexedMessageAttachmentMeta(ctxB, b, "primary", "INBOX", 500, 999); !errors.Is(err, store.ErrIndexedEmailNotFound) {
+		t.Errorf("missing UID meta err = %v, want ErrIndexedEmailNotFound", err)
+	}
+
+	// SearchIndexedMail populates UIDValidity.
+	hitsA, err := st.SearchIndexedMail(ctxA, a, store.MailSearchFilter{Account: "primary"})
+	if err != nil || len(hitsA) != 1 || hitsA[0].UIDValidity != 500 {
+		t.Errorf("SearchIndexedMail UIDValidity = (%+v, %v), want UIDValidity=500", hitsA, err)
 	}
 }

@@ -40,7 +40,7 @@ type Store interface {
 	UpdateFolderModSeq(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, highestModSeq uint64) error
 	PruneDeletedUIDs(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, liveUIDs []uint32) error
 	ListPendingAttachments(ctx context.Context, user identity.UserID, limit int) ([]store.PendingAttachment, error)
-	UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, status, text, lang string) error
+	UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, upd store.AttachmentExtractionUpdate) error
 }
 
 type flagRefreshKey struct {
@@ -476,7 +476,10 @@ func (w *Worker) retryPendingAttachments(ctx context.Context, user identity.User
 		}
 		raw, tooLarge, err := w.Provider.FetchAttachmentPart(ctx, cfg, p.Folder, p.UID, p.PartID, extract.MaxAttachmentBytes)
 		if errors.Is(err, mail.ErrMessageNotFound) {
-			_ = w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, store.AttachmentStatusFailed, "", LangSimple)
+			_ = w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, store.AttachmentExtractionUpdate{
+				Status:       store.AttachmentStatusFailed,
+				DetectedLang: LangSimple,
+			})
 			continue
 		}
 		if err != nil {
@@ -484,7 +487,10 @@ func (w *Worker) retryPendingAttachments(ctx context.Context, user identity.User
 			continue
 		}
 		if tooLarge {
-			if err := w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, store.AttachmentStatusTooLarge, "", LangSimple); err != nil {
+			if err := w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, store.AttachmentExtractionUpdate{
+				Status:       store.AttachmentStatusTooLarge,
+				DetectedLang: LangSimple,
+			}); err != nil {
 				return err
 			}
 			continue
@@ -493,7 +499,11 @@ func (w *Worker) retryPendingAttachments(ctx context.Context, user identity.User
 		if out.Status == store.AttachmentStatusPending {
 			continue
 		}
-		if err := w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, out.Status, out.Text, DetectLanguage(p.Filename+"\n"+out.Text)); err != nil {
+		if err := w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, store.AttachmentExtractionUpdate{
+			Status:       out.Status,
+			Text:         out.Text,
+			DetectedLang: DetectLanguage(p.Filename + "\n" + out.Text),
+		}); err != nil {
 			return err
 		}
 	}

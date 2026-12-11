@@ -325,32 +325,37 @@ func upsertIndexedMessageTx(ctx context.Context, tx pgx.Tx, user identity.UserID
 func upsertIndexedAttachmentTx(ctx context.Context, tx pgx.Tx, user identity.UserID, msgID int64, att store.IndexedAttachmentInput) error {
 	lang := normalizeSearchLang(att.DetectedLang)
 	storedText := truncateUTF8Bytes(att.ExtractedText, maxIndexedTextBytes)
+	textTruncated := att.TextTruncated || len(att.ExtractedText) > maxIndexedTextBytes
 	err := withSavepointRetry54000(ctx, tx, storedText, func(tsvText string) error {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO email_attachments (
 				user_id, message_id, part_id, filename, mime_type, size_bytes,
-				extraction_status, extracted_text, detected_lang, search_tsv, updated_at
+				content_sha256, extraction_status, extracted_text, text_truncated,
+				detected_lang, search_tsv, updated_at
 			)
 			VALUES (
 				$1, $2, $3, $4, $5, $6,
-				$7, $8, $9,
-				setweight(to_tsvector($9::text::regconfig, unaccent($4)), 'B')
+				$7, $8, $9, $10,
+				$11,
+				setweight(to_tsvector($11::text::regconfig, unaccent($4)), 'B')
 				|| setweight(to_tsvector('simple'::regconfig, unaccent($4)), 'B')
-				|| setweight(to_tsvector($9::text::regconfig, unaccent($10)), 'D')
-				|| setweight(to_tsvector('simple'::regconfig, unaccent($10)), 'D'),
+				|| setweight(to_tsvector($11::text::regconfig, unaccent($12)), 'D')
+				|| setweight(to_tsvector('simple'::regconfig, unaccent($12)), 'D'),
 				now()
 			)
 			ON CONFLICT (user_id, message_id, part_id) DO UPDATE SET
 				filename          = EXCLUDED.filename,
 				mime_type         = EXCLUDED.mime_type,
 				size_bytes        = EXCLUDED.size_bytes,
+				content_sha256    = CASE WHEN EXCLUDED.content_sha256 = '' THEN email_attachments.content_sha256 ELSE EXCLUDED.content_sha256 END,
 				extraction_status = EXCLUDED.extraction_status,
 				extracted_text    = EXCLUDED.extracted_text,
+				text_truncated    = EXCLUDED.text_truncated,
 				detected_lang     = EXCLUDED.detected_lang,
 				search_tsv        = EXCLUDED.search_tsv,
 				updated_at        = now()`,
 			user, msgID, att.PartID, att.Filename, att.MIMEType, att.SizeBytes,
-			att.ExtractionStatus, storedText, lang, tsvText,
+			att.ContentSHA256, att.ExtractionStatus, storedText, textTruncated, lang, tsvText,
 		)
 		return err
 	})
@@ -469,13 +474,14 @@ func (s *MailIndexStore) ListPendingAttachments(ctx context.Context, user identi
 	return out, nil
 }
 
-// UpdateAttachmentExtraction updates an attachment's extraction status, text, language, and search_tsv.
-func (s *MailIndexStore) UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, status, text, lang string) error {
+// UpdateAttachmentExtraction updates an attachment's extraction status, text, digest, truncation flag, language, and search_tsv.
+func (s *MailIndexStore) UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, upd store.AttachmentExtractionUpdate) error {
 	if err := store.RequireUser(ctx, user); err != nil {
 		return err
 	}
-	normLang := normalizeSearchLang(lang)
-	storedText := truncateUTF8Bytes(text, maxIndexedTextBytes)
+	normLang := normalizeSearchLang(upd.DetectedLang)
+	storedText := truncateUTF8Bytes(upd.Text, maxIndexedTextBytes)
+	textTruncated := upd.TextTruncated || len(upd.Text) > maxIndexedTextBytes
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		return withSavepointRetry54000(ctx, tx, storedText, func(tsvText string) error {
 			_, err := tx.Exec(ctx, `
@@ -483,13 +489,15 @@ func (s *MailIndexStore) UpdateAttachmentExtraction(ctx context.Context, user id
 				SET extraction_status = $3,
 				    extracted_text    = $4,
 				    detected_lang     = $5,
+				    content_sha256    = CASE WHEN $7 = '' THEN content_sha256 ELSE $7 END,
+				    text_truncated    = $8,
 				    search_tsv        = setweight(to_tsvector($5::text::regconfig, unaccent(filename)), 'B')
 				                      || setweight(to_tsvector('simple'::regconfig, unaccent(filename)), 'B')
 				                      || setweight(to_tsvector($5::text::regconfig, unaccent($6)), 'D')
 				                      || setweight(to_tsvector('simple'::regconfig, unaccent($6)), 'D'),
 				    updated_at        = now()
 				WHERE user_id = $1 AND id = $2`,
-				user, attachmentID, status, storedText, normLang, tsvText,
+				user, attachmentID, upd.Status, storedText, normLang, tsvText, upd.ContentSHA256, textTruncated,
 			)
 			return err
 		})

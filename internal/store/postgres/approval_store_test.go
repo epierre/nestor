@@ -409,3 +409,83 @@ func TestProposedActionsScopedAndUnexpired(t *testing.T) {
 		t.Errorf("B's proposed actions = %+v, want [live-b]", gotB)
 	}
 }
+
+func TestPendingActionBoundJSONRoundTrip(t *testing.T) {
+	st, pool, a, b, ctxA, ctxB := twoScoped(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	nullAction := store.PendingAction{
+		ID:        "pa-null-bound",
+		ToolName:  "mail_send",
+		ArgsJSON:  json.RawMessage(`{"to":["x@example.com"]}`),
+		BoundJSON: nil,
+		ArgsHash:  "hash-null",
+		Preview:   "Send email",
+		State:     store.PendingProposed,
+		CreatedAt: now,
+		ExpiresAt: now.Add(time.Hour),
+	}
+	if err := st.ProposeAction(ctxA, a, nullAction); err != nil {
+		t.Fatalf("ProposeAction null bound: %v", err)
+	}
+
+	var isNull bool
+	if err := pool.QueryRow(context.Background(), `SELECT bound_json IS NULL FROM pending_actions WHERE id = $1`, nullAction.ID).Scan(&isNull); err != nil {
+		t.Fatalf("query bound_json IS NULL: %v", err)
+	}
+	if !isNull {
+		t.Error("expected bound_json IS NULL in database when BoundJSON is nil")
+	}
+
+	gotNull, err := st.GetPendingAction(ctxA, a, nullAction.ID)
+	if err != nil {
+		t.Fatalf("GetPendingAction null bound: %v", err)
+	}
+	if gotNull.BoundJSON != nil {
+		t.Errorf("gotNull.BoundJSON = %q, want nil", gotNull.BoundJSON)
+	}
+
+	rawBound := json.RawMessage("{\n  \"b\": 2,  \"a\": 1\n}")
+	boundAction := store.PendingAction{
+		ID:        "pa-with-bound",
+		ToolName:  "mail_send",
+		ArgsJSON:  json.RawMessage(`{"to":["x@example.com"],"attachments":[{"uid":1,"part_id":"1.2"}]}`),
+		BoundJSON: rawBound,
+		ArgsHash:  "hash-bound",
+		Preview:   "Send email with attachment",
+		State:     store.PendingProposed,
+		CreatedAt: now.Add(time.Second),
+		ExpiresAt: now.Add(time.Hour),
+	}
+	if err := st.ProposeAction(ctxA, a, boundAction); err != nil {
+		t.Fatalf("ProposeAction with bound: %v", err)
+	}
+
+	gotBound, err := st.GetPendingAction(ctxA, a, boundAction.ID)
+	if err != nil {
+		t.Fatalf("GetPendingAction with bound: %v", err)
+	}
+	if string(gotBound.BoundJSON) != string(rawBound) {
+		t.Errorf("GetPendingAction BoundJSON = %q, want exact verbatim %q", gotBound.BoundJSON, rawBound)
+	}
+
+	proposed, err := st.ProposedActions(ctxA, a, now)
+	if err != nil {
+		t.Fatalf("ProposedActions: %v", err)
+	}
+	if len(proposed) != 2 || string(proposed[1].BoundJSON) != string(rawBound) {
+		t.Errorf("ProposedActions BoundJSON = %+v, want %q on second item", proposed, rawBound)
+	}
+
+	unsent, err := st.UnsentCards(ctxA, a, now)
+	if err != nil {
+		t.Fatalf("UnsentCards: %v", err)
+	}
+	if len(unsent) != 2 || string(unsent[1].BoundJSON) != string(rawBound) {
+		t.Errorf("UnsentCards BoundJSON = %+v, want %q on second item", unsent, rawBound)
+	}
+
+	if _, err := st.GetPendingAction(ctxB, b, boundAction.ID); !errors.Is(err, store.ErrActionNotFound) {
+		t.Errorf("user B GetPendingAction err = %v, want ErrActionNotFound", err)
+	}
+}

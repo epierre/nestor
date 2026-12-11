@@ -201,7 +201,7 @@ func (s *Store) GetIndexedEmailWithAttachments(ctx context.Context, user identit
 	out.UID = uint32(uid)
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT part_id, filename, mime_type, size_bytes, extraction_status, extracted_text
+		SELECT part_id, filename, mime_type, size_bytes, content_sha256, extraction_status, extracted_text, text_truncated
 		FROM email_attachments
 		WHERE user_id = $1 AND message_id = $2
 		ORDER BY id ASC`,
@@ -213,7 +213,7 @@ func (s *Store) GetIndexedEmailWithAttachments(ctx context.Context, user identit
 	defer rows.Close()
 	for rows.Next() {
 		var a store.MailAttachmentDetail
-		if err := rows.Scan(&a.PartID, &a.Filename, &a.MIMEType, &a.SizeBytes, &a.ExtractionStatus, &a.ExtractedText); err != nil {
+		if err := rows.Scan(&a.PartID, &a.Filename, &a.MIMEType, &a.SizeBytes, &a.ContentSHA256, &a.ExtractionStatus, &a.ExtractedText, &a.TextTruncated); err != nil {
 			return store.IndexedEmailDetail{}, fmt.Errorf("scan indexed email attachment: %w", err)
 		}
 		out.Attachments = append(out.Attachments, a)

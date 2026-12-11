@@ -445,8 +445,25 @@ func (s *FakeStore) ProposeAction(ctx context.Context, user identity.UserID, act
 	}
 	s.touchUser(user)
 	action.UserID = user
+	action.ArgsJSON = slices.Clone(action.ArgsJSON)
+	if len(action.BoundJSON) > 0 {
+		action.BoundJSON = slices.Clone(action.BoundJSON)
+	} else {
+		action.BoundJSON = nil
+	}
 	s.actions = append(s.actions, action)
 	return nil
+}
+
+func clonePendingAction(a store.PendingAction) store.PendingAction {
+	a.ArgsJSON = slices.Clone(a.ArgsJSON)
+	if len(a.BoundJSON) > 0 {
+		a.BoundJSON = slices.Clone(a.BoundJSON)
+	} else {
+		a.BoundJSON = nil
+	}
+	a.ResultJSON = slices.Clone(a.ResultJSON)
+	return a
 }
 
 // LinkActionToolCall implements store.Store.
@@ -493,7 +510,7 @@ func (s *FakeStore) PendingActions(user identity.UserID) []store.PendingAction {
 	var found []store.PendingAction
 	for _, a := range s.actions {
 		if a.UserID == user {
-			found = append(found, a)
+			found = append(found, clonePendingAction(a))
 		}
 	}
 	return found
@@ -510,7 +527,7 @@ func (s *FakeStore) GetPendingAction(ctx context.Context, user identity.UserID, 
 	if i < 0 {
 		return store.PendingAction{}, store.ErrActionNotFound
 	}
-	return s.actions[i], nil
+	return clonePendingAction(s.actions[i]), nil
 }
 
 // UpdatePendingAction implements store.Store.
@@ -553,6 +570,17 @@ func (s *FakeStore) TamperPendingAction(id string, args json.RawMessage) {
 	}
 }
 
+// TamperPendingActionBound replaces a stored action's bound_json without touching its hash.
+func (s *FakeStore) TamperPendingActionBound(id string, bound json.RawMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.actions {
+		if s.actions[i].ID == id {
+			s.actions[i].BoundJSON = slices.Clone(bound)
+		}
+	}
+}
+
 // SupersedePending implements store.Store.
 func (s *FakeStore) SupersedePending(ctx context.Context, user identity.UserID, tool, byID string, keepIDs ...string) (int64, error) {
 	if err := store.RequireUser(ctx, user); err != nil {
@@ -587,7 +615,7 @@ func (s *FakeStore) ProposedActions(ctx context.Context, user identity.UserID, n
 	var found []store.PendingAction
 	for _, a := range s.actions {
 		if a.UserID == user && a.State == store.PendingProposed && a.ExpiresAt.After(now) {
-			found = append(found, a)
+			found = append(found, clonePendingAction(a))
 		}
 	}
 	slices.SortStableFunc(found, func(a, b store.PendingAction) int {
@@ -647,7 +675,7 @@ func (s *FakeStore) UnnotifiedOutcomes(ctx context.Context, user identity.UserID
 	var found []store.PendingAction
 	for _, a := range s.actions {
 		if a.UserID == user && a.State == store.PendingFailed && a.Error == store.OutcomeUnknownError && a.OutcomeNoticeSentAt == nil {
-			found = append(found, a)
+			found = append(found, clonePendingAction(a))
 		}
 	}
 	return found, nil
@@ -663,7 +691,7 @@ func (s *FakeStore) UnsentCards(ctx context.Context, user identity.UserID, now t
 	var found []store.PendingAction
 	for _, a := range s.actions {
 		if a.UserID == user && a.State == store.PendingProposed && a.CardSentAt == nil && a.ExpiresAt.After(now) {
-			found = append(found, a)
+			found = append(found, clonePendingAction(a))
 		}
 	}
 	return found, nil

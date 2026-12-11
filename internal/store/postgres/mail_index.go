@@ -2,10 +2,13 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/store"
@@ -222,7 +225,7 @@ func (s *Store) SearchIndexedMail(ctx context.Context, user identity.UserID, fil
 
 	limitArg := addArg(limit)
 	querySQL := fmt.Sprintf(`
-		SELECT m.id, m.account, m.folder, m.uid, m.message_id, m.from_addr, m.to_addrs, m.cc_addrs,
+		SELECT m.id, m.account, m.folder, m.uidvalidity, m.uid, m.message_id, m.from_addr, m.to_addrs, m.cc_addrs,
 		       m.subject, m.sent_at, m.flags, %s AS body_snippet, %s AS rank
 		FROM email_messages m
 		WHERE %s
@@ -245,11 +248,12 @@ func (s *Store) SearchIndexedMail(ctx context.Context, user identity.UserID, fil
 	var msgIDs []int64
 	for rows.Next() {
 		var r rowHit
-		var uid int64
+		var uidvalidity, uid int64
 		if err := rows.Scan(
 			&r.msgID,
 			&r.hit.Account,
 			&r.hit.Folder,
+			&uidvalidity,
 			&uid,
 			&r.hit.MessageID,
 			&r.hit.From,
@@ -263,6 +267,7 @@ func (s *Store) SearchIndexedMail(ctx context.Context, user identity.UserID, fil
 		); err != nil {
 			return nil, fmt.Errorf("scan mail search hit: %w", err)
 		}
+		r.hit.UIDValidity = uint32(uidvalidity)
 		r.hit.UID = uint32(uid)
 		results = append(results, r)
 		msgIDs = append(msgIDs, r.msgID)
@@ -362,4 +367,122 @@ func (s *Store) SearchIndexedMail(ctx context.Context, user identity.UserID, fil
 		hits = append(hits, r.hit)
 	}
 	return hits, nil
+}
+
+// GetIndexedAttachment implements store.Store.
+func (s *Store) GetIndexedAttachment(ctx context.Context, user identity.UserID, account, folder string, uidvalidity, uid uint32, partID string) (store.IndexedAttachmentRecord, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.IndexedAttachmentRecord{}, err
+	}
+	var (
+		row pgx.Row
+		rec store.IndexedAttachmentRecord
+		uv  int64
+		u   int64
+	)
+	if uidvalidity != 0 {
+		row = s.pool.QueryRow(ctx, `
+			SELECT m.account, m.folder, m.uidvalidity, m.uid, m.message_id,
+			       a.part_id, a.filename, a.mime_type, a.size_bytes, a.content_sha256,
+			       a.extraction_status, a.extracted_text, a.text_truncated
+			FROM email_attachments a
+			JOIN email_messages m ON m.id = a.message_id AND m.user_id = a.user_id
+			WHERE m.user_id = $1 AND a.user_id = $1
+			  AND m.account = $2 AND m.folder = $3 AND m.uid = $4 AND a.part_id = $5
+			  AND m.uidvalidity = $6`,
+			user, account, folder, int64(uid), partID, int64(uidvalidity),
+		)
+	} else {
+		row = s.pool.QueryRow(ctx, `
+			SELECT m.account, m.folder, m.uidvalidity, m.uid, m.message_id,
+			       a.part_id, a.filename, a.mime_type, a.size_bytes, a.content_sha256,
+			       a.extraction_status, a.extracted_text, a.text_truncated
+			FROM email_attachments a
+			JOIN email_messages m ON m.id = a.message_id AND m.user_id = a.user_id
+			WHERE m.user_id = $1 AND a.user_id = $1
+			  AND m.account = $2 AND m.folder = $3 AND m.uid = $4 AND a.part_id = $5
+			ORDER BY m.indexed_at DESC, m.id DESC
+			LIMIT 1`,
+			user, account, folder, int64(uid), partID,
+		)
+	}
+	err := row.Scan(
+		&rec.Account, &rec.Folder, &uv, &u, &rec.MessageID,
+		&rec.PartID, &rec.Filename, &rec.MIMEType, &rec.SizeBytes, &rec.ContentSHA256,
+		&rec.ExtractionStatus, &rec.ExtractedText, &rec.TextTruncated,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.IndexedAttachmentRecord{}, store.ErrIndexedEmailNotFound
+	}
+	if err != nil {
+		return store.IndexedAttachmentRecord{}, fmt.Errorf("get indexed attachment: %w", err)
+	}
+	rec.UIDValidity = uint32(uv)
+	rec.UID = uint32(u)
+	return rec, nil
+}
+
+// GetIndexedMessageAttachmentMeta implements store.Store.
+func (s *Store) GetIndexedMessageAttachmentMeta(ctx context.Context, user identity.UserID, account, folder string, uidvalidity, uid uint32) (store.IndexedMessageMeta, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.IndexedMessageMeta{}, err
+	}
+	var (
+		row   pgx.Row
+		msgID int64
+		meta  store.IndexedMessageMeta
+		uv, u int64
+	)
+	if uidvalidity != 0 {
+		row = s.pool.QueryRow(ctx, `
+			SELECT id, account, folder, uidvalidity, uid, message_id, subject
+			FROM email_messages
+			WHERE user_id = $1 AND account = $2 AND folder = $3 AND uid = $4 AND uidvalidity = $5`,
+			user, account, folder, int64(uid), int64(uidvalidity),
+		)
+	} else {
+		row = s.pool.QueryRow(ctx, `
+			SELECT id, account, folder, uidvalidity, uid, message_id, subject
+			FROM email_messages
+			WHERE user_id = $1 AND account = $2 AND folder = $3 AND uid = $4
+			ORDER BY indexed_at DESC, id DESC
+			LIMIT 1`,
+			user, account, folder, int64(uid),
+		)
+	}
+	err := row.Scan(&msgID, &meta.Account, &meta.Folder, &uv, &u, &meta.RFCMessageID, &meta.Subject)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.IndexedMessageMeta{}, store.ErrIndexedEmailNotFound
+	}
+	if err != nil {
+		return store.IndexedMessageMeta{}, fmt.Errorf("get indexed message meta: %w", err)
+	}
+	meta.UIDValidity = uint32(uv)
+	meta.UID = uint32(u)
+
+	attRows, err := s.pool.Query(ctx, `
+		SELECT part_id, filename, mime_type, size_bytes, content_sha256, extraction_status, text_truncated
+		FROM email_attachments
+		WHERE user_id = $1 AND message_id = $2
+		ORDER BY id ASC`,
+		user, msgID,
+	)
+	if err != nil {
+		return store.IndexedMessageMeta{}, fmt.Errorf("list indexed message attachment meta: %w", err)
+	}
+	defer attRows.Close()
+	for attRows.Next() {
+		var a store.IndexedAttachmentMeta
+		if err := attRows.Scan(
+			&a.PartID, &a.Filename, &a.MIMEType, &a.SizeBytes,
+			&a.ContentSHA256, &a.ExtractionStatus, &a.TextTruncated,
+		); err != nil {
+			return store.IndexedMessageMeta{}, fmt.Errorf("scan indexed message attachment meta: %w", err)
+		}
+		meta.Attachments = append(meta.Attachments, a)
+	}
+	if err := attRows.Err(); err != nil {
+		return store.IndexedMessageMeta{}, fmt.Errorf("iterate indexed message attachment meta: %w", err)
+	}
+	return meta, nil
 }
