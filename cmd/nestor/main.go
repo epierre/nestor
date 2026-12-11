@@ -30,6 +30,7 @@ import (
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/mail"
 	"github.com/epierre/nestor/internal/maildelegation"
+	"github.com/epierre/nestor/internal/mailindex/extract"
 	"github.com/epierre/nestor/internal/mailintake"
 	"github.com/epierre/nestor/internal/mcp"
 	"github.com/epierre/nestor/internal/model"
@@ -123,7 +124,27 @@ func run() error {
 			briefingSched.Wake()
 		}
 	}
-	registry := toolRegistry(cfg.EnableDemoTools, bot, st, client, cfg.WebSearchModel, loc, sealer, mailProvider, briefingWake, briefingsEnabled)
+	var (
+		sandboxClient *skills.SandboxClient
+		pdfClient     *extract.PDFClient
+	)
+	if cfg.SandboxdURL != "" {
+		sandboxClient = skills.NewSandboxClient(cfg.SandboxdURL)
+		pdfClient = extract.NewPDFClient(cfg.SandboxdURL).WithCaller("nestor")
+	}
+	attExtractor := mail.AttachmentExtractorFunc(func(extractCtx context.Context, mimeType, filename string, raw []byte) mail.ExtractedAttachment {
+		var pdfExt extract.PDFExtractor
+		if pdfClient != nil {
+			pdfExt = pdfClient
+		}
+		out := extract.Extract(extractCtx, mimeType, filename, raw, pdfExt)
+		return mail.ExtractedAttachment{
+			Status:    out.Status,
+			Text:      out.Text,
+			Truncated: out.Truncated,
+		}
+	})
+	registry := toolRegistry(cfg.EnableDemoTools, bot, st, client, cfg.WebSearchModel, loc, sealer, mailProvider, briefingWake, briefingsEnabled, mail.WithAttachmentExtractor(attExtractor))
 	active, err := st.ListActiveUsers(ctx)
 	if err != nil {
 		return fmt.Errorf("list users: %w", err)
@@ -137,10 +158,6 @@ func run() error {
 	// Registered even without skills, so a call to load_skill gets "unknown skill".
 	if err := skills.RegisterTools(registry, catalog); err != nil {
 		return fmt.Errorf("register skill tools: %w", err)
-	}
-	var sandboxClient *skills.SandboxClient
-	if cfg.SandboxdURL != "" {
-		sandboxClient = skills.NewSandboxClient(cfg.SandboxdURL)
 	}
 	if err := skills.RegisterScriptTool(registry, catalog, sandboxClient); err != nil {
 		return fmt.Errorf("register skill tools: %w", err)
@@ -411,7 +428,7 @@ const reminderTick = 30 * time.Second
 
 // toolRegistry returns the tools the agent may call: the built-in task, reminder, web_search,
 // people, user-scoped mail, and proactive-briefing tools always, and the demo tools when enabled.
-func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client model.ModelClient, webSearchModel string, loc *time.Location, sealer *credentials.Sealer, mailProvider mail.Provider, briefingWake func(), briefingsEnabled bool) *tools.Registry {
+func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client model.ModelClient, webSearchModel string, loc *time.Location, sealer *credentials.Sealer, mailProvider mail.Provider, briefingWake func(), briefingsEnabled bool, mailOpts ...mail.ToolsOption) *tools.Registry {
 	reg := tools.NewRegistry()
 	// Each name is registered once, so registration cannot fail.
 	for _, tool := range tasks.Tools(st) {
@@ -424,7 +441,7 @@ func toolRegistry(enableDemo bool, notifier chatNotifier, st store.Store, client
 	for _, tool := range people.Tools(st) {
 		_ = reg.Register(tool)
 	}
-	for _, tool := range mail.Tools(st, sealer, mailProvider, loc, time.Now) {
+	for _, tool := range mail.Tools(st, sealer, mailProvider, loc, time.Now, mailOpts...) {
 		_ = reg.Register(tool)
 	}
 	for _, tool := range briefings.Tools(st, loc, time.Now, briefingWake, briefingsEnabled) {

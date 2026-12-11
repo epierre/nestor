@@ -73,9 +73,29 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.LLMModel != "cheap" || cfg.WebSearchModel != "web-search" || cfg.TitleModel != "cheap" || cfg.HistoryLimit != 30 || cfg.MaxLoopIterations != 8 {
+	if cfg.LLMModel != "cheap" || cfg.WebSearchModel != "web-search" || cfg.TitleModel != "cheap" || cfg.HistoryLimit != 30 || cfg.MaxLoopIterations != 32 {
 		t.Errorf("unexpected defaults: model=%q web_search=%q title=%q history=%d iterations=%d",
 			cfg.LLMModel, cfg.WebSearchModel, cfg.TitleModel, cfg.HistoryLimit, cfg.MaxLoopIterations)
+	}
+}
+
+func TestConfigDefaultMaxLoopIterations32(t *testing.T) {
+	cfg, err := load(validEnv())
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfg.MaxLoopIterations != 32 {
+		t.Fatalf("default MaxLoopIterations = %d, want 32", cfg.MaxLoopIterations)
+	}
+
+	env := validEnv()
+	env["MAX_LOOP_ITERATIONS"] = "12"
+	overrideCfg, err := load(env)
+	if err != nil {
+		t.Fatalf("Load override: %v", err)
+	}
+	if overrideCfg.MaxLoopIterations != 12 {
+		t.Fatalf("override MaxLoopIterations = %d, want 12", overrideCfg.MaxLoopIterations)
 	}
 }
 

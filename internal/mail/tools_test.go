@@ -123,7 +123,7 @@ func TestMailToolsScopingAndIsolation(t *testing.T) {
 	reg := registerMailTools(t, st, sealer, prov, time.Now)
 
 	aliceTools := enabledToolNames(identity.WithUser(context.Background(), alice), reg, alice)
-	for _, want := range []string{"mail_list_accounts", "mail_list", "mail_read", "mail_update_labels", "mail_create_draft"} {
+	for _, want := range []string{"mail_list_accounts", "mail_list", "mail_read", "mail_search", "mail_read_attachment", "mail_update_labels", "mail_create_draft"} {
 		if !aliceTools[want] {
 			t.Errorf("Alice missing %s", want)
 		}
@@ -133,7 +133,7 @@ func TestMailToolsScopingAndIsolation(t *testing.T) {
 	}
 
 	bobTools := enabledToolNames(identity.WithUser(context.Background(), bob), reg, bob)
-	for _, want := range []string{"mail_list_accounts", "mail_list", "mail_read", "mail_update_labels", "mail_create_draft"} {
+	for _, want := range []string{"mail_list_accounts", "mail_list", "mail_read", "mail_search", "mail_read_attachment", "mail_update_labels", "mail_create_draft"} {
 		if !bobTools[want] {
 			t.Errorf("Bob missing %s", want)
 		}

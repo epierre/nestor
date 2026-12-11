@@ -50,20 +50,51 @@ func (l *sendLocker) lockFor(user identity.UserID, account string) *sync.Mutex {
 	return m
 }
 
-// Tools returns the six user-scoped built-in email tools wired to st, sealer, and provider.
-func Tools(st Store, sealer *credentials.Sealer, provider Provider, loc *time.Location, now func() time.Time) []tools.Tool {
+// ToolsOption customizes optional dependencies wired into the built-in mail tools.
+type ToolsOption func(*toolsOptions)
+
+type toolsOptions struct {
+	attachmentExtractor AttachmentExtractor
+}
+
+// WithAttachmentExtractor configures the fallback text extractor used by mail_read_attachment
+// when an attachment is not yet indexed or extraction is pending/failed.
+func WithAttachmentExtractor(ext AttachmentExtractor) ToolsOption {
+	return func(o *toolsOptions) {
+		o.attachmentExtractor = ext
+	}
+}
+
+// Tools returns the user-scoped built-in email tools wired to st, sealer, and provider.
+func Tools(st Store, sealer *credentials.Sealer, provider Provider, loc *time.Location, now func() time.Time, opts ...ToolsOption) []tools.Tool {
 	if loc == nil {
 		loc = time.UTC
 	}
 	if now == nil {
 		now = time.Now
 	}
+	var cfg toolsOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	locker := &sendLocker{}
+	cache := newAttachmentCache(now)
+	sem := make(chan struct{}, maxConcurrentAttachmentJobs)
 	return []tools.Tool{
 		&listAccountsTool{st: st, sealer: sealer},
 		&listTool{st: st, sealer: sealer, provider: provider, loc: loc},
 		&readTool{st: st, sealer: sealer, provider: provider, loc: loc},
 		&searchTool{st: st, sealer: sealer, loc: loc},
+		&readAttachmentTool{
+			st:        st,
+			sealer:    sealer,
+			provider:  provider,
+			extractor: cfg.attachmentExtractor,
+			cache:     cache,
+			sem:       sem,
+		},
 		&updateLabelsTool{st: st, sealer: sealer, provider: provider},
 		&createDraftTool{st: st, sealer: sealer, provider: provider, now: now},
 		&sendTool{st: st, sealer: sealer, provider: provider, now: now, locker: locker},

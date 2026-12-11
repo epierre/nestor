@@ -21,6 +21,7 @@ type Store interface {
 	CountMailSendsSince(ctx context.Context, user identity.UserID, account string, since time.Time) (int, error)
 	RecordMailSend(ctx context.Context, user identity.UserID, account string, sentAt time.Time) error
 	SearchIndexedMail(ctx context.Context, user identity.UserID, filter store.MailSearchFilter) ([]store.MailSearchHit, error)
+	GetIndexedAttachment(ctx context.Context, user identity.UserID, account, folder string, uidvalidity, uid uint32, partID string) (store.IndexedAttachmentRecord, error)
 }
 
 func resolveAccount(ctx context.Context, st Store, user identity.UserID, requested string) (store.MailAccount, error) {
