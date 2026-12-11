@@ -579,3 +579,112 @@ func TestMailSendApprovalPreviewAndRateLimit(t *testing.T) {
 		t.Errorf("unscoped PreviewFor err = %v, want identity.ErrNoUser without ErrValidation", err)
 	}
 }
+
+func TestMailReadSearchAndIntakeIncludeUIDValidityAndPartID(t *testing.T) {
+	st := testutil.NewFakeStore()
+	sealer := testSealer(t)
+	const alice = identity.UserID(1)
+
+	seedAccount(t, st, alice, store.MailAccount{
+		Account:      "primary",
+		Role:         store.MailRolePersonal,
+		Address:      "alice@example.com",
+		IMAPHost:     "imap.migadu.com",
+		IMAPPort:     993,
+		IMAPUsername: "alice@example.com",
+	})
+	seedCredential(t, st, sealer, alice, mail.IMAPCredentialKey("primary"), "pw")
+
+	prov := &testutil.FakeMailProvider{
+		OnList: func(context.Context, mail.IMAPConfig, mail.ListRequest) ([]mail.MessageSummary, error) {
+			return []mail.MessageSummary{{
+				UID:            7,
+				UIDValidity:    4242,
+				Subject:        "Invoice",
+				HasAttachments: true,
+			}}, nil
+		},
+		OnRead: func(context.Context, mail.IMAPConfig, mail.ReadRequest) (mail.MessageDetail, error) {
+			return mail.MessageDetail{
+				UID:         7,
+				UIDValidity: 4242,
+				Subject:     "Invoice",
+				Body:        "See attached.",
+				Attachments: []mail.AttachmentMeta{{
+					PartID:    "1.2",
+					Filename:  "invoice.pdf",
+					MIMEType:  "application/pdf",
+					SizeBytes: 5678,
+				}},
+			}, nil
+		},
+	}
+
+	st.SeedIndexedMail(alice, store.IndexedEmailInput{
+		Account:      "primary",
+		Folder:       "INBOX",
+		UIDValidity:  4242,
+		UID:          7,
+		From:         "billing@example.com",
+		Subject:      "Invoice PDF",
+		SentAt:       time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC),
+		BodyText:     "See attached invoice.",
+		DetectedLang: "english",
+		Attachments: []store.IndexedAttachmentInput{
+			{
+				PartID:           "1.2",
+				Filename:         "invoice.pdf",
+				MIMEType:         "application/pdf",
+				SizeBytes:        5678,
+				ExtractionStatus: store.AttachmentStatusOK,
+				ExtractedText:    "Total due 99 EUR",
+				DetectedLang:     "english",
+			},
+			{
+				PartID:           "1.3",
+				Filename:         "notes.txt",
+				MIMEType:         "text/plain",
+				SizeBytes:        111,
+				ExtractionStatus: store.AttachmentStatusOK,
+				ExtractedText:    "Unmatched companion file",
+				DetectedLang:     "english",
+			},
+		},
+	})
+
+	reg := registerMailTools(t, st, sealer, prov, time.Now)
+	ctx := identity.WithUser(context.Background(), alice)
+
+	listTl, _ := reg.Lookup("mail_list")
+	listRes, err := listTl.Execute(ctx, json.RawMessage(`{"account":"primary"}`))
+	if err != nil {
+		t.Fatalf("mail_list: %v", err)
+	}
+	if !strings.Contains(listRes.Content, "UIDValidity: 4242") {
+		t.Errorf("mail_list missing UIDValidity: %q", listRes.Content)
+	}
+
+	readTl, _ := reg.Lookup("mail_read")
+	readRes, err := readTl.Execute(ctx, json.RawMessage(`{"account":"primary","uid":7}`))
+	if err != nil {
+		t.Fatalf("mail_read: %v", err)
+	}
+	if !strings.Contains(readRes.Content, "UIDValidity: 4242") || !strings.Contains(readRes.Content, "part_id: 1.2") || !strings.Contains(readRes.Content, "size_bytes: 5678") {
+		t.Errorf("mail_read missing locators: %q", readRes.Content)
+	}
+
+	searchTl, _ := reg.Lookup("mail_search")
+	searchRes, err := searchTl.Execute(ctx, json.RawMessage(`{"queries":[{"lang":"en","q":"Total"}]}`))
+	if err != nil {
+		t.Fatalf("mail_search: %v", err)
+	}
+	for _, want := range []string{
+		"uid=7 uidvalidity=4242 account=primary folder=INBOX",
+		"part_id=1.2 size_bytes=5678",
+		"part_id=1.3 size_bytes=111",
+	} {
+		if !strings.Contains(searchRes.Content, want) {
+			t.Errorf("mail_search missing %q in:\n%s", want, searchRes.Content)
+		}
+	}
+}

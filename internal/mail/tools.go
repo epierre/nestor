@@ -256,7 +256,11 @@ func (t *listTool) Execute(ctx context.Context, args json.RawMessage) (tools.Res
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "Account: %s | Folder: %s (%d messages)", SanitizeText(acct.Account), SanitizeText(folder), len(msgs))
+	if msgs[0].UIDValidity > 0 {
+		fmt.Fprintf(&b, "Account: %s | Folder: %s | UIDValidity: %d (%d messages)", SanitizeText(acct.Account), SanitizeText(folder), msgs[0].UIDValidity, len(msgs))
+	} else {
+		fmt.Fprintf(&b, "Account: %s | Folder: %s (%d messages)", SanitizeText(acct.Account), SanitizeText(folder), len(msgs))
+	}
 	for _, m := range msgs {
 		var flags []string
 		if m.Unread {
@@ -354,6 +358,9 @@ func (t *readTool) Execute(ctx context.Context, args json.RawMessage) (tools.Res
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Account: %s\nFolder: %s\nUID: %d", SanitizeText(acct.Account), SanitizeText(folder), msg.UID)
+	if msg.UIDValidity > 0 {
+		fmt.Fprintf(&b, "\nUIDValidity: %d", msg.UIDValidity)
+	}
 	if !msg.Date.IsZero() {
 		fmt.Fprintf(&b, "\nDate: %s", msg.Date.In(t.loc).Format("2006-01-02 15:04:05 MST"))
 	}

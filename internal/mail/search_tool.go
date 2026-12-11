@@ -133,8 +133,9 @@ func (t *searchTool) Execute(ctx context.Context, args json.RawMessage) (tools.R
 		if flags == "" {
 			flags = "(none)"
 		}
-		fmt.Fprintf(&b, "[uid=%d account=%s folder=%s date=%s flags=%s]\nFrom: %s\nSubject: %s",
+		fmt.Fprintf(&b, "[uid=%d uidvalidity=%d account=%s folder=%s date=%s flags=%s]\nFrom: %s\nSubject: %s",
 			h.UID,
+			h.UIDValidity,
 			SanitizeText(h.Account),
 			SanitizeText(h.Folder),
 			h.SentAt.In(t.loc).Format("2006-01-02"),
@@ -151,14 +152,15 @@ func (t *searchTool) Execute(ctx context.Context, args json.RawMessage) (tools.R
 		for _, att := range h.Attachments {
 			fname := SanitizeText(att.Filename)
 			mime := SanitizeText(att.MIMEType)
+			partID := SanitizeText(att.PartID)
 			if att.Matched {
 				if snip := strings.TrimSpace(SanitizeText(att.Snippet)); snip != "" {
-					fmt.Fprintf(&b, "\nmatched in attachment %q (%s): %s", fname, mime, snip)
+					fmt.Fprintf(&b, "\nmatched in attachment %q (%s): %s [part_id=%s size_bytes=%d]", fname, mime, snip, partID, att.SizeBytes)
 				} else {
-					fmt.Fprintf(&b, "\nmatched in attachment %q (%s)", fname, mime)
+					fmt.Fprintf(&b, "\nmatched in attachment %q (%s) [part_id=%s size_bytes=%d]", fname, mime, partID, att.SizeBytes)
 				}
 			} else {
-				fmt.Fprintf(&b, "\nAttachment: %s (%s, %s)", fname, mime, SanitizeText(att.ExtractionStatus))
+				fmt.Fprintf(&b, "\nAttachment: %s (%s, %s) [part_id=%s size_bytes=%d]", fname, mime, SanitizeText(att.ExtractionStatus), partID, att.SizeBytes)
 			}
 		}
 	}

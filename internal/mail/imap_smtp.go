@@ -11,7 +11,6 @@ import (
 	"mime/quotedprintable"
 	"net"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -27,12 +26,15 @@ import (
 
 const (
 	defaultProviderTimeout   = 20 * time.Second
-	defaultMaxBodyFetchBytes = 2 << 20 // 2 MiB cap for fetched text/plain or text/html part
+	defaultTransferTimeout   = 2 * time.Minute
+	defaultMaxBodyFetchBytes = 2 << 20  // 2 MiB cap for fetched text/plain or text/html part
+	maxAttachmentFetchBytes  = 25 << 20 // 25 MiB decoded raw attachment cap
 )
 
 // IMAPSMTPProvider implements Provider over standard TLS-verified IMAP and SMTP.
 type IMAPSMTPProvider struct {
 	Timeout           time.Duration
+	TransferTimeout   time.Duration
 	MaxBodyFetchBytes int64
 }
 
@@ -40,6 +42,7 @@ type IMAPSMTPProvider struct {
 func NewIMAPSMTPProvider() *IMAPSMTPProvider {
 	return &IMAPSMTPProvider{
 		Timeout:           defaultProviderTimeout,
+		TransferTimeout:   defaultTransferTimeout,
 		MaxBodyFetchBytes: defaultMaxBodyFetchBytes,
 	}
 }
@@ -51,6 +54,13 @@ func (p *IMAPSMTPProvider) timeout() time.Duration {
 	return defaultProviderTimeout
 }
 
+func (p *IMAPSMTPProvider) transferTimeout() time.Duration {
+	if p.TransferTimeout > 0 {
+		return p.TransferTimeout
+	}
+	return defaultTransferTimeout
+}
+
 func (p *IMAPSMTPProvider) maxBodyBytes() int64 {
 	if p.MaxBodyFetchBytes > 0 {
 		return p.MaxBodyFetchBytes
@@ -59,13 +69,16 @@ func (p *IMAPSMTPProvider) maxBodyBytes() int64 {
 }
 
 func (p *IMAPSMTPProvider) operationContext(ctx context.Context) (context.Context, context.CancelFunc, time.Time) {
-	t := p.timeout()
-	if dl, ok := ctx.Deadline(); ok {
+	return p.deadlineFor(ctx, p.timeout())
+}
+
+func (p *IMAPSMTPProvider) deadlineFor(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc, time.Time) {
+	target := time.Now().Add(d)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(target) {
 		return ctx, func() {}, dl
 	}
-	c, cancel := context.WithTimeout(ctx, t)
-	dl, _ := c.Deadline()
-	return c, cancel, dl
+	c, cancel := context.WithDeadline(ctx, target)
+	return c, cancel, target
 }
 
 func tlsConfigFor(host string, override *tls.Config) *tls.Config {
@@ -94,7 +107,25 @@ func saslClientFor(method AuthMethod, username, secret string) (sasl.Client, err
 }
 
 func (p *IMAPSMTPProvider) dialIMAP(ctx context.Context, cfg IMAPConfig) (*imapclient.Client, context.CancelFunc, error) {
-	opCtx, cancel, deadline := p.operationContext(ctx)
+	client, _, cancel, err := p.dialIMAPConn(ctx, cfg)
+	return client, cancel, err
+}
+
+func (p *IMAPSMTPProvider) dialIMAPTransfer(ctx context.Context, cfg IMAPConfig) (*imapclient.Client, context.CancelFunc, error) {
+	client, conn, dialCancel, err := p.dialIMAPConn(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, transferCancel, deadline := p.deadlineFor(ctx, p.transferTimeout())
+	_ = conn.SetDeadline(deadline)
+	return client, func() {
+		transferCancel()
+		dialCancel()
+	}, nil
+}
+
+func (p *IMAPSMTPProvider) dialIMAPConn(ctx context.Context, cfg IMAPConfig) (*imapclient.Client, net.Conn, context.CancelFunc, error) {
+	opCtx, cancel, deadline := p.deadlineFor(ctx, p.timeout())
 	tlsCfg := tlsConfigFor(cfg.Host, cfg.TLSConfig)
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: p.timeout()},
@@ -103,7 +134,7 @@ func (p *IMAPSMTPProvider) dialIMAP(ctx context.Context, cfg IMAPConfig) (*imapc
 	conn, err := dialer.DialContext(opCtx, "tcp", fmtPortAddr(cfg.Host, cfg.Port))
 	if err != nil {
 		cancel()
-		return nil, nil, fmt.Errorf("dial imap %s:%d: %w", cfg.Host, cfg.Port, err)
+		return nil, nil, nil, fmt.Errorf("dial imap %s:%d: %w", cfg.Host, cfg.Port, err)
 	}
 	_ = conn.SetDeadline(deadline)
 
@@ -111,7 +142,7 @@ func (p *IMAPSMTPProvider) dialIMAP(ctx context.Context, cfg IMAPConfig) (*imapc
 	if err := client.WaitGreeting(); err != nil {
 		_ = client.Close()
 		cancel()
-		return nil, nil, fmt.Errorf("imap greeting: %w", err)
+		return nil, nil, nil, fmt.Errorf("imap greeting: %w", err)
 	}
 
 	switch cfg.AuthMethod {
@@ -119,22 +150,22 @@ func (p *IMAPSMTPProvider) dialIMAP(ctx context.Context, cfg IMAPConfig) (*imapc
 		if err := client.Login(cfg.Username, cfg.Secret).Wait(); err != nil {
 			_ = client.Close()
 			cancel()
-			return nil, nil, ErrIMAPAuthFailed
+			return nil, nil, nil, ErrIMAPAuthFailed
 		}
 	default:
 		sc, err := saslClientFor(cfg.AuthMethod, cfg.Username, cfg.Secret)
 		if err != nil {
 			_ = client.Close()
 			cancel()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if err := client.Authenticate(sc); err != nil {
 			_ = client.Close()
 			cancel()
-			return nil, nil, ErrIMAPAuthFailed
+			return nil, nil, nil, ErrIMAPAuthFailed
 		}
 	}
-	return client, cancel, nil
+	return client, conn, cancel, nil
 }
 
 func closeIMAP(c *imapclient.Client, cancel context.CancelFunc) {
@@ -159,7 +190,8 @@ func (p *IMAPSMTPProvider) ListMessages(ctx context.Context, cfg IMAPConfig, req
 	if folder == "" {
 		folder = defaultFolder
 	}
-	if _, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+	sel, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait()
+	if err != nil {
 		return nil, fmt.Errorf("examine %s: %w", folder, err)
 	}
 
@@ -216,6 +248,7 @@ func (p *IMAPSMTPProvider) ListMessages(ctx context.Context, cfg IMAPConfig, req
 		}
 		out = append(out, MessageSummary{
 			UID:            uint32(m.UID),
+			UIDValidity:    sel.UIDValidity,
 			Date:           date,
 			From:           fromStr,
 			Subject:        subject,
@@ -248,7 +281,8 @@ func (p *IMAPSMTPProvider) ReadMessage(ctx context.Context, cfg IMAPConfig, req 
 	if folder == "" {
 		folder = defaultFolder
 	}
-	if _, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+	sel, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait()
+	if err != nil {
 		return MessageDetail{}, fmt.Errorf("examine %s: %w", folder, err)
 	}
 
@@ -277,10 +311,11 @@ func (p *IMAPSMTPProvider) ReadMessage(ctx context.Context, cfg IMAPConfig, req 
 	m := msgs[0]
 
 	detail := MessageDetail{
-		UID:      uint32(m.UID),
-		Date:     m.InternalDate,
-		Unread:   !hasIMAPFlag(m.Flags, imap.FlagSeen),
-		Keywords: flagsToKeywords(m.Flags),
+		UID:         uint32(m.UID),
+		UIDValidity: sel.UIDValidity,
+		Date:        m.InternalDate,
+		Unread:      !hasIMAPFlag(m.Flags, imap.FlagSeen),
+		Keywords:    flagsToKeywords(m.Flags),
 	}
 	if m.Envelope != nil {
 		if !m.Envelope.Date.IsZero() {
@@ -396,7 +431,7 @@ func (p *IMAPSMTPProvider) UpdateLabels(ctx context.Context, cfg IMAPConfig, req
 
 // AppendDraft implements Provider by discovering \Drafts (RFC 6154) or "Drafts" and APPENDing.
 func (p *IMAPSMTPProvider) AppendDraft(ctx context.Context, cfg IMAPConfig, req AppendDraftRequest) (AppendDraftResult, error) {
-	client, cancel, err := p.dialIMAP(ctx, cfg)
+	client, cancel, err := p.dialIMAPTransfer(ctx, cfg)
 	if err != nil {
 		return AppendDraftResult{}, err
 	}
@@ -447,20 +482,22 @@ func (p *IMAPSMTPProvider) TestIMAP(ctx context.Context, cfg IMAPConfig) (IMAPTe
 	}, nil
 }
 
-func (p *IMAPSMTPProvider) dialSMTP(ctx context.Context, cfg SMTPConfig) (*smtp.Client, context.CancelFunc, error) {
-	opCtx, cancel, deadline := p.operationContext(ctx)
+func (p *IMAPSMTPProvider) dialSMTP(ctx context.Context, cfg SMTPConfig, forTransfer bool) (*smtp.Client, context.CancelFunc, error) {
+	opCtx, cancel, deadline := p.deadlineFor(ctx, p.timeout())
 	addr := fmtPortAddr(cfg.Host, cfg.Port)
 	tlsCfg := tlsConfigFor(cfg.Host, cfg.TLSConfig)
 	netDialer := &net.Dialer{Timeout: p.timeout()}
 
 	var (
+		conn   net.Conn
 		client *smtp.Client
 		err    error
 	)
 	switch cfg.TLSMode {
 	case "", store.SMTPTLSImplicit:
 		tlsDialer := &tls.Dialer{NetDialer: netDialer, Config: tlsCfg}
-		conn, dialErr := tlsDialer.DialContext(opCtx, "tcp", addr)
+		var dialErr error
+		conn, dialErr = tlsDialer.DialContext(opCtx, "tcp", addr)
 		if dialErr != nil {
 			cancel()
 			return nil, nil, fmt.Errorf("dial smtp %s: %w", addr, dialErr)
@@ -468,7 +505,8 @@ func (p *IMAPSMTPProvider) dialSMTP(ctx context.Context, cfg SMTPConfig) (*smtp.
 		_ = conn.SetDeadline(deadline)
 		client = smtp.NewClient(conn)
 	case store.SMTPTLSStartTLS:
-		conn, dialErr := netDialer.DialContext(opCtx, "tcp", addr)
+		var dialErr error
+		conn, dialErr = netDialer.DialContext(opCtx, "tcp", addr)
 		if dialErr != nil {
 			cancel()
 			return nil, nil, fmt.Errorf("dial smtp %s: %w", addr, dialErr)
@@ -499,6 +537,20 @@ func (p *IMAPSMTPProvider) dialSMTP(ctx context.Context, cfg SMTPConfig) (*smtp.
 		cancel()
 		return nil, nil, errors.New("smtp authentication failed")
 	}
+	if forTransfer {
+		_, transferCancel, transferDeadline := p.deadlineFor(ctx, p.transferTimeout())
+		transferDur := time.Until(transferDeadline)
+		if transferDur < time.Millisecond {
+			transferDur = time.Millisecond
+		}
+		client.SubmissionTimeout = transferDur
+		_ = conn.SetDeadline(transferDeadline)
+		prevCancel := cancel
+		cancel = func() {
+			transferCancel()
+			prevCancel()
+		}
+	}
 	return client, cancel, nil
 }
 
@@ -514,7 +566,7 @@ func closeSMTP(c *smtp.Client, cancel context.CancelFunc) {
 
 // SendMessage implements Provider via authenticated TLS/STARTTLS SMTP submission.
 func (p *IMAPSMTPProvider) SendMessage(ctx context.Context, cfg SMTPConfig, req SendRequest) (SendResult, error) {
-	client, cancel, err := p.dialSMTP(ctx, cfg)
+	client, cancel, err := p.dialSMTP(ctx, cfg, true)
 	if err != nil {
 		return SendResult{}, err
 	}
@@ -528,7 +580,7 @@ func (p *IMAPSMTPProvider) SendMessage(ctx context.Context, cfg SMTPConfig, req 
 
 // TestSMTP implements Provider by verifying TLS/STARTTLS, authentication, and NOOP without sending.
 func (p *IMAPSMTPProvider) TestSMTP(ctx context.Context, cfg SMTPConfig) error {
-	client, cancel, err := p.dialSMTP(ctx, cfg)
+	client, cancel, err := p.dialSMTP(ctx, cfg, false)
 	if err != nil {
 		return err
 	}
@@ -651,84 +703,6 @@ func parseThreadingHeaders(hdrBytes []byte, detail *MessageDetail) {
 		}
 		detail.References = refs
 	}
-}
-
-type bodyPartCandidate struct {
-	path     []int
-	isHTML   bool
-	encoding string
-	charset  string
-}
-
-func inspectBodyStructure(bs imap.BodyStructure) ([]AttachmentMeta, *bodyPartCandidate) {
-	var (
-		attachments []AttachmentMeta
-		plainPart   *bodyPartCandidate
-		htmlPart    *bodyPartCandidate
-	)
-	bs.Walk(func(path []int, part imap.BodyStructure) bool {
-		sp, ok := part.(*imap.BodyStructureSinglePart)
-		if !ok {
-			return true
-		}
-		mimeType := strings.ToLower(sp.MediaType())
-		filename := SanitizeText(sp.Filename())
-		disp := sp.Disposition()
-		isAttachment := disp != nil && strings.EqualFold(disp.Value, "attachment")
-		if isAttachment || (filename != "" && mimeType != "text/plain" && mimeType != "text/html") {
-			attachments = append(attachments, AttachmentMeta{
-				PartID:    formatPartPath(path),
-				Filename:  filename,
-				MIMEType:  mimeType,
-				SizeBytes: int64(sp.Size),
-			})
-			return false
-		}
-		if len(path) == 0 {
-			path = []int{1}
-		}
-		cand := &bodyPartCandidate{
-			path:     slices.Clone(path),
-			isHTML:   mimeType == "text/html",
-			encoding: sp.Encoding,
-			charset:  paramCI(sp.Params, "charset"),
-		}
-		switch mimeType {
-		case "text/plain":
-			if plainPart == nil {
-				plainPart = cand
-			}
-		case "text/html":
-			if htmlPart == nil {
-				htmlPart = cand
-			}
-		}
-		return false
-	})
-	if plainPart != nil {
-		return attachments, plainPart
-	}
-	return attachments, htmlPart
-}
-
-func formatPartPath(path []int) string {
-	if len(path) == 0 {
-		return "1"
-	}
-	parts := make([]string, len(path))
-	for i, p := range path {
-		parts[i] = strconv.Itoa(p)
-	}
-	return strings.Join(parts, ".")
-}
-
-func paramCI(params map[string]string, key string) string {
-	for k, v := range params {
-		if strings.EqualFold(k, key) {
-			return strings.ToLower(strings.TrimSpace(v))
-		}
-	}
-	return ""
 }
 
 func decodeMIMEPart(raw []byte, encoding, charset string) (string, error) {

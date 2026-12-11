@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"regexp"
 	"time"
+
+	"github.com/epierre/nestor/internal/tools"
 )
 
 // Credential key prefixes in user_credentials.
@@ -52,6 +54,9 @@ var (
 	ErrDraftsFolderNotFound      = errors.New("drafts folder not found")
 	ErrMessageNotFound           = errors.New("message not found")
 	ErrIMAPAuthFailed            = errors.New("imap authentication failed")
+	ErrAttachmentNotFound        = fmt.Errorf("%w: attachment not found", tools.ErrValidation)
+	ErrUIDValidityMismatch       = fmt.Errorf("%w: mailbox uidvalidity changed", tools.ErrValidation)
+	ErrAttachmentTooLarge        = fmt.Errorf("%w: attachment exceeds maximum decoded size", tools.ErrValidation)
 )
 
 // IMAPConfig configures one IMAP connection. Secret must never be logged.
@@ -87,6 +92,7 @@ type ListRequest struct {
 // MessageSummary is one sanitized header-level summary returned by ListMessages.
 type MessageSummary struct {
 	UID            uint32
+	UIDValidity    uint32
 	Date           time.Time
 	From           string
 	Subject        string
@@ -112,6 +118,7 @@ type AttachmentMeta struct {
 // MessageDetail holds sanitized headers, threading IDs, plain-text body, and attachment metadata.
 type MessageDetail struct {
 	UID         uint32
+	UIDValidity uint32
 	Date        time.Time
 	From        string
 	To          []string
@@ -124,6 +131,44 @@ type MessageDetail struct {
 	Keywords    []string
 	Body        string
 	Attachments []AttachmentMeta
+}
+
+// FetchAttachmentRequest selects a single attachment MIME part to download read-only via EXAMINE.
+type FetchAttachmentRequest struct {
+	Folder              string
+	ExpectedUIDValidity uint32
+	UID                 uint32
+	PartID              string
+	MaxBytes            int64
+}
+
+// FetchedAttachment holds the decoded payload and authoritative IMAP metadata for one attachment.
+type FetchedAttachment struct {
+	Folder      string
+	UIDValidity uint32
+	UID         uint32
+	MessageID   string
+	PartID      string
+	Filename    string
+	MIMEType    string
+	SizeBytes   int64
+	Encoding    string
+	Raw         []byte
+	TooLarge    bool
+}
+
+// FetchAttachmentsItem identifies one attachment within a single-folder FetchAttachments batch.
+type FetchAttachmentsItem struct {
+	ExpectedUIDValidity uint32
+	UID                 uint32
+	PartID              string
+}
+
+// FetchAttachmentsRequest batches attachment fetches within one (account, folder) IMAP session.
+type FetchAttachmentsRequest struct {
+	Folder        string
+	Items         []FetchAttachmentsItem
+	MaxTotalBytes int64
 }
 
 // UpdateLabelsRequest adds or removes custom IMAP keywords on one UID.
@@ -207,6 +252,8 @@ type Provider interface {
 	TestIMAP(ctx context.Context, cfg IMAPConfig) (IMAPTestResult, error)
 	TestSMTP(ctx context.Context, cfg SMTPConfig) error
 	ScanInboxWindow(ctx context.Context, cfg IMAPConfig, req InboxScanRequest) (InboxScanResult, error)
+	FetchAttachment(ctx context.Context, cfg IMAPConfig, req FetchAttachmentRequest) (FetchedAttachment, error)
+	FetchAttachments(ctx context.Context, cfg IMAPConfig, req FetchAttachmentsRequest) ([]FetchedAttachment, error)
 }
 
 func fmtPortAddr(host string, port int) string {
