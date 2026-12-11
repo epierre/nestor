@@ -3,12 +3,16 @@ package mail_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
 
+	gomail "github.com/emersion/go-message/mail"
 	"github.com/epierre/nestor/internal/approval"
 	"github.com/epierre/nestor/internal/credentials"
 	"github.com/epierre/nestor/internal/identity"
@@ -686,5 +690,448 @@ func TestMailReadSearchAndIntakeIncludeUIDValidityAndPartID(t *testing.T) {
 		if !strings.Contains(searchRes.Content, want) {
 			t.Errorf("mail_search missing %q in:\n%s", want, searchRes.Content)
 		}
+	}
+}
+
+type codedFailReason interface {
+	FailureReason() string
+}
+
+func TestMailCreateDraftCrossAccountAttachmentsAndRename(t *testing.T) {
+	st := testutil.NewFakeStore()
+	sealer := testSealer(t)
+	const alice = identity.UserID(1)
+	const bob = identity.UserID(2)
+
+	seedAccount(t, st, alice, store.MailAccount{
+		Account: "primary", Role: store.MailRolePersonal, Address: "alice@example.com", DisplayName: "Alice",
+		IMAPHost: "imap.primary.example", IMAPPort: 993, IMAPUsername: "alice-primary",
+	})
+	seedCredential(t, st, sealer, alice, mail.IMAPCredentialKey("primary"), "pw-primary")
+	seedAccount(t, st, alice, store.MailAccount{
+		Account: "nestor", Role: store.MailRoleAssistant, Address: "nestor@example.com", DisplayName: "Nestor",
+		IMAPHost: "imap.nestor.example", IMAPPort: 993, IMAPUsername: "alice-nestor",
+	})
+	seedCredential(t, st, sealer, alice, mail.IMAPCredentialKey("nestor"), "pw-nestor")
+
+	// Bob's separate account must be inaccessible to Alice.
+	seedAccount(t, st, bob, store.MailAccount{
+		Account: "bobacct", Role: store.MailRolePersonal, Address: "bob@other.example",
+		IMAPHost: "imap.bob.example", IMAPPort: 993, IMAPUsername: "bob-user",
+	})
+	seedCredential(t, st, sealer, bob, mail.IMAPCredentialKey("bobacct"), "pw-bob")
+
+	pdfRaw := []byte("%PDF-1.4\nSigned")
+	zipRaw := []byte("PK\x03\x04archive")
+	prov := &testutil.FakeMailProvider{
+		OnFetchAttachments: func(_ context.Context, cfg mail.IMAPConfig, req mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error) {
+			if cfg.Host == "imap.nestor.example" && req.Folder == "INBOX" && len(req.Items) == 1 && req.Items[0].UID == 10 && req.Items[0].PartID == "1.2" {
+				return []mail.FetchedAttachment{{
+					Folder: "INBOX", UIDValidity: 7, UID: 10, MessageID: "<n10@example.com>",
+					PartID: "1.2", Filename: "raw.pdf", MIMEType: "application/pdf", SizeBytes: int64(len(pdfRaw)), Raw: pdfRaw,
+				}}, nil
+			}
+			if cfg.Host == "imap.primary.example" && req.Folder == "Archive" && len(req.Items) == 1 && req.Items[0].UID == 20 && req.Items[0].PartID == "2" {
+				return []mail.FetchedAttachment{{
+					Folder: "Archive", UIDValidity: 9, UID: 20, MessageID: "<p20@example.com>",
+					PartID: "2", Filename: "bundle.zip", MIMEType: "application/zip", SizeBytes: int64(len(zipRaw)), Raw: zipRaw,
+				}}, nil
+			}
+			return nil, mail.ErrAttachmentNotFound
+		},
+	}
+
+	reg := registerMailTools(t, st, sealer, prov, time.Now)
+	tl, _ := reg.Lookup("mail_create_draft")
+	ctx := identity.WithUser(context.Background(), alice)
+
+	args := json.RawMessage(`{
+		"account": "primary",
+		"to": ["recipient@example.com"],
+		"subject": "Forwarded docs",
+		"body": "See both files attached.",
+		"attachments": [
+			{"source_account": "nestor", "source_folder": "INBOX", "uid": 10, "part_id": "1.2", "rename_to": "../../signed\r\ninvoice.pdf"},
+			{"source_folder": "Archive", "uid": 20, "part_id": "2"}
+		]
+	}`)
+	if err := reg.Validate("mail_create_draft", args); err != nil {
+		t.Fatalf("Validate mail_create_draft: %v", err)
+	}
+	res, err := tl.Execute(ctx, args)
+	if err != nil {
+		t.Fatalf("Execute mail_create_draft: %v", err)
+	}
+	if !strings.Contains(res.Content, "signedinvoice.pdf") || !strings.Contains(res.Content, "bundle.zip") || !strings.Contains(res.Content, "attachments: 2") {
+		t.Errorf("unexpected draft result: %q", res.Content)
+	}
+
+	drafts := prov.DraftCalls()
+	if len(drafts) != 1 || drafts[0].Config.Host != "imap.primary.example" {
+		t.Fatalf("DraftCalls = %+v, want 1 on primary", drafts)
+	}
+	mr, err := gomail.CreateReader(bytes.NewReader(drafts[0].Req.Raw))
+	if err != nil {
+		t.Fatalf("CreateReader draft: %v", err)
+	}
+	var gotFiles []string
+	var gotPayloads [][]byte
+	for {
+		p, perr := mr.NextPart()
+		if perr == io.EOF {
+			break
+		}
+		if perr != nil {
+			t.Fatalf("NextPart: %v", perr)
+		}
+		if ah, ok := p.Header.(*gomail.AttachmentHeader); ok {
+			fn, _ := ah.Filename()
+			gotFiles = append(gotFiles, fn)
+			b, _ := io.ReadAll(p.Body)
+			gotPayloads = append(gotPayloads, b)
+		}
+	}
+	if len(gotFiles) != 2 || gotFiles[0] != "signedinvoice.pdf" || gotFiles[1] != "bundle.zip" ||
+		!bytes.Equal(gotPayloads[0], pdfRaw) || !bytes.Equal(gotPayloads[1], zipRaw) {
+		t.Fatalf("draft attachments = (%v, %v)", gotFiles, gotPayloads)
+	}
+
+	// Reject 11 attachments or cross-user account without touching IMAP AppendDraft.
+	eleven := make([]map[string]any, 11)
+	for i := range eleven {
+		eleven[i] = map[string]any{"source_folder": "INBOX", "uid": 1, "part_id": "2"}
+	}
+	tooMany, _ := json.Marshal(map[string]any{
+		"account": "primary", "to": []string{"r@example.com"}, "subject": "11", "body": "b", "attachments": eleven,
+	})
+	if err := reg.Validate("mail_create_draft", tooMany); !errors.Is(err, tools.ErrValidation) {
+		t.Errorf("11 attachments Validate err = %v, want ErrValidation", err)
+	}
+
+	crossUser := json.RawMessage(`{
+		"account":"primary","to":["r@example.com"],"subject":"x","body":"b",
+		"attachments":[{"source_account":"bobacct","source_folder":"INBOX","uid":1,"part_id":"2"}]
+	}`)
+	if _, err := tl.Execute(ctx, crossUser); !errors.Is(err, tools.ErrValidation) {
+		t.Errorf("cross-user attachment err = %v, want ErrValidation", err)
+	}
+	if len(prov.DraftCalls()) != 1 {
+		t.Errorf("failed validation still called AppendDraft")
+	}
+
+	// Oversize decoded > 25 MiB fails cleanly without writing draft.
+	prov.OnFetchAttachments = func(context.Context, mail.IMAPConfig, mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error) {
+		return nil, mail.ErrAttachmentTooLarge
+	}
+	if _, err := tl.Execute(ctx, args); !errors.Is(err, mail.ErrAttachmentTooLarge) {
+		t.Errorf("oversize draft err = %v, want ErrAttachmentTooLarge", err)
+	}
+	if len(prov.DraftCalls()) != 1 {
+		t.Errorf("oversize attachment still called AppendDraft")
+	}
+}
+
+func TestMailSendBindProposalPreviewRenameSpoofGuardAndUTF16Cap(t *testing.T) {
+	st := testutil.NewFakeStore()
+	sealer := testSealer(t)
+	const alice = identity.UserID(1)
+
+	seedAccount(t, st, alice, store.MailAccount{
+		Account: "primary", Role: store.MailRolePersonal, Address: "alice@example.com", DisplayName: "Alice",
+		IMAPHost: "imap.primary.example", IMAPPort: 993, IMAPUsername: "alice-p",
+		SMTPHost: "smtp.primary.example", SMTPPort: 465, SMTPTLS: store.SMTPTLSImplicit, SMTPUsername: "alice-p",
+		MaxSendsPerHour: 10, MaxSendsPerDay: 50,
+	})
+	seedCredential(t, st, sealer, alice, mail.IMAPCredentialKey("primary"), "pw-p")
+	seedCredential(t, st, sealer, alice, mail.SMTPCredentialKey("primary"), "smtp-p")
+
+	seedAccount(t, st, alice, store.MailAccount{
+		Account: "work", Role: store.MailRolePersonal, Address: "alice@work.example",
+		IMAPHost: "imap.work.example", IMAPPort: 993, IMAPUsername: "alice-w",
+		SMTPHost: "smtp.work.example", SMTPPort: 465, SMTPTLS: store.SMTPTLSImplicit, SMTPUsername: "alice-w",
+	})
+	seedCredential(t, st, sealer, alice, mail.IMAPCredentialKey("work"), "pw-w")
+	seedCredential(t, st, sealer, alice, mail.SMTPCredentialKey("work"), "smtp-w")
+
+	seedAccount(t, st, alice, store.MailAccount{
+		Account: "nestor", Role: store.MailRoleAssistant, Address: "nestor@example.com",
+		IMAPHost: "imap.nestor.example", IMAPPort: 993, IMAPUsername: "alice-n",
+		SMTPHost: "smtp.nestor.example", SMTPPort: 465, SMTPTLS: store.SMTPTLSImplicit, SMTPUsername: "alice-n",
+	})
+	seedCredential(t, st, sealer, alice, mail.IMAPCredentialKey("nestor"), "pw-n")
+	seedCredential(t, st, sealer, alice, mail.SMTPCredentialKey("nestor"), "smtp-n")
+
+	htmlSum := sha256.Sum256([]byte("<h1>Hi</h1>"))
+	htmlSHA := hex.EncodeToString(htmlSum[:])
+	// Seed indexed metadata for nestor/INBOX UID 10 (fast path without IMAP ReadMessage!).
+	st.SeedIndexedMail(alice, store.IndexedEmailInput{
+		Account: "nestor", Folder: "INBOX", UIDValidity: 101, UID: 10, MessageID: "<n10@example.com>",
+		Subject: "HTML attachment", SentAt: time.Now(),
+		Attachments: []store.IndexedAttachmentInput{{
+			PartID: "1.2", Filename: "payload.html", MIMEType: "text/html", SizeBytes: 11,
+			ContentSHA256: htmlSHA, ExtractionStatus: store.AttachmentStatusOK, ExtractedText: "Hi",
+		}},
+	})
+
+	// work/Archive UID 20 is unindexed -> BindProposal falls back to IMAP ReadMessage (EXAMINE).
+	prov := &testutil.FakeMailProvider{
+		OnRead: func(_ context.Context, cfg mail.IMAPConfig, req mail.ReadRequest) (mail.MessageDetail, error) {
+			if cfg.Host == "imap.work.example" && req.Folder == "Archive" && req.UID == 20 {
+				return mail.MessageDetail{
+					UID: 20, UIDValidity: 202, MessageID: "<w20@work.example>",
+					Attachments: []mail.AttachmentMeta{{
+						PartID: "2", Filename: "budget.pdf", MIMEType: "application/pdf", SizeBytes: 4096,
+					}},
+				}, nil
+			}
+			return mail.MessageDetail{}, mail.ErrMessageNotFound
+		},
+	}
+
+	reg := registerMailTools(t, st, sealer, prov, time.Now)
+	gate := approval.New(st, reg, time.Hour)
+	sendTool, _ := reg.Lookup("mail_send")
+	ctx := identity.WithUser(context.Background(), alice)
+
+	modelArgs := json.RawMessage(`{
+		"account":"primary",
+		"to":["bob@example.com"],
+		"subject":"Documents",
+		"body":"Please review.",
+		"attachments":[
+			{"source_account":"nestor","source_folder":"INBOX","uid":10,"part_id":"1.2","rename_to":"report.pdf"},
+			{"source_account":"work","source_folder":"Archive","uid":20,"part_id":"2"}
+		]
+	}`)
+	action, err := gate.Propose(ctx, alice, sendTool, modelArgs)
+	if err != nil {
+		t.Fatalf("Propose bound mail_send: %v", err)
+	}
+	if string(action.ArgsJSON) != string(modelArgs) {
+		t.Errorf("ArgsJSON mutated: %s", action.ArgsJSON)
+	}
+	if len(action.BoundJSON) == 0 {
+		t.Fatal("expected non-empty BoundJSON")
+	}
+	// Spoof check: report.pdf [renamed from payload.html] with real MIME text/html & source coords!
+	for _, want := range []string{
+		"report.pdf [renamed from payload.html]",
+		"text/html",
+		"nestor/INBOX uid=10 uv=101 part=1.2",
+		"budget.pdf",
+		"application/pdf",
+		"work/Archive uid=20 uv=202 part=2",
+	} {
+		if !strings.Contains(action.Preview, want) {
+			t.Errorf("preview missing %q in:\n%s", want, action.Preview)
+		}
+	}
+	// Fast-path only hit ReadMessage ONCE (for unindexed work/Archive, NOT indexed nestor/INBOX).
+	if len(prov.ReadCalls()) != 1 || prov.ReadCalls()[0].UID != 20 {
+		t.Errorf("expected 1 ReadMessage call (work UID 20), got %+v", prov.ReadCalls())
+	}
+
+	// Oversized preview >3900 UTF-16 units with attachments is rejected without superseding action.
+	bigBodyArgs, _ := json.Marshal(map[string]any{
+		"account": "primary", "to": []string{"bob@example.com"}, "subject": "Big",
+		"body":        strings.Repeat("x", 3850),
+		"attachments": []map[string]any{{"source_account": "nestor", "source_folder": "INBOX", "uid": 10, "part_id": "1.2"}},
+	})
+	if _, err := gate.Propose(ctx, alice, sendTool, bigBodyArgs); !errors.Is(err, approval.ErrPreviewTooLong) {
+		t.Errorf("oversized attachment preview err = %v, want ErrPreviewTooLong", err)
+	}
+	stillOpen, err := st.GetPendingAction(ctx, alice, action.ID)
+	if err != nil || stillOpen.State != store.PendingProposed {
+		t.Errorf("prior proposal superseded on oversized error: (%+v, %v)", stillOpen, err)
+	}
+
+	// Missing part_id wraps tools.ErrValidation so agent turns recover.
+	badPartArgs := json.RawMessage(`{
+		"account":"primary","to":["bob@example.com"],"subject":"Bad part","body":"Hi",
+		"attachments":[{"source_account":"work","source_folder":"Archive","uid":20,"part_id":"9.9"}]
+	}`)
+	if _, err := gate.Propose(ctx, alice, sendTool, badPartArgs); !errors.Is(err, tools.ErrValidation) {
+		t.Errorf("missing part_id Propose err = %v, want tools.ErrValidation", err)
+	}
+}
+
+func TestMailSendExecuteBoundFailsClosedOnUIDValidityOrDigestDrift(t *testing.T) {
+	setup := func(t *testing.T, onFetch func(context.Context, mail.IMAPConfig, mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error), onSend func(context.Context, mail.SMTPConfig, mail.SendRequest) (mail.SendResult, error)) (*testutil.FakeStore, *testutil.FakeMailProvider, *approval.Gate, store.PendingAction) {
+		t.Helper()
+		st := testutil.NewFakeStore()
+		sealer := testSealer(t)
+		const alice = identity.UserID(1)
+		seedAccount(t, st, alice, store.MailAccount{
+			Account: "primary", Role: store.MailRolePersonal, Address: "alice@example.com", DisplayName: "Alice",
+			IMAPHost: "imap.primary.example", IMAPPort: 993, IMAPUsername: "alice",
+			SMTPHost: "smtp.primary.example", SMTPPort: 465, SMTPTLS: store.SMTPTLSImplicit, SMTPUsername: "alice",
+			MaxSendsPerHour: 10, MaxSendsPerDay: 50,
+		})
+		seedCredential(t, st, sealer, alice, mail.IMAPCredentialKey("primary"), "imap-pw")
+		seedCredential(t, st, sealer, alice, mail.SMTPCredentialKey("primary"), "smtp-pw")
+
+		pdfRaw := []byte("%PDF-1.4\nValid")
+		sum := sha256.Sum256(pdfRaw)
+		st.SeedIndexedMail(alice, store.IndexedEmailInput{
+			Account: "primary", Folder: "INBOX", UIDValidity: 55, UID: 30, MessageID: "<src-30@example.com>",
+			Subject: "Source", SentAt: time.Now(),
+			Attachments: []store.IndexedAttachmentInput{{
+				PartID: "1.2", Filename: "doc.pdf", MIMEType: "application/pdf", SizeBytes: int64(len(pdfRaw)),
+				ContentSHA256: hex.EncodeToString(sum[:]), ExtractionStatus: store.AttachmentStatusOK, ExtractedText: "Valid",
+			}},
+		})
+
+		prov := &testutil.FakeMailProvider{
+			OnFetchAttachments: onFetch,
+			OnSend:             onSend,
+		}
+		reg := registerMailTools(t, st, sealer, prov, time.Now)
+		gate := approval.New(st, reg, time.Hour)
+		sendTool, _ := reg.Lookup("mail_send")
+		ctx := identity.WithUser(context.Background(), alice)
+		action, err := gate.Propose(ctx, alice, sendTool, json.RawMessage(`{
+			"account":"primary","to":["bob@example.com"],"subject":"Forward","body":"Attached.",
+			"attachments":[{"source_folder":"INBOX","uid":30,"part_id":"1.2"}]
+		}`))
+		if err != nil {
+			t.Fatalf("Propose: %v", err)
+		}
+		return st, prov, gate, action
+	}
+
+	const alice = identity.UserID(1)
+	ctx := identity.WithUser(context.Background(), alice)
+	pdfRaw := []byte("%PDF-1.4\nValid")
+
+	t.Run("happy path verifies parity and sends multipart SMTP once", func(t *testing.T) {
+		_, prov, gate, act := setup(t, func(context.Context, mail.IMAPConfig, mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error) {
+			return []mail.FetchedAttachment{{
+				Folder: "INBOX", UIDValidity: 55, UID: 30, MessageID: "<src-30@example.com>",
+				PartID: "1.2", Filename: "doc.pdf", MIMEType: "application/pdf", SizeBytes: int64(len(pdfRaw)), Raw: pdfRaw,
+			}}, nil
+		}, nil)
+		res, err := gate.Decide(ctx, alice, act.ID, approval.Approve)
+		if err != nil || res.State != store.PendingExecuted {
+			t.Fatalf("Decide = (%+v, %v), want PendingExecuted", res, err)
+		}
+		sends := prov.SendCalls()
+		if len(sends) != 1 || !strings.Contains(string(sends[0].Req.Raw), "multipart/mixed") {
+			t.Fatalf("expected 1 multipart SMTP send, got %+v", sends)
+		}
+	})
+
+	failCases := []struct {
+		name       string
+		onFetch    func(context.Context, mail.IMAPConfig, mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error)
+		onSend     func(context.Context, mail.SMTPConfig, mail.SendRequest) (mail.SendResult, error)
+		wantReason string
+		wantSends  int
+	}{
+		{
+			name: "uidvalidity changed",
+			onFetch: func(context.Context, mail.IMAPConfig, mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error) {
+				return nil, mail.ErrUIDValidityMismatch
+			},
+			wantReason: "source_uidvalidity_mismatch",
+		},
+		{
+			name: "source expunged",
+			onFetch: func(context.Context, mail.IMAPConfig, mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error) {
+				return nil, mail.ErrAttachmentNotFound
+			},
+			wantReason: "source_not_found",
+		},
+		{
+			name: "digest drifted",
+			onFetch: func(context.Context, mail.IMAPConfig, mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error) {
+				return []mail.FetchedAttachment{{
+					Folder: "INBOX", UIDValidity: 55, UID: 30, MessageID: "<src-30@example.com>",
+					PartID: "1.2", Filename: "doc.pdf", MIMEType: "application/pdf", SizeBytes: 14, Raw: []byte("DIFFERENT BYTE"),
+				}}, nil
+			},
+			wantReason: "source_integrity_mismatch",
+		},
+		{
+			name: "attachment cap exceeded",
+			onFetch: func(context.Context, mail.IMAPConfig, mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error) {
+				return nil, mail.ErrAttachmentTooLarge
+			},
+			wantReason: "attachment_cap_exceeded",
+		},
+		{
+			name: "target smtp rejected 552",
+			onFetch: func(context.Context, mail.IMAPConfig, mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error) {
+				return []mail.FetchedAttachment{{
+					Folder: "INBOX", UIDValidity: 55, UID: 30, MessageID: "<src-30@example.com>",
+					PartID: "1.2", Filename: "doc.pdf", MIMEType: "application/pdf", SizeBytes: int64(len(pdfRaw)), Raw: pdfRaw,
+				}}, nil
+			},
+			onSend: func(context.Context, mail.SMTPConfig, mail.SendRequest) (mail.SendResult, error) {
+				return mail.SendResult{}, errors.New("smtp send: 552 5.3.4 Message size exceeds fixed limit")
+			},
+			wantReason: "target_smtp_rejected",
+			wantSends:  1,
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, prov, gate, act := setup(t, tc.onFetch, tc.onSend)
+			res, err := gate.Decide(ctx, alice, act.ID, approval.Approve)
+			if err == nil || res.State != store.PendingFailed {
+				t.Fatalf("Decide = (%+v, %v), want PendingFailed with error", res, err)
+			}
+			var fr codedFailReason
+			if !errors.As(err, &fr) || fr.FailureReason() != tc.wantReason {
+				t.Errorf("err FailureReason = %v, want %q", err, tc.wantReason)
+			}
+			if len(prov.SendCalls()) != tc.wantSends {
+				t.Errorf("SMTP SendCalls = %d, want %d", len(prov.SendCalls()), tc.wantSends)
+			}
+		})
+	}
+}
+
+func TestPreUpgradeZeroAttachmentPendingMailSendStillExecutes(t *testing.T) {
+	st := testutil.NewFakeStore()
+	sealer := testSealer(t)
+	prov := &testutil.FakeMailProvider{}
+	const alice = identity.UserID(1)
+
+	seedAccount(t, st, alice, store.MailAccount{
+		Account: "primary", Role: store.MailRolePersonal, Address: "alice@example.com", DisplayName: "Alice",
+		SMTPHost: "smtp.primary.example", SMTPPort: 465, SMTPTLS: store.SMTPTLSImplicit, SMTPUsername: "alice",
+		MaxSendsPerHour: 10, MaxSendsPerDay: 50,
+	})
+	seedCredential(t, st, sealer, alice, mail.SMTPCredentialKey("primary"), "smtp-pw")
+
+	reg := registerMailTools(t, st, sealer, prov, time.Now)
+	gate := approval.New(st, reg, time.Hour)
+	ctx := identity.WithUser(context.Background(), alice)
+
+	legacyArgs := json.RawMessage(`{"account":"primary","to":["bob@example.com"],"subject":"Pre-upgrade","body":"Plain text"}`)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	err := st.ProposeAction(ctx, alice, store.PendingAction{
+		ID:        "pre-upgrade-mail-send",
+		ToolName:  "mail_send",
+		ArgsJSON:  legacyArgs,
+		BoundJSON: nil,
+		ArgsHash:  approval.ArgsHash(alice, "mail_send", legacyArgs),
+		Preview:   "Send email",
+		State:     store.PendingProposed,
+		CreatedAt: now,
+		ExpiresAt: now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("ProposeAction legacy: %v", err)
+	}
+
+	res, err := gate.Decide(ctx, alice, "pre-upgrade-mail-send", approval.Approve)
+	if err != nil || res.State != store.PendingExecuted {
+		t.Fatalf("Decide pre-upgrade = (%+v, %v), want PendingExecuted", res, err)
+	}
+	sends := prov.SendCalls()
+	if len(sends) != 1 || strings.Contains(string(sends[0].Req.Raw), "multipart/mixed") {
+		t.Fatalf("expected 1 single-part SMTP send, got %+v", sends)
 	}
 }

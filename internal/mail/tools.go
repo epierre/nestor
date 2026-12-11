@@ -3,7 +3,10 @@ package mail
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -96,8 +99,8 @@ func Tools(st Store, sealer *credentials.Sealer, provider Provider, loc *time.Lo
 			sem:       sem,
 		},
 		&updateLabelsTool{st: st, sealer: sealer, provider: provider},
-		&createDraftTool{st: st, sealer: sealer, provider: provider, now: now},
-		&sendTool{st: st, sealer: sealer, provider: provider, now: now, locker: locker},
+		&createDraftTool{st: st, sealer: sealer, provider: provider, now: now, sem: sem},
+		&sendTool{st: st, sealer: sealer, provider: provider, now: now, locker: locker, sem: sem},
 	}
 }
 
@@ -514,14 +517,42 @@ func (t *updateLabelsTool) Execute(ctx context.Context, args json.RawMessage) (t
 	return tools.Result{Content: fmt.Sprintf("Updated labels on UID %d (%s/%s): %s", a.UID, SanitizeText(acct.Account), SanitizeText(folder), strings.Join(kws, ", "))}, nil
 }
 
+const attachmentRefSchemaJSON = `{
+	"type": "array",
+	"maxItems": 10,
+	"items": {
+		"type": "object",
+		"properties": {
+			"source_account": {"type": "string", "minLength": 1, "maxLength": 32},
+			"source_folder": {"type": "string", "minLength": 1, "maxLength": 200},
+			"uidvalidity": {"type": "integer", "minimum": 1},
+			"uid": {"type": "integer", "minimum": 1},
+			"part_id": {"type": "string", "minLength": 1, "maxLength": 128},
+			"rename_to": {"type": "string", "minLength": 1, "maxLength": 255}
+		},
+		"required": ["source_folder", "uid", "part_id"],
+		"additionalProperties": false
+	}
+}`
+
+type attachmentRefArg struct {
+	SourceAccount string `json:"source_account"`
+	SourceFolder  string `json:"source_folder"`
+	UIDValidity   uint32 `json:"uidvalidity"`
+	UID           uint32 `json:"uid"`
+	PartID        string `json:"part_id"`
+	RenameTo      string `json:"rename_to"`
+}
+
 type composeArgs struct {
-	Account    string   `json:"account"`
-	To         []string `json:"to"`
-	Cc         []string `json:"cc"`
-	Subject    string   `json:"subject"`
-	Body       string   `json:"body"`
-	InReplyTo  string   `json:"in_reply_to"`
-	References []string `json:"references"`
+	Account     string             `json:"account"`
+	To          []string           `json:"to"`
+	Cc          []string           `json:"cc"`
+	Subject     string             `json:"subject"`
+	Body        string             `json:"body"`
+	InReplyTo   string             `json:"in_reply_to"`
+	References  []string           `json:"references"`
+	Attachments []attachmentRefArg `json:"attachments"`
 }
 
 type createDraftTool struct {
@@ -529,14 +560,15 @@ type createDraftTool struct {
 	sealer   *credentials.Sealer
 	provider Provider
 	now      func() time.Time
+	sem      chan struct{}
 }
 
 func (t *createDraftTool) Name() string { return "mail_create_draft" }
 func (t *createDraftTool) Description() string {
-	return "Creates a threaded email draft in the mailbox's Drafts folder without sending it."
+	return "Creates a threaded email draft (optionally attaching up to 10 existing MIME parts up to 25 MiB total decoded) in the mailbox's Drafts folder without sending it."
 }
 func (t *createDraftTool) Schema() json.RawMessage {
-	return json.RawMessage(`{
+	return json.RawMessage(fmt.Sprintf(`{
 		"type": "object",
 		"properties": {
 			"account": {"type": "string", "minLength": 1, "maxLength": 32},
@@ -545,11 +577,12 @@ func (t *createDraftTool) Schema() json.RawMessage {
 			"subject": {"type": "string", "minLength": 1, "maxLength": 255},
 			"body": {"type": "string", "minLength": 1},
 			"in_reply_to": {"type": "string", "minLength": 5, "maxLength": 255},
-			"references": {"type": "array", "items": {"type": "string", "minLength": 5, "maxLength": 255}, "maxItems": 20}
+			"references": {"type": "array", "items": {"type": "string", "minLength": 5, "maxLength": 255}, "maxItems": 20},
+			"attachments": %s
 		},
 		"required": ["to", "subject", "body"],
 		"additionalProperties": false
-	}`)
+	}`, attachmentRefSchemaJSON))
 }
 func (t *createDraftTool) Risk() tools.Risk { return tools.RiskReversible }
 func (t *createDraftTool) Preview(json.RawMessage) (string, error) {
@@ -568,6 +601,9 @@ func (t *createDraftTool) Execute(ctx context.Context, args json.RawMessage) (to
 	if err := decodeArgs(args, &a); err != nil {
 		return tools.Result{}, err
 	}
+	if len(a.Attachments) > MaxAttachmentsPerMessage {
+		return tools.Result{}, fmt.Errorf("%w: at most %d attachments allowed", tools.ErrValidation, MaxAttachmentsPerMessage)
+	}
 	acct, err := resolveAccount(ctx, t.st, user, a.Account)
 	if err != nil {
 		return tools.Result{}, err
@@ -576,7 +612,7 @@ func (t *createDraftTool) Execute(ctx context.Context, args json.RawMessage) (to
 	if err != nil {
 		return tools.Result{}, err
 	}
-	raw, msgID, _, err := ComposeMessage(ComposeInput{
+	composeIn := ComposeInput{
 		FromAddress: acct.Address,
 		FromName:    acct.DisplayName,
 		To:          a.To,
@@ -586,7 +622,21 @@ func (t *createDraftTool) Execute(ctx context.Context, args json.RawMessage) (to
 		InReplyTo:   a.InReplyTo,
 		References:  a.References,
 		Date:        t.now().UTC(),
-	})
+	}
+	var attachedNames []string
+	if len(a.Attachments) > 0 {
+		if _, err := ValidateComposeInput(composeIn); err != nil {
+			return tools.Result{}, err
+		}
+		atts, names, err := fetchDraftAttachments(ctx, t.st, t.sealer, t.provider, t.sem, user, acct.Account, a.Attachments)
+		if err != nil {
+			return tools.Result{}, err
+		}
+		composeIn.Attachments = atts
+		attachedNames = names
+	}
+	raw, msgID, _, err := ComposeMessage(composeIn)
+	composeIn.Attachments = nil
 	if err != nil {
 		return tools.Result{}, err
 	}
@@ -594,10 +644,51 @@ func (t *createDraftTool) Execute(ctx context.Context, args json.RawMessage) (to
 	if err != nil {
 		return tools.Result{}, err
 	}
-	if res.UID > 0 {
-		return tools.Result{Content: fmt.Sprintf("Saved draft in %s (account: %s, uid: %d, message_id: %s)", SanitizeText(res.Folder), SanitizeText(acct.Account), res.UID, SanitizeText(msgID))}, nil
+	attSuffix := ""
+	if len(attachedNames) > 0 {
+		attSuffix = fmt.Sprintf(", attachments: %d (%s)", len(attachedNames), strings.Join(attachedNames, ", "))
 	}
-	return tools.Result{Content: fmt.Sprintf("Saved draft in %s (account: %s, message_id: %s)", SanitizeText(res.Folder), SanitizeText(acct.Account), SanitizeText(msgID))}, nil
+	if res.UID > 0 {
+		return tools.Result{Content: fmt.Sprintf("Saved draft in %s (account: %s, uid: %d, message_id: %s%s)", SanitizeText(res.Folder), SanitizeText(acct.Account), res.UID, SanitizeText(msgID), attSuffix)}, nil
+	}
+	return tools.Result{Content: fmt.Sprintf("Saved draft in %s (account: %s, message_id: %s%s)", SanitizeText(res.Folder), SanitizeText(acct.Account), SanitizeText(msgID), attSuffix)}, nil
+}
+
+type sendFailureError struct {
+	reason string
+	err    error
+}
+
+func (e *sendFailureError) Error() string {
+	return e.err.Error()
+}
+
+func (e *sendFailureError) Unwrap() error {
+	return e.err
+}
+
+func (e *sendFailureError) FailureReason() string {
+	return e.reason
+}
+
+type boundAttachment struct {
+	SourceAccount     string `json:"source_account"`
+	SourceFolder      string `json:"source_folder"`
+	UIDValidity       uint32 `json:"uidvalidity"`
+	UID               uint32 `json:"uid"`
+	PartID            string `json:"part_id"`
+	MessageID         string `json:"message_id,omitempty"`
+	OrigFilename      string `json:"orig_filename"`
+	MIMEType          string `json:"mime_type"`
+	EncodedSizeBytes  int64  `json:"encoded_size_bytes"`
+	ContentSHA256     string `json:"content_sha256,omitempty"`
+	RenameTo          string `json:"rename_to,omitempty"`
+	EffectiveFilename string `json:"effective_filename"`
+}
+
+type boundSendPayload struct {
+	TargetAccount string            `json:"target_account"`
+	Attachments   []boundAttachment `json:"attachments,omitempty"`
 }
 
 type sendTool struct {
@@ -606,14 +697,15 @@ type sendTool struct {
 	provider Provider
 	now      func() time.Time
 	locker   *sendLocker
+	sem      chan struct{}
 }
 
 func (t *sendTool) Name() string { return "mail_send" }
 func (t *sendTool) Description() string {
-	return "Sends a personal email via SMTP. Always requires explicit owner approval via Telegram first."
+	return "Sends a personal email via SMTP (optionally attaching up to 10 existing email MIME parts up to 25 MiB total decoded). Always requires explicit owner approval via Telegram first."
 }
 func (t *sendTool) Schema() json.RawMessage {
-	return json.RawMessage(`{
+	return json.RawMessage(fmt.Sprintf(`{
 		"type": "object",
 		"properties": {
 			"account": {"type": "string", "minLength": 1, "maxLength": 32},
@@ -622,11 +714,12 @@ func (t *sendTool) Schema() json.RawMessage {
 			"subject": {"type": "string", "minLength": 1, "maxLength": 255},
 			"body": {"type": "string", "minLength": 1},
 			"in_reply_to": {"type": "string", "minLength": 5, "maxLength": 255},
-			"references": {"type": "array", "items": {"type": "string", "minLength": 5, "maxLength": 255}, "maxItems": 20}
+			"references": {"type": "array", "items": {"type": "string", "minLength": 5, "maxLength": 255}, "maxItems": 20},
+			"attachments": %s
 		},
 		"required": ["to", "subject", "body"],
 		"additionalProperties": false
-	}`)
+	}`, attachmentRefSchemaJSON))
 }
 func (t *sendTool) Risk() tools.Risk { return tools.RiskCritical }
 func (t *sendTool) EnabledFor(ctx context.Context, user identity.UserID) bool {
@@ -640,20 +733,31 @@ func (t *sendTool) Preview(args json.RawMessage) (string, error) {
 }
 
 func (t *sendTool) PreviewFor(ctx context.Context, args json.RawMessage) (string, error) {
-	user, err := identity.UserFrom(ctx)
+	b, err := t.BindProposal(ctx, args)
 	if err != nil {
 		return "", err
+	}
+	return b.Preview, nil
+}
+
+func (t *sendTool) BindProposal(ctx context.Context, args json.RawMessage) (tools.ProposalBinding, error) {
+	user, err := identity.UserFrom(ctx)
+	if err != nil {
+		return tools.ProposalBinding{}, err
 	}
 	var a composeArgs
 	if err := decodeArgs(args, &a); err != nil {
-		return "", err
+		return tools.ProposalBinding{}, err
+	}
+	if len(a.Attachments) > MaxAttachmentsPerMessage {
+		return tools.ProposalBinding{}, fmt.Errorf("%w: at most %d attachments allowed", tools.ErrValidation, MaxAttachmentsPerMessage)
 	}
 	acct, err := resolveAccount(ctx, t.st, user, a.Account)
 	if err != nil {
-		return "", err
+		return tools.ProposalBinding{}, err
 	}
 	if _, err := OpenSMTPConfig(ctx, t.st, t.sealer, user, acct); err != nil {
-		return "", err
+		return tools.ProposalBinding{}, err
 	}
 	v, err := ValidateComposeInput(ComposeInput{
 		FromAddress: acct.Address,
@@ -667,7 +771,26 @@ func (t *sendTool) PreviewFor(ctx context.Context, args json.RawMessage) (string
 		Date:        t.now().UTC(),
 	})
 	if err != nil {
-		return "", err
+		return tools.ProposalBinding{}, err
+	}
+
+	var (
+		boundAtts []boundAttachment
+		boundJSON json.RawMessage
+	)
+	if len(a.Attachments) > 0 {
+		boundAtts, err = bindSendAttachments(ctx, t.st, t.sealer, t.provider, user, acct.Account, a.Attachments)
+		if err != nil {
+			return tools.ProposalBinding{}, err
+		}
+		rawBound, err := json.Marshal(boundSendPayload{
+			TargetAccount: acct.Account,
+			Attachments:   boundAtts,
+		})
+		if err != nil {
+			return tools.ProposalBinding{}, fmt.Errorf("marshal bound attachment metadata: %w", err)
+		}
+		boundJSON = json.RawMessage(rawBound)
 	}
 
 	var b strings.Builder
@@ -681,11 +804,34 @@ func (t *sendTool) PreviewFor(ctx context.Context, args json.RawMessage) (string
 	if v.InReplyTo != "" {
 		fmt.Fprintf(&b, "\nIn-Reply-To: <%s>", SanitizeText(v.InReplyTo))
 	}
+	if len(boundAtts) > 0 {
+		fmt.Fprintf(&b, "\nAttachments (%d):", len(boundAtts))
+		for _, ba := range boundAtts {
+			origLabel := ba.OrigFilename
+			if origLabel == "" {
+				origLabel = "(unnamed)"
+			}
+			renameNote := ""
+			if ba.RenameTo != "" && ba.EffectiveFilename != origLabel {
+				renameNote = fmt.Sprintf(" [renamed from %s]", origLabel)
+			}
+			fmt.Fprintf(&b, "\n- %s%s (%s, %s, from %s/%s uid=%d uv=%d part=%s)",
+				ba.EffectiveFilename, renameNote, ba.MIMEType, formatHumanBytes(ba.EncodedSizeBytes),
+				ba.SourceAccount, ba.SourceFolder, ba.UID, ba.UIDValidity, ba.PartID)
+		}
+	}
 	fmt.Fprintf(&b, "\n\n%s", v.Body)
-	return b.String(), nil
+	return tools.ProposalBinding{
+		Preview:   b.String(),
+		BoundJSON: boundJSON,
+	}, nil
 }
 
 func (t *sendTool) Execute(ctx context.Context, args json.RawMessage) (tools.Result, error) {
+	return t.ExecuteBound(ctx, args, nil)
+}
+
+func (t *sendTool) ExecuteBound(ctx context.Context, args, bound json.RawMessage) (tools.Result, error) {
 	user, err := identity.UserFrom(ctx)
 	if err != nil {
 		return tools.Result{}, err
@@ -724,7 +870,7 @@ func (t *sendTool) Execute(ctx context.Context, args json.RawMessage) (tools.Res
 		return tools.Result{}, fmt.Errorf("daily send limit reached for account %q (%d/%d in the last 24 hours)", acct.Account, dayCount, acct.MaxSendsPerDay)
 	}
 
-	raw, msgID, rcpts, err := ComposeMessage(ComposeInput{
+	composeIn := ComposeInput{
 		FromAddress: acct.Address,
 		FromName:    acct.DisplayName,
 		To:          a.To,
@@ -734,8 +880,49 @@ func (t *sendTool) Execute(ctx context.Context, args json.RawMessage) (tools.Res
 		InReplyTo:   a.InReplyTo,
 		References:  a.References,
 		Date:        now,
-	})
+	}
+
+	var attachedNames []string
+	trimmedBound := bytes.TrimSpace(bound)
+	if len(trimmedBound) == 0 {
+		if len(a.Attachments) > 0 {
+			return tools.Result{}, &sendFailureError{
+				reason: "source_integrity_mismatch",
+				err:    errors.New("mail_send with attachments requires bound proposal metadata"),
+			}
+		}
+	} else {
+		var payload boundSendPayload
+		dec := json.NewDecoder(bytes.NewReader(trimmedBound))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&payload); err != nil {
+			return tools.Result{}, &sendFailureError{
+				reason: "source_integrity_mismatch",
+				err:    fmt.Errorf("decode bound metadata: %w", err),
+			}
+		}
+		if payload.TargetAccount != acct.Account || len(payload.Attachments) != len(a.Attachments) || len(payload.Attachments) > MaxAttachmentsPerMessage {
+			return tools.Result{}, &sendFailureError{
+				reason: "source_integrity_mismatch",
+				err:    errors.New("bound attachment metadata does not match approved proposal"),
+			}
+		}
+		if len(payload.Attachments) > 0 {
+			atts, names, err := fetchVerifiedBoundAttachments(ctx, t.st, t.sealer, t.provider, t.sem, user, payload.Attachments)
+			if err != nil {
+				return tools.Result{}, err
+			}
+			composeIn.Attachments = atts
+			attachedNames = names
+		}
+	}
+
+	raw, msgID, rcpts, err := ComposeMessage(composeIn)
+	composeIn.Attachments = nil
 	if err != nil {
+		if errors.Is(err, ErrAttachmentTooLarge) {
+			return tools.Result{}, &sendFailureError{reason: "attachment_cap_exceeded", err: err}
+		}
 		return tools.Result{}, err
 	}
 
@@ -746,7 +933,7 @@ func (t *sendTool) Execute(ctx context.Context, args json.RawMessage) (tools.Res
 		MessageID:  msgID,
 	})
 	if err != nil {
-		return tools.Result{}, err
+		return tools.Result{}, &sendFailureError{reason: "target_smtp_rejected", err: err}
 	}
 	if err := t.st.RecordMailSend(ctx, user, acct.Account, now); err != nil {
 		slog.ErrorContext(ctx, "record mail send failed after smtp submission", "account", acct.Account, "error", err)
@@ -755,5 +942,454 @@ func (t *sendTool) Execute(ctx context.Context, args json.RawMessage) (tools.Res
 	if sentID == "" {
 		sentID = msgID
 	}
+	if len(attachedNames) > 0 {
+		return tools.Result{Content: fmt.Sprintf("Sent email from %s to %s (message_id: %s, attachments: %d (%s))", SanitizeText(acct.Address), SanitizeText(strings.Join(rcpts, ", ")), SanitizeText(sentID), len(attachedNames), strings.Join(attachedNames, ", "))}, nil
+	}
 	return tools.Result{Content: fmt.Sprintf("Sent email from %s to %s (message_id: %s)", SanitizeText(acct.Address), SanitizeText(strings.Join(rcpts, ", ")), SanitizeText(sentID))}, nil
+}
+
+type resolvedSourceRef struct {
+	origIndex   int
+	account     store.MailAccount
+	imapCfg     IMAPConfig
+	folder      string
+	uidvalidity uint32
+	uid         uint32
+	partID      string
+	renameTo    string
+}
+
+type folderGroupKey struct {
+	account string
+	folder  string
+}
+
+func resolveSourceRefs(
+	ctx context.Context,
+	st Store,
+	sealer *credentials.Sealer,
+	user identity.UserID,
+	defaultAccount string,
+	refs []attachmentRefArg,
+) ([]resolvedSourceRef, error) {
+	if len(refs) > MaxAttachmentsPerMessage {
+		return nil, fmt.Errorf("%w: at most %d attachments allowed", tools.ErrValidation, MaxAttachmentsPerMessage)
+	}
+	acctCache := make(map[string]store.MailAccount)
+	cfgCache := make(map[string]IMAPConfig)
+	out := make([]resolvedSourceRef, len(refs))
+
+	for i, ref := range refs {
+		if ref.UID == 0 {
+			return nil, fmt.Errorf("%w: attachment[%d] uid must be >= 1", tools.ErrValidation, i)
+		}
+		if strings.TrimSpace(ref.SourceFolder) == "" {
+			return nil, fmt.Errorf("%w: attachment[%d] source_folder is required", tools.ErrValidation, i)
+		}
+		folder, err := normalizeFolder(ref.SourceFolder)
+		if err != nil {
+			return nil, err
+		}
+		partID := strings.TrimSpace(ref.PartID)
+		if _, err := parsePartPath(partID); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(ref.RenameTo) != "" {
+			if _, err := SanitizeAttachmentFilename(ref.RenameTo, "placeholder", partID, ""); err != nil {
+				return nil, err
+			}
+		}
+		srcSlug := strings.TrimSpace(ref.SourceAccount)
+		if srcSlug == "" {
+			srcSlug = defaultAccount
+		}
+		acct, ok := acctCache[srcSlug]
+		if !ok {
+			acct, err = resolveAccount(ctx, st, user, srcSlug)
+			if err != nil {
+				return nil, err
+			}
+			cfg, err := OpenIMAPConfig(ctx, st, sealer, user, acct)
+			if err != nil {
+				return nil, err
+			}
+			acctCache[srcSlug] = acct
+			cfgCache[srcSlug] = cfg
+		}
+		out[i] = resolvedSourceRef{
+			origIndex:   i,
+			account:     acct,
+			imapCfg:     cfgCache[srcSlug],
+			folder:      folder,
+			uidvalidity: ref.UIDValidity,
+			uid:         ref.UID,
+			partID:      partID,
+			renameTo:    ref.RenameTo,
+		}
+	}
+	return out, nil
+}
+
+func fetchDraftAttachments(
+	ctx context.Context,
+	st Store,
+	sealer *credentials.Sealer,
+	provider Provider,
+	sem chan struct{},
+	user identity.UserID,
+	defaultAccount string,
+	refs []attachmentRefArg,
+) ([]ComposeAttachment, []string, error) {
+	resolved, err := resolveSourceRefs(ctx, st, sealer, user, defaultAccount, refs)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := acquireAttachmentSlot(ctx, sem); err != nil {
+		return nil, nil, err
+	}
+	defer releaseAttachmentSlot(sem)
+
+	var groupOrder []folderGroupKey
+	groups := make(map[folderGroupKey][]resolvedSourceRef)
+	for _, r := range resolved {
+		k := folderGroupKey{account: r.account.Account, folder: r.folder}
+		if _, exists := groups[k]; !exists {
+			groupOrder = append(groupOrder, k)
+		}
+		groups[k] = append(groups[k], r)
+	}
+
+	composeAtts := make([]ComposeAttachment, len(refs))
+	names := make([]string, len(refs))
+	var totalDecoded int64
+
+	for _, gk := range groupOrder {
+		grp := groups[gk]
+		items := make([]FetchAttachmentsItem, len(grp))
+		for i, r := range grp {
+			items[i] = FetchAttachmentsItem{
+				ExpectedUIDValidity: r.uidvalidity,
+				UID:                 r.uid,
+				PartID:              r.partID,
+			}
+		}
+		remaining := MaxTotalAttachmentBytes - totalDecoded
+		if remaining < 0 {
+			remaining = 0
+		}
+		fetchedList, err := provider.FetchAttachments(ctx, grp[0].imapCfg, FetchAttachmentsRequest{
+			Folder:        gk.folder,
+			Items:         items,
+			MaxTotalBytes: remaining,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(fetchedList) != len(grp) {
+			return nil, nil, fmt.Errorf("fetch attachments returned %d items, want %d", len(fetchedList), len(grp))
+		}
+		for i, fa := range fetchedList {
+			r := grp[i]
+			if fa.TooLarge {
+				return nil, nil, ErrAttachmentTooLarge
+			}
+			totalDecoded += int64(len(fa.Raw))
+			if totalDecoded > MaxTotalAttachmentBytes {
+				return nil, nil, ErrAttachmentTooLarge
+			}
+			normMIME := NormalizeAttachmentMIME(fa.MIMEType)
+			effName, err := SanitizeAttachmentFilename(r.renameTo, fa.Filename, fa.PartID, normMIME)
+			if err != nil {
+				return nil, nil, err
+			}
+			composeAtts[r.origIndex] = ComposeAttachment{
+				Filename: effName,
+				MIMEType: normMIME,
+				Data:     fa.Raw,
+			}
+			names[r.origIndex] = effName
+		}
+	}
+	return composeAtts, names, nil
+}
+
+func bindSendAttachments(
+	ctx context.Context,
+	st Store,
+	sealer *credentials.Sealer,
+	provider Provider,
+	user identity.UserID,
+	defaultAccount string,
+	refs []attachmentRefArg,
+) ([]boundAttachment, error) {
+	resolved, err := resolveSourceRefs(ctx, st, sealer, user, defaultAccount, refs)
+	if err != nil {
+		return nil, err
+	}
+
+	type msgCacheKey struct {
+		account     string
+		folder      string
+		uidvalidity uint32
+		uid         uint32
+	}
+	idxCache := make(map[msgCacheKey]*store.IndexedMessageMeta)
+	imapCache := make(map[msgCacheKey]*MessageDetail)
+
+	out := make([]boundAttachment, len(resolved))
+	for i, r := range resolved {
+		ck := msgCacheKey{account: r.account.Account, folder: r.folder, uidvalidity: r.uidvalidity, uid: r.uid}
+
+		var (
+			resolvedUV    uint32
+			resolvedMsgID string
+			origFilename  string
+			mimeType      string
+			sizeBytes     int64
+			contentSHA256 string
+			matchedFromDB bool
+		)
+
+		metaPtr, cachedDB := idxCache[ck]
+		if !cachedDB {
+			meta, err := st.GetIndexedMessageAttachmentMeta(ctx, user, r.account.Account, r.folder, r.uidvalidity, r.uid)
+			if err != nil && !errors.Is(err, store.ErrIndexedEmailNotFound) {
+				// Preserve DB/scoping failures unwrapped so agent.go treats them as fatal store errors.
+				return nil, err
+			}
+			if err == nil {
+				mCopy := meta
+				metaPtr = &mCopy
+			}
+			idxCache[ck] = metaPtr
+		}
+		if metaPtr != nil && metaPtr.UIDValidity > 0 {
+			for _, att := range metaPtr.Attachments {
+				if att.PartID == r.partID && att.ContentSHA256 != "" {
+					resolvedUV = metaPtr.UIDValidity
+					resolvedMsgID = metaPtr.RFCMessageID
+					origFilename = SanitizeText(att.Filename)
+					mimeType = att.MIMEType
+					sizeBytes = att.SizeBytes
+					contentSHA256 = att.ContentSHA256
+					matchedFromDB = true
+					break
+				}
+			}
+		}
+
+		if !matchedFromDB {
+			detPtr, cachedIMAP := imapCache[ck]
+			if !cachedIMAP {
+				det, err := provider.ReadMessage(ctx, r.imapCfg, ReadRequest{Folder: r.folder, UID: r.uid})
+				if err != nil {
+					return nil, fmt.Errorf("%w: source attachment lookup (%s/%s uid=%d): %v", tools.ErrValidation, r.account.Account, r.folder, r.uid, err)
+				}
+				dCopy := det
+				detPtr = &dCopy
+				imapCache[ck] = detPtr
+			}
+			if r.uidvalidity != 0 && detPtr.UIDValidity != 0 && detPtr.UIDValidity != r.uidvalidity {
+				return nil, fmt.Errorf("%w: source uidvalidity mismatch (got %d, want %d)", ErrUIDValidityMismatch, detPtr.UIDValidity, r.uidvalidity)
+			}
+			var foundPart *AttachmentMeta
+			for j := range detPtr.Attachments {
+				if detPtr.Attachments[j].PartID == r.partID {
+					foundPart = &detPtr.Attachments[j]
+					break
+				}
+			}
+			if foundPart == nil {
+				return nil, fmt.Errorf("%w: part %q on %s/%s uid %d", ErrAttachmentNotFound, r.partID, r.account.Account, r.folder, r.uid)
+			}
+			resolvedUV = detPtr.UIDValidity
+			if resolvedUV == 0 {
+				resolvedUV = r.uidvalidity
+			}
+			resolvedMsgID = detPtr.MessageID
+			origFilename = SanitizeText(foundPart.Filename)
+			mimeType = foundPart.MIMEType
+			sizeBytes = foundPart.SizeBytes
+		}
+
+		normMIME := NormalizeAttachmentMIME(mimeType)
+		if sizeBytes > proposalWireSizeCeiling(normMIME) {
+			return nil, fmt.Errorf("%w: source attachment %q exceeds 25 MiB limit", ErrAttachmentTooLarge, r.partID)
+		}
+		effName, err := SanitizeAttachmentFilename(r.renameTo, origFilename, r.partID, normMIME)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = boundAttachment{
+			SourceAccount:     r.account.Account,
+			SourceFolder:      r.folder,
+			UIDValidity:       resolvedUV,
+			UID:               r.uid,
+			PartID:            r.partID,
+			MessageID:         SanitizeText(resolvedMsgID),
+			OrigFilename:      origFilename,
+			MIMEType:          normMIME,
+			EncodedSizeBytes:  sizeBytes,
+			ContentSHA256:     contentSHA256,
+			RenameTo:          strings.TrimSpace(r.renameTo),
+			EffectiveFilename: effName,
+		}
+	}
+	return out, nil
+}
+
+func proposalWireSizeCeiling(normMIME string) int64 {
+	if strings.HasPrefix(normMIME, "text/") || normMIME == "message/rfc822" || normMIME == "application/json" {
+		return 80 << 20 // Allows worst-case quoted-printable expansion for 25 MiB text
+	}
+	return 38 << 20 // Allows 25 MiB base64 + CRLFs
+}
+
+func fetchVerifiedBoundAttachments(
+	ctx context.Context,
+	st Store,
+	sealer *credentials.Sealer,
+	provider Provider,
+	sem chan struct{},
+	user identity.UserID,
+	boundAtts []boundAttachment,
+) ([]ComposeAttachment, []string, error) {
+	if err := acquireAttachmentSlot(ctx, sem); err != nil {
+		return nil, nil, err
+	}
+	defer releaseAttachmentSlot(sem)
+
+	type indexedBound struct {
+		idx int
+		b   boundAttachment
+	}
+	var groupOrder []folderGroupKey
+	groups := make(map[folderGroupKey][]indexedBound)
+	for i, b := range boundAtts {
+		k := folderGroupKey{account: b.SourceAccount, folder: b.SourceFolder}
+		if _, exists := groups[k]; !exists {
+			groupOrder = append(groupOrder, k)
+		}
+		groups[k] = append(groups[k], indexedBound{idx: i, b: b})
+	}
+
+	composeAtts := make([]ComposeAttachment, len(boundAtts))
+	names := make([]string, len(boundAtts))
+	var totalDecoded int64
+
+	for _, gk := range groupOrder {
+		grp := groups[gk]
+		srcAcct, err := resolveAccount(ctx, st, user, gk.account)
+		if err != nil {
+			return nil, nil, &sendFailureError{reason: "source_not_found", err: err}
+		}
+		imapCfg, err := OpenIMAPConfig(ctx, st, sealer, user, srcAcct)
+		if err != nil {
+			return nil, nil, &sendFailureError{reason: "source_imap_error", err: err}
+		}
+		items := make([]FetchAttachmentsItem, len(grp))
+		for i, ib := range grp {
+			items[i] = FetchAttachmentsItem{
+				ExpectedUIDValidity: ib.b.UIDValidity,
+				UID:                 ib.b.UID,
+				PartID:              ib.b.PartID,
+			}
+		}
+		remaining := MaxTotalAttachmentBytes - totalDecoded
+		if remaining < 0 {
+			remaining = 0
+		}
+		fetchedList, err := provider.FetchAttachments(ctx, imapCfg, FetchAttachmentsRequest{
+			Folder:        gk.folder,
+			Items:         items,
+			MaxTotalBytes: remaining,
+		})
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrUIDValidityMismatch):
+				return nil, nil, &sendFailureError{reason: "source_uidvalidity_mismatch", err: err}
+			case errors.Is(err, ErrAttachmentNotFound), errors.Is(err, ErrMessageNotFound):
+				return nil, nil, &sendFailureError{reason: "source_not_found", err: err}
+			case errors.Is(err, ErrAttachmentTooLarge):
+				return nil, nil, &sendFailureError{reason: "attachment_cap_exceeded", err: err}
+			default:
+				return nil, nil, &sendFailureError{reason: "source_imap_error", err: err}
+			}
+		}
+		if len(fetchedList) != len(grp) {
+			return nil, nil, &sendFailureError{
+				reason: "source_imap_error",
+				err:    fmt.Errorf("fetch attachments returned %d items, want %d", len(fetchedList), len(grp)),
+			}
+		}
+		for i, fa := range fetchedList {
+			ib := grp[i]
+			b := ib.b
+			if fa.TooLarge {
+				return nil, nil, &sendFailureError{reason: "attachment_cap_exceeded", err: ErrAttachmentTooLarge}
+			}
+			totalDecoded += int64(len(fa.Raw))
+			if totalDecoded > MaxTotalAttachmentBytes {
+				return nil, nil, &sendFailureError{reason: "attachment_cap_exceeded", err: ErrAttachmentTooLarge}
+			}
+			if b.UIDValidity != 0 && fa.UIDValidity != 0 && fa.UIDValidity != b.UIDValidity {
+				return nil, nil, &sendFailureError{
+					reason: "source_uidvalidity_mismatch",
+					err:    fmt.Errorf("%w: got %d, want %d", ErrUIDValidityMismatch, fa.UIDValidity, b.UIDValidity),
+				}
+			}
+			if fa.PartID != b.PartID {
+				return nil, nil, &sendFailureError{
+					reason: "source_integrity_mismatch",
+					err:    fmt.Errorf("part_id mismatch: got %q, want %q", fa.PartID, b.PartID),
+				}
+			}
+			if b.MessageID != "" && fa.MessageID != "" && wrapMsgID(fa.MessageID) != wrapMsgID(b.MessageID) {
+				return nil, nil, &sendFailureError{
+					reason: "source_integrity_mismatch",
+					err:    fmt.Errorf("message_id mismatch: got %q, want %q", fa.MessageID, b.MessageID),
+				}
+			}
+			if NormalizeAttachmentMIME(fa.MIMEType) != b.MIMEType {
+				return nil, nil, &sendFailureError{
+					reason: "source_integrity_mismatch",
+					err:    fmt.Errorf("mime_type mismatch: got %q, want %q", fa.MIMEType, b.MIMEType),
+				}
+			}
+			if b.EncodedSizeBytes > 0 && fa.SizeBytes > 0 && fa.SizeBytes != b.EncodedSizeBytes {
+				return nil, nil, &sendFailureError{
+					reason: "source_integrity_mismatch",
+					err:    fmt.Errorf("size_bytes mismatch: got %d, want %d", fa.SizeBytes, b.EncodedSizeBytes),
+				}
+			}
+			if b.ContentSHA256 != "" {
+				sum := sha256.Sum256(fa.Raw)
+				gotHex := hex.EncodeToString(sum[:])
+				if gotHex != b.ContentSHA256 {
+					return nil, nil, &sendFailureError{
+						reason: "source_integrity_mismatch",
+						err:    errors.New("source attachment sha256 digest changed after proposal"),
+					}
+				}
+			}
+			composeAtts[ib.idx] = ComposeAttachment{
+				Filename: b.EffectiveFilename,
+				MIMEType: b.MIMEType,
+				Data:     fa.Raw,
+			}
+			names[ib.idx] = b.EffectiveFilename
+		}
+	}
+	return composeAtts, names, nil
+}
+
+func formatHumanBytes(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1<<20:
+		return fmt.Sprintf("%.1f KiB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	}
 }
