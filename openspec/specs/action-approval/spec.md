@@ -7,7 +7,7 @@ approving the exact action that will be executed.
 ## Requirements
 
 ### Requirement: Critical calls become pending actions
-The system SHALL NOT execute a critical tool call when requested; it SHALL normalize empty arguments to `{}`, escape disallowed control and bidirectional characters, enforce a `3900` UTF-16 code unit preview cap before storing or superseding actions, record `rejected` tool calls with `[data]` errors on recoverable preview/validation rejections while keeping store errors fatal, and otherwise store a pending action with user, tool, arguments, hash, preview, and expiry.
+The system SHALL NOT execute a critical tool call when requested; it SHALL normalize empty arguments to `{}`, allow optional `tools.ProposalBinder` tools to freeze server-resolved `bound_json` metadata covered by `ArgsHash` without modifying `args_json`, escape disallowed control and bidirectional characters, enforce a `3900` UTF-16 code unit preview cap before storing or superseding actions, record `rejected` tool calls with `[data]` errors (including sanitized `tools.ErrValidation` causes) on recoverable preview/validation rejections while keeping store errors fatal, and otherwise store a pending action with user, tool, arguments, bound metadata, hash, preview, and expiry.
 
 #### Scenario: Model requests a critical action
 - **WHEN** the model calls `notify_self` with text "Dentist at 3pm" during user A's conversation
@@ -32,6 +32,10 @@ The system SHALL NOT execute a critical tool call when requested; it SHALL norma
 #### Scenario: Store failure during proposal aborts turn
 - **WHEN** persisting a valid critical proposal fails due to a database or store error
 - **THEN** `HandleMessage` aborts with an error instead of returning a `[data]` tool error to the model
+
+#### Scenario: Recoverable validation error in ProposalBinder surfaces sanitized details without aborting turn
+- **WHEN** a `ProposalBinder` tool returns `tools.ErrValidation` (for example, source attachment `part_id` not found or total decoded attachment bytes exceeding `25 MiB`)
+- **THEN** no pending action is stored, a `rejected` `tool_calls` row is recorded, and the model receives the sanitized `[data]` validation cause so the conversation turn continues
 
 ### Requirement: Approval card
 The system SHALL send the approval card only to the action's owner with Approve and Reject controls and a preview from stored arguments (and owner data when needed), visibly escaping disallowed control and bidirectional characters while preserving `\n` and `U+200D` within a `3900` UTF-16 unit cap so cards and notices fit Telegram's `4096`-unit limit, and SHALL retry undelivered cards on the owner's next message while proposed and unexpired.
@@ -76,10 +80,10 @@ The system MUST execute a critical action only in response to an Approve control
 - **THEN** the action remains proposed and nothing is executed
 
 ### Requirement: Approval binds to exact arguments
-The system MUST execute an approved action with the user ID, tool name and arguments stored at proposal time and MUST refuse execution if they no longer match the stored hash.
+The system MUST execute an approved action with the user ID, tool name, exact arguments, and `bound_json` metadata stored at proposal time (preserving 3-tuple `ArgsHash` verification when `bound_json` is null, and invoking `BoundExecutor.ExecuteBound` when implemented), and MUST refuse execution if they no longer match the stored hash.
 
 #### Scenario: Tampered arguments
-- **WHEN** the arguments of a proposed action are modified in the database and its user taps Approve
+- **WHEN** the arguments or `bound_json` metadata of a proposed action are modified in the database and its user taps Approve
 - **THEN** execution is refused, the action becomes failed with an integrity error, and the user is told
 
 ### Requirement: Unguessable action identifiers
@@ -213,3 +217,14 @@ Any `RiskCritical` tool call proposed during an `'email'` conversation SHALL sco
 #### Scenario: Owner rejects or expires trusted-contact meeting card
 - **WHEN** the owner taps Reject on a `propose_trusted_meeting` card or the card expires
 - **THEN** zero calendar events are created and zero confirmation emails are sent to the trusted contact
+
+### Requirement: Asynchronous Telegram callback execution and graceful drain
+The Telegram channel SHALL claim `proposed -> approved` (or apply rejection, expiry, or hash failure) synchronously via `BeginDecision`, SHALL answer the callback query without stalling `getUpdates`, and SHALL execute approved actions asynchronously in a tracked worker drained on shutdown before posting the settled outcome.
+
+#### Scenario: Approved critical send executes asynchronously without blocking Telegram polling
+- **WHEN** user A taps Approve on a proposed `mail_send` action whose execution takes 30 seconds
+- **THEN** `BeginDecision` atomically transitions `proposed -> approved`, `answerCallbackQuery` completes immediately, a second Approve tap immediately receives `"This action is no longer pending"`, subsequent Telegram updates continue processing concurrently, and the settled `"Done: ..."` or `"Failed: ..."` message is posted once the background worker finishes
+
+#### Scenario: Graceful shutdown drains in-flight approved execution before closing store
+- **WHEN** `SIGTERM` is received while an approved `mail_send` execution goroutine is still running
+- **THEN** `telegram.Channel.Wait` blocks shutdown up to the bounded drain deadline until the in-flight execution records its final state in PostgreSQL before closing the database pool
