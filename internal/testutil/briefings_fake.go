@@ -491,8 +491,10 @@ func (s *FakeStore) GetIndexedEmailsByUIDs(ctx context.Context, user identity.Us
 				Filename:         a.att.Filename,
 				MIMEType:         a.att.MIMEType,
 				SizeBytes:        a.att.SizeBytes,
+				ContentSHA256:    a.att.ContentSHA256,
 				ExtractionStatus: a.att.ExtractionStatus,
 				ExtractedText:    a.att.ExtractedText,
+				TextTruncated:    a.att.TextTruncated,
 			})
 		}
 		out = append(out, detail)

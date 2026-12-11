@@ -2,13 +2,18 @@ package sandbox
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/epierre/nestor/internal/obs"
 	"github.com/epierre/nestor/internal/skills"
 )
 
@@ -142,4 +147,200 @@ func TestSandboxdExtractPDFHandler(t *testing.T) {
 			t.Errorf("engine failure = %d, want 502", recFail.Code)
 		}
 	})
+}
+
+type trackingReader struct {
+	data   []byte
+	offset int
+	read   atomic.Bool
+}
+
+func (r *trackingReader) Read(p []byte) (int, error) {
+	r.read.Store(true)
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+type chunkedZeroReader struct {
+	remaining int64
+}
+
+func (r *chunkedZeroReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > r.remaining {
+		n = int(r.remaining)
+	}
+	for i := range n {
+		p[i] = 'a'
+	}
+	r.remaining -= int64(n)
+	return n, nil
+}
+
+func TestPDFHandlerStreamsAfterSlotAcquireAndRejectsOversize(t *testing.T) {
+	t.Run("acquires PDFExtractor.slot before reading request body and respects cancellation", func(t *testing.T) {
+		r, eng, _ := newFixture(t, skills.ScriptLimits{})
+		eng.block = true
+		pdf := &PDFExtractor{Engine: eng, Timeout: 5 * time.Second}
+		h := NewHandler(r, pdf, slog.Default())
+
+		// Hold slot busy with an in-flight extraction.
+		holderDone := make(chan struct{})
+		holderCtx, cancelHolder := context.WithCancel(context.Background())
+		go func() {
+			defer close(holderDone)
+			_, _ = pdf.Extract(holderCtx, []byte("%PDF-1.4\nfirst"))
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			eng.mu.Lock()
+			started := len(eng.started)
+			eng.mu.Unlock()
+			if started == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancelHolder()
+				t.Fatal("first PDF extraction did not start in time")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		// Canceled queued request never calls req.Body.Read and does not leak slot.
+		canceledReader := &trackingReader{data: []byte("%PDF-1.4\ncanceled")}
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		reqCanceled := httptest.NewRequest(http.MethodPost, "/extract-pdf", canceledReader).WithContext(reqCtx)
+		reqCanceled.Header.Set("Content-Type", "application/pdf")
+		recCanceled := httptest.NewRecorder()
+		doneCanceled := make(chan struct{})
+		go func() {
+			defer close(doneCanceled)
+			h.ServeHTTP(recCanceled, reqCanceled)
+		}()
+		time.Sleep(15 * time.Millisecond)
+		if canceledReader.read.Load() {
+			t.Fatal("queued request read body before acquiring PDFExtractor.slot")
+		}
+		cancelReq()
+		<-doneCanceled
+		if canceledReader.read.Load() {
+			t.Fatal("canceled queued request read body after cancellation")
+		}
+
+		// Queued valid request waits on slot before reading body, then proceeds after slot release.
+		secondReader := &trackingReader{data: []byte("%PDF-1.4\nsecond")}
+		reqSecond := httptest.NewRequest(http.MethodPost, "/extract-pdf", secondReader)
+		reqSecond.Header.Set("Content-Type", "application/pdf")
+		recSecond := httptest.NewRecorder()
+		doneSecond := make(chan struct{})
+		go func() {
+			defer close(doneSecond)
+			h.ServeHTTP(recSecond, reqSecond)
+		}()
+		time.Sleep(15 * time.Millisecond)
+		if secondReader.read.Load() {
+			t.Fatal("second request read body while slot was held")
+		}
+
+		eng.mu.Lock()
+		eng.block = false
+		eng.stdoutOut = []byte("ok\n")
+		eng.mu.Unlock()
+		cancelHolder()
+		<-holderDone
+		<-doneSecond
+
+		if !secondReader.read.Load() {
+			t.Error("second request never read body after slot release")
+		}
+		if recSecond.Code != http.StatusOK {
+			t.Errorf("second request status = %d %s, want 200", recSecond.Code, recSecond.Body.String())
+		}
+	})
+
+	t.Run("chunked oversize stream rejects with 413 and removes container", func(t *testing.T) {
+		r, eng, _ := newFixture(t, skills.ScriptLimits{})
+		h := Handler(r, slog.Default())
+
+		req := httptest.NewRequest(http.MethodPost, "/extract-pdf", &chunkedZeroReader{remaining: MaxPDFBytes + 1})
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "application/pdf")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("chunked oversize status = %d %s, want 413", rec.Code, rec.Body.String())
+		}
+		if len(eng.removed) != len(eng.specs) {
+			t.Errorf("removed %v != created specs %d", eng.removed, len(eng.specs))
+		}
+	})
+
+	t.Run("empty stream returns 400 with zero containers created", func(t *testing.T) {
+		r, eng, _ := newFixture(t, skills.ScriptLimits{})
+		h := Handler(r, slog.Default())
+
+		req := httptest.NewRequest(http.MethodPost, "/extract-pdf", &chunkedZeroReader{remaining: 0})
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "application/pdf")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("empty chunked status = %d %s, want 400", rec.Code, rec.Body.String())
+		}
+		if len(eng.specs) != 0 {
+			t.Errorf("created %d containers on empty body, want 0", len(eng.specs))
+		}
+	})
+}
+
+func TestPDFHandlerLogsRequestIDAndOOMExit137(t *testing.T) {
+	r, eng, _ := newFixture(t, skills.ScriptLimits{})
+	eng.exitCode = 137
+	eng.stdoutOut = []byte("CONFIDENTIAL-STDOUT-TEXT")
+	var logs bytes.Buffer
+	logger := slog.New(obs.NewHandler(slog.NewJSONHandler(&logs, nil)))
+	h := Handler(r, logger)
+
+	payloadSecret := "%PDF-1.4\nCONFIDENTIAL-PDF-PAYLOAD\n"
+	req := httptest.NewRequest(http.MethodPost, "/extract-pdf", strings.NewReader(payloadSecret))
+	req.Header.Set("Content-Type", "application/pdf")
+	req.Header.Set("X-Request-Id", "req-pdf-137")
+	req.Header.Set("X-Caller", "nestor")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /extract-pdf = %d %s, want 200 with exit_code=137", rec.Code, rec.Body.String())
+	}
+
+	rawLogs := logs.String()
+	if strings.Contains(rawLogs, "CONFIDENTIAL") {
+		t.Fatalf("logs leaked payload or extracted text:\n%s", rawLogs)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &entry); err != nil {
+		t.Fatalf("decode log JSON %q: %v", rawLogs, err)
+	}
+	if entry["request_id"] != "req-pdf-137" || entry["caller"] != "nestor" {
+		t.Errorf("log correlation = %v", entry)
+	}
+	if entry["exit_code"] != float64(137) || entry["oom_killed"] != true {
+		t.Errorf("log oom fields = %v", entry)
+	}
+	if _, ok := entry["queue_wait_ms"]; !ok {
+		t.Errorf("log missing queue_wait_ms: %v", entry)
+	}
+	if entry["input_bytes"] != float64(len(payloadSecret)) {
+		t.Errorf("log input_bytes = %v, want %d", entry["input_bytes"], len(payloadSecret))
+	}
 }

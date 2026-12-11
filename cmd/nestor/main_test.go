@@ -130,7 +130,7 @@ func TestBuiltInToolsAlwaysRegistered(t *testing.T) {
 		"people_search", "person_get", "people_list_tags",
 		"person_save", "person_add_note", "person_delete_note", "person_tag",
 		"person_delete",
-		"mail_list_accounts", "mail_list", "mail_read", "mail_search",
+		"mail_list_accounts", "mail_list", "mail_read", "mail_search", "mail_read_attachment",
 		"mail_update_labels", "mail_create_draft", "mail_send",
 		"briefing_list", "briefing_configure", "briefing_run",
 	}
@@ -138,25 +138,26 @@ func TestBuiltInToolsAlwaysRegistered(t *testing.T) {
 		t.Errorf("tools %v, want %v", got, want)
 	}
 	wantRisks := map[string]tools.Risk{
-		"web_search":         tools.RiskRead,
-		"people_search":      tools.RiskRead,
-		"person_get":         tools.RiskRead,
-		"people_list_tags":   tools.RiskRead,
-		"person_save":        tools.RiskReversible,
-		"person_add_note":    tools.RiskReversible,
-		"person_delete_note": tools.RiskReversible,
-		"person_tag":         tools.RiskReversible,
-		"person_delete":      tools.RiskCritical,
-		"mail_list_accounts": tools.RiskRead,
-		"mail_list":          tools.RiskRead,
-		"mail_read":          tools.RiskRead,
-		"mail_search":        tools.RiskRead,
-		"mail_update_labels": tools.RiskReversible,
-		"mail_create_draft":  tools.RiskReversible,
-		"mail_send":          tools.RiskCritical,
-		"briefing_list":      tools.RiskRead,
-		"briefing_configure": tools.RiskReversible,
-		"briefing_run":       tools.RiskReversible,
+		"web_search":           tools.RiskRead,
+		"people_search":        tools.RiskRead,
+		"person_get":           tools.RiskRead,
+		"people_list_tags":     tools.RiskRead,
+		"person_save":          tools.RiskReversible,
+		"person_add_note":      tools.RiskReversible,
+		"person_delete_note":   tools.RiskReversible,
+		"person_tag":           tools.RiskReversible,
+		"person_delete":        tools.RiskCritical,
+		"mail_list_accounts":   tools.RiskRead,
+		"mail_list":            tools.RiskRead,
+		"mail_read":            tools.RiskRead,
+		"mail_search":          tools.RiskRead,
+		"mail_read_attachment": tools.RiskRead,
+		"mail_update_labels":   tools.RiskReversible,
+		"mail_create_draft":    tools.RiskReversible,
+		"mail_send":            tools.RiskCritical,
+		"briefing_list":        tools.RiskRead,
+		"briefing_configure":   tools.RiskReversible,
+		"briefing_run":         tools.RiskReversible,
 	}
 	for name, wantRisk := range wantRisks {
 		tl, err := reg.Lookup(name)
@@ -717,9 +718,10 @@ func TestAppRunnerDrainRunsBeforeMCPAndStoreClose(t *testing.T) {
 		defer record("store_close")
 		defer record("stop_mcp")
 		defer drainAppRunner(&orderedShutdownStub{onShutdown: func() { record("app_drain") }}, time.Second)
+		defer drainTelegramApprovals(&orderedWaitStub{onWait: func() { record("tg_approval_drain") }}, time.Second)
 	}()
 
-	want := []string{"app_drain", "stop_mcp", "store_close"}
+	want := []string{"tg_approval_drain", "app_drain", "stop_mcp", "store_close"}
 	if !reflect.DeepEqual(events, want) {
 		t.Fatalf("LIFO shutdown sequence = %v, want %v", events, want)
 	}
@@ -731,6 +733,15 @@ type orderedShutdownStub struct {
 
 func (o *orderedShutdownStub) Shutdown(context.Context) error {
 	o.onShutdown()
+	return nil
+}
+
+type orderedWaitStub struct {
+	onWait func()
+}
+
+func (o *orderedWaitStub) Wait(context.Context) error {
+	o.onWait()
 	return nil
 }
 

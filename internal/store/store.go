@@ -406,8 +406,8 @@ const OutcomeUnknownError = "outcome unknown: may or may not have run; not retri
 // The two are not told apart.
 var ErrActionNotFound = errors.New("pending action not found")
 
-// PendingAction is a critical tool call waiting for its user's approval. ArgsJSON is the exact
-// text that ArgsHash covers.
+// PendingAction is a critical tool call waiting for its user's approval. ArgsJSON (and optional
+// BoundJSON) are the exact bytes that ArgsHash covers.
 type PendingAction struct {
 	ID             string
 	UserID         identity.UserID
@@ -415,6 +415,7 @@ type PendingAction struct {
 	ToolCallID     *int64 // set when proposed from a recorded tool call
 	ToolName       string
 	ArgsJSON       json.RawMessage
+	BoundJSON      json.RawMessage // optional server-resolved metadata bound at proposal time
 	ArgsHash       string
 	Preview        string
 	State          string
@@ -667,6 +668,7 @@ type MailAttachmentHit struct {
 type MailSearchHit struct {
 	Account     string
 	Folder      string
+	UIDValidity uint32
 	UID         uint32
 	MessageID   string
 	From        string
@@ -714,8 +716,10 @@ type IndexedAttachmentInput struct {
 	Filename         string
 	MIMEType         string
 	SizeBytes        int64
+	ContentSHA256    string
 	ExtractionStatus string
 	ExtractedText    string
+	TextTruncated    bool
 	DetectedLang     string
 }
 
@@ -784,8 +788,58 @@ type MailAttachmentDetail struct {
 	Filename         string
 	MIMEType         string
 	SizeBytes        int64
+	ContentSHA256    string
 	ExtractionStatus string
 	ExtractedText    string
+	TextTruncated    bool
+}
+
+// IndexedAttachmentRecord carries one indexed email attachment row with its owning message locators.
+type IndexedAttachmentRecord struct {
+	Account          string
+	Folder           string
+	UIDValidity      uint32
+	UID              uint32
+	MessageID        string
+	PartID           string
+	Filename         string
+	MIMEType         string
+	SizeBytes        int64
+	ContentSHA256    string
+	ExtractionStatus string
+	ExtractedText    string
+	TextTruncated    bool
+}
+
+// IndexedAttachmentMeta summarizes indexed attachment identity and digest without text blobs.
+type IndexedAttachmentMeta struct {
+	PartID           string
+	Filename         string
+	MIMEType         string
+	SizeBytes        int64
+	ContentSHA256    string
+	ExtractionStatus string
+	TextTruncated    bool
+}
+
+// IndexedMessageMeta summarizes an indexed email and its attachments without extracted text blobs.
+type IndexedMessageMeta struct {
+	Account      string
+	Folder       string
+	UIDValidity  uint32
+	UID          uint32
+	RFCMessageID string
+	Subject      string
+	Attachments  []IndexedAttachmentMeta
+}
+
+// AttachmentExtractionUpdate carries extraction results written back by mail-indexer.
+type AttachmentExtractionUpdate struct {
+	Status        string
+	Text          string
+	DetectedLang  string
+	ContentSHA256 string
+	TextTruncated bool
 }
 
 // IndexedEmailDetail carries indexed headers, sanitized body, and attachment text for intake framing.
@@ -1131,6 +1185,12 @@ type Store interface {
 	// GetIndexedEmailsByUIDs batch-loads indexed messages and attachment metadata for
 	// (user, account, folder, uidvalidity, uid IN uids).
 	GetIndexedEmailsByUIDs(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, uids []uint32) ([]IndexedEmailDetail, error)
+	// GetIndexedAttachment returns one indexed attachment row for (user, account, folder,
+	// uidvalidity, uid, partID). A zero uidvalidity selects the latest indexed row for that UID.
+	GetIndexedAttachment(ctx context.Context, user identity.UserID, account, folder string, uidvalidity, uid uint32, partID string) (IndexedAttachmentRecord, error)
+	// GetIndexedMessageAttachmentMeta returns indexed message headers and attachment metadata
+	// (without extracted_text blobs). A zero uidvalidity selects the latest indexed row for that UID.
+	GetIndexedMessageAttachmentMeta(ctx context.Context, user identity.UserID, account, folder string, uidvalidity, uid uint32) (IndexedMessageMeta, error)
 
 	// ListConversations returns a keyset-paginated slice of the user's telegram, email, and app
 	// conversations ordered by activity_at DESC, id DESC.

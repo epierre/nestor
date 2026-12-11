@@ -9,7 +9,6 @@ import (
 	"io"
 	"mime/quotedprintable"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -204,7 +203,16 @@ func (p *IMAPSMTPProvider) FetchMessageBatch(
 	if len(uids) == 0 {
 		return nil, nil
 	}
-	client, cancel, err := p.dialIMAP(ctx, cfg)
+	var (
+		client *imapclient.Client
+		cancel context.CancelFunc
+		err    error
+	)
+	if shouldFetchAtt != nil {
+		client, cancel, err = p.dialIMAPTransfer(ctx, cfg)
+	} else {
+		client, cancel, err = p.dialIMAP(ctx, cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -261,10 +269,10 @@ func (p *IMAPSMTPProvider) FetchMessageBatch(
 			parseThreadingHeaders(hdrBytes, &detailPlaceholder)
 		}
 
-		var attMeta []syncAttCandidate
+		var attMeta []attachmentCandidate
 		var chosen *bodyPartCandidate
 		if m.BodyStructure != nil {
-			attMeta, chosen = inspectSyncBodyStructure(m.BodyStructure)
+			attMeta, chosen = walkBodyStructure(m.BodyStructure)
 		}
 
 		var msgSet imap.UIDSet
@@ -346,8 +354,8 @@ func (p *IMAPSMTPProvider) FetchMessageBatch(
 	return out, nil
 }
 
-// FetchAttachmentPart implements SyncProvider by fetching and decoding a single MIME part via
-// EXAMINE + BODY.PEEK[<part>].
+// FetchAttachmentPart implements SyncProvider by fetching and decoding a single attachment MIME
+// part via EXAMINE + BODY.PEEK[<part>].
 func (p *IMAPSMTPProvider) FetchAttachmentPart(
 	ctx context.Context,
 	cfg IMAPConfig,
@@ -356,16 +364,18 @@ func (p *IMAPSMTPProvider) FetchAttachmentPart(
 	partID string,
 	maxBytes int64,
 ) ([]byte, bool, error) {
-	path, err := parsePartPath(partID)
-	if err != nil {
+	if _, err := parsePartPath(partID); err != nil {
 		return nil, false, err
 	}
-	client, cancel, err := p.dialIMAP(ctx, cfg)
+	client, cancel, err := p.dialIMAPTransfer(ctx, cfg)
 	if err != nil {
 		return nil, false, err
 	}
 	defer closeIMAP(client, cancel)
 
+	if folder == "" {
+		folder = defaultFolder
+	}
 	if _, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
 		return nil, false, fmt.Errorf("examine %s: %w", folder, err)
 	}
@@ -382,17 +392,183 @@ func (p *IMAPSMTPProvider) FetchAttachmentPart(
 	if len(msgs) == 0 {
 		return nil, false, ErrMessageNotFound
 	}
-	var encoding string
-	if msgs[0].BodyStructure != nil {
-		atts, _ := inspectSyncBodyStructure(msgs[0].BodyStructure)
-		for _, a := range atts {
-			if a.meta.PartID == partID {
-				encoding = a.encoding
-				break
-			}
+	atts, _ := walkBodyStructure(msgs[0].BodyStructure)
+	var (
+		matched  attachmentCandidate
+		foundAtt bool
+	)
+	for _, a := range atts {
+		if a.meta.PartID == partID {
+			matched = a
+			foundAtt = true
+			break
 		}
 	}
-	return fetchPartOnClient(client, set, path, encoding, maxBytes)
+	if !foundAtt {
+		return nil, false, fmt.Errorf("%w: part %q on uid %d", ErrAttachmentNotFound, partID, uid)
+	}
+	return fetchPartOnClient(client, set, matched.path, matched.encoding, maxBytes)
+}
+
+// FetchAttachment implements Provider by fetching one verified attachment part via EXAMINE +
+// BODY.PEEK[<part>].
+func (p *IMAPSMTPProvider) FetchAttachment(ctx context.Context, cfg IMAPConfig, req FetchAttachmentRequest) (FetchedAttachment, error) {
+	maxBytes := req.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = maxAttachmentFetchBytes
+	}
+	out, err := p.FetchAttachments(ctx, cfg, FetchAttachmentsRequest{
+		Folder: req.Folder,
+		Items: []FetchAttachmentsItem{{
+			ExpectedUIDValidity: req.ExpectedUIDValidity,
+			UID:                 req.UID,
+			PartID:              req.PartID,
+		}},
+		MaxTotalBytes: maxBytes,
+	})
+	if errors.Is(err, ErrAttachmentTooLarge) && len(out) == 1 {
+		return out[0], nil
+	}
+	if err != nil {
+		return FetchedAttachment{}, err
+	}
+	return out[0], nil
+}
+
+// FetchAttachments implements Provider by batching reads across one EXAMINE session on req.Folder.
+func (p *IMAPSMTPProvider) FetchAttachments(ctx context.Context, cfg IMAPConfig, req FetchAttachmentsRequest) ([]FetchedAttachment, error) {
+	if len(req.Items) == 0 {
+		return nil, nil
+	}
+	var uidSet imap.UIDSet
+	seenUID := make(map[uint32]bool, len(req.Items))
+	for _, item := range req.Items {
+		if item.UID == 0 {
+			return nil, fmt.Errorf("%w: uid must be >= 1", ErrMessageNotFound)
+		}
+		if _, err := parsePartPath(item.PartID); err != nil {
+			return nil, err
+		}
+		if !seenUID[item.UID] {
+			seenUID[item.UID] = true
+			uidSet.AddNum(imap.UID(item.UID))
+		}
+	}
+
+	folder := req.Folder
+	if folder == "" {
+		folder = defaultFolder
+	}
+	client, cancel, err := p.dialIMAPTransfer(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer closeIMAP(client, cancel)
+
+	sel, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait()
+	if err != nil {
+		return nil, fmt.Errorf("examine %s: %w", folder, err)
+	}
+	for _, item := range req.Items {
+		if item.ExpectedUIDValidity != 0 && item.ExpectedUIDValidity != sel.UIDValidity {
+			return nil, fmt.Errorf("%w: folder %s uidvalidity is %d, expected %d", ErrUIDValidityMismatch, folder, sel.UIDValidity, item.ExpectedUIDValidity)
+		}
+	}
+
+	hdrSec := &imap.FetchItemBodySection{
+		Specifier:    imap.PartSpecifierHeader,
+		HeaderFields: []string{"MESSAGE-ID"},
+		Peek:         true,
+	}
+	msgs, err := client.Fetch(uidSet, &imap.FetchOptions{
+		UID:           true,
+		Envelope:      true,
+		BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+		BodySection:   []*imap.FetchItemBodySection{hdrSec},
+	}).Collect()
+	if err != nil {
+		return nil, fmt.Errorf("fetch attachment metadata: %w", err)
+	}
+
+	type fetchedMsgMeta struct {
+		msgID      string
+		attsByPart map[string]attachmentCandidate
+	}
+	metaByUID := make(map[uint32]fetchedMsgMeta, len(msgs))
+	for _, m := range msgs {
+		var det MessageDetail
+		if m.Envelope != nil && m.Envelope.MessageID != "" {
+			det.MessageID = wrapMsgID(m.Envelope.MessageID)
+		}
+		if hdrBytes := m.FindBodySection(hdrSec); len(hdrBytes) > 0 {
+			parseThreadingHeaders(hdrBytes, &det)
+		}
+		atts, _ := walkBodyStructure(m.BodyStructure)
+		byPart := make(map[string]attachmentCandidate, len(atts))
+		for _, a := range atts {
+			byPart[a.meta.PartID] = a
+		}
+		metaByUID[uint32(m.UID)] = fetchedMsgMeta{
+			msgID:      det.MessageID,
+			attsByPart: byPart,
+		}
+	}
+
+	resolved := make([]attachmentCandidate, len(req.Items))
+	msgIDs := make([]string, len(req.Items))
+	for i, item := range req.Items {
+		mm, ok := metaByUID[item.UID]
+		if !ok {
+			return nil, fmt.Errorf("%w: uid %d in %s", ErrMessageNotFound, item.UID, folder)
+		}
+		cand, ok := mm.attsByPart[item.PartID]
+		if !ok {
+			return nil, fmt.Errorf("%w: part %q on uid %d", ErrAttachmentNotFound, item.PartID, item.UID)
+		}
+		resolved[i] = cand
+		msgIDs[i] = mm.msgID
+	}
+
+	maxTotal := req.MaxTotalBytes
+	if maxTotal <= 0 {
+		maxTotal = maxAttachmentFetchBytes
+	}
+
+	out := make([]FetchedAttachment, 0, len(req.Items))
+	var totalDecoded int64
+	for i, item := range req.Items {
+		cand := resolved[i]
+		remaining := maxTotal - totalDecoded
+		if remaining < 0 {
+			remaining = 0
+		}
+		var singleSet imap.UIDSet
+		singleSet.AddNum(imap.UID(item.UID))
+		raw, tooLarge, err := fetchPartOnClient(client, singleSet, cand.path, cand.encoding, remaining)
+		if err != nil {
+			return out, fmt.Errorf("fetch attachment %s uid %d: %w", item.PartID, item.UID, err)
+		}
+		att := FetchedAttachment{
+			Folder:      folder,
+			UIDValidity: sel.UIDValidity,
+			UID:         item.UID,
+			MessageID:   msgIDs[i],
+			PartID:      cand.meta.PartID,
+			Filename:    cand.meta.Filename,
+			MIMEType:    cand.meta.MIMEType,
+			SizeBytes:   cand.meta.SizeBytes,
+			Encoding:    cand.encoding,
+			TooLarge:    tooLarge,
+		}
+		if tooLarge {
+			out = append(out, att)
+			return out, ErrAttachmentTooLarge
+		}
+		att.Raw = raw
+		totalDecoded += int64(len(raw))
+		out = append(out, att)
+	}
+	return out, nil
 }
 
 // FetchFlagsSince implements SyncProvider using CONDSTORE CHANGEDSINCE when supported, or a full
@@ -449,76 +625,29 @@ func (p *IMAPSMTPProvider) FetchFlagsSince(
 	return updates, highest, nil
 }
 
-type syncAttCandidate struct {
-	meta     AttachmentMeta
-	path     []int
-	encoding string
-}
-
-func inspectSyncBodyStructure(bs imap.BodyStructure) ([]syncAttCandidate, *bodyPartCandidate) {
-	var (
-		attachments []syncAttCandidate
-		plainPart   *bodyPartCandidate
-		htmlPart    *bodyPartCandidate
-	)
-	bs.Walk(func(path []int, part imap.BodyStructure) bool {
-		sp, ok := part.(*imap.BodyStructureSinglePart)
-		if !ok {
-			return true
-		}
-		mimeType := strings.ToLower(sp.MediaType())
-		filename := SanitizeText(sp.Filename())
-		disp := sp.Disposition()
-		isAttachment := disp != nil && strings.EqualFold(disp.Value, "attachment")
-		if isAttachment || mimeType == "message/rfc822" || (filename != "" && mimeType != "text/plain" && mimeType != "text/html") {
-			partPath := slices.Clone(path)
-			if len(partPath) == 0 {
-				partPath = []int{1}
-			}
-			attachments = append(attachments, syncAttCandidate{
-				meta: AttachmentMeta{
-					PartID:    formatPartPath(partPath),
-					Filename:  filename,
-					MIMEType:  mimeType,
-					SizeBytes: int64(sp.Size),
-				},
-				path:     partPath,
-				encoding: sp.Encoding,
-			})
-			return false
-		}
-		if len(path) == 0 {
-			path = []int{1}
-		}
-		cand := &bodyPartCandidate{
-			path:     slices.Clone(path),
-			isHTML:   mimeType == "text/html",
-			encoding: sp.Encoding,
-			charset:  paramCI(sp.Params, "charset"),
-		}
-		switch mimeType {
-		case "text/plain":
-			if plainPart == nil {
-				plainPart = cand
-			}
-		case "text/html":
-			if htmlPart == nil {
-				htmlPart = cand
-			}
-		}
-		return false
-	})
-	if plainPart != nil {
-		return attachments, plainPart
+func wireCapForEncoding(encoding string, maxBytes int64) int64 {
+	if maxBytes < 0 {
+		maxBytes = 0
 	}
-	return attachments, htmlPart
+	var capBytes int64
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "base64":
+		// Cover 4/3 expansion plus CRLFs every >=48 input bytes (64 or 76 char lines) and slack.
+		capBytes = maxBytes*4/3 + (maxBytes/48)*2 + 128*1024
+	case "quoted-printable":
+		// Cover worst-case 3x (=XX) expansion plus soft line breaks (=\r\n) every >=24 input bytes.
+		capBytes = maxBytes*3 + maxBytes/8 + 128*1024
+	default:
+		capBytes = maxBytes + 64*1024
+	}
+	if capBytes < maxBytes {
+		return maxBytes + 128*1024
+	}
+	return capBytes
 }
 
 func fetchPartOnClient(client *imapclient.Client, set imap.UIDSet, path []int, encoding string, maxBytes int64) ([]byte, bool, error) {
-	wireCap := maxBytes*4/3 + 64*1024
-	if wireCap < maxBytes {
-		wireCap = maxBytes + 64*1024
-	}
+	wireCap := wireCapForEncoding(encoding, maxBytes)
 	section := &imap.FetchItemBodySection{
 		Part:    path,
 		Partial: &imap.SectionPartial{Offset: 0, Size: wireCap},
@@ -562,23 +691,6 @@ func decodeBinaryPart(raw []byte, encoding string, maxBytes int64) ([]byte, erro
 			return raw, nil
 		}
 		return nil, err
-	}
-	return out, nil
-}
-
-func parsePartPath(partID string) ([]int, error) {
-	trimmed := strings.TrimSpace(partID)
-	if trimmed == "" {
-		return nil, errors.New("empty part_id")
-	}
-	segs := strings.Split(trimmed, ".")
-	out := make([]int, len(segs))
-	for i, s := range segs {
-		n, err := strconv.Atoi(s)
-		if err != nil || n <= 0 {
-			return nil, fmt.Errorf("invalid part_id %q", partID)
-		}
-		out[i] = n
 	}
 	return out, nil
 }

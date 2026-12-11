@@ -476,3 +476,64 @@ func TestRegistryReplace(t *testing.T) {
 		}
 	})
 }
+
+type binderDummyTool struct {
+	dummyTool
+	boundJSON json.RawMessage
+}
+
+func (b *binderDummyTool) BindProposal(context.Context, json.RawMessage) (tools.ProposalBinding, error) {
+	return tools.ProposalBinding{Preview: "bound preview", BoundJSON: b.boundJSON}, nil
+}
+
+func (b *binderDummyTool) ExecuteBound(context.Context, json.RawMessage, json.RawMessage) (tools.Result, error) {
+	return tools.Result{Content: "executed"}, nil
+}
+
+func TestAgentViewForwardsProposalBinderAndRefusesExecuteBound(t *testing.T) {
+	r := tools.NewRegistry()
+	plain := &dummyTool{name: "plain_crit", risk: tools.RiskCritical}
+	binder := &binderDummyTool{
+		dummyTool: dummyTool{name: "bound_crit", risk: tools.RiskCritical},
+		boundJSON: json.RawMessage(`{"k":"v"}`),
+	}
+	if err := r.Register(plain); err != nil {
+		t.Fatalf("Register plain: %v", err)
+	}
+	if err := r.Register(binder); err != nil {
+		t.Fatalf("Register binder: %v", err)
+	}
+	view := r.AgentView()
+
+	gotPlain, err := view.Lookup("plain_crit")
+	if err != nil {
+		t.Fatalf("Lookup plain_crit: %v", err)
+	}
+	if _, ok := gotPlain.(tools.ProposalBinder); ok {
+		t.Error("legacy critical tool should not implement ProposalBinder through AgentView")
+	}
+	if _, err := gotPlain.Execute(context.Background(), json.RawMessage(`{}`)); !errors.Is(err, tools.ErrCriticalRefusal) {
+		t.Errorf("plain Execute err = %v, want ErrCriticalRefusal", err)
+	}
+
+	gotBound, err := view.Lookup("bound_crit")
+	if err != nil {
+		t.Fatalf("Lookup bound_crit: %v", err)
+	}
+	pb, ok := gotBound.(tools.ProposalBinder)
+	if !ok {
+		t.Fatal("AgentView did not preserve ProposalBinder on bound_crit")
+	}
+	binding, err := pb.BindProposal(context.Background(), json.RawMessage(`{}`))
+	if err != nil || string(binding.BoundJSON) != `{"k":"v"}` {
+		t.Errorf("BindProposal = (%+v, %v)", binding, err)
+	}
+	if _, err := gotBound.Execute(context.Background(), json.RawMessage(`{}`)); !errors.Is(err, tools.ErrCriticalRefusal) {
+		t.Errorf("bound Execute err = %v, want ErrCriticalRefusal", err)
+	}
+	if be, ok := gotBound.(tools.BoundExecutor); ok {
+		if _, err := be.ExecuteBound(context.Background(), json.RawMessage(`{}`), json.RawMessage(`{"k":"v"}`)); !errors.Is(err, tools.ErrCriticalRefusal) {
+			t.Errorf("bound ExecuteBound err = %v, want ErrCriticalRefusal", err)
+		}
+	}
+}

@@ -55,7 +55,9 @@ flowchart LR
   - [`cmd/mcp-google-contacts`](../cmd/mcp-google-contacts/main.go): stateless read-only MCP
     proxy wrapping the Google People REST API v1.
   - [`cmd/sandboxd`](../cmd/sandboxd/main.go): sidecar that executes bundled skill scripts and
-    `pdftotext` PDF extraction in throwaway networkless containers.
+    streaming `pdftotext` PDF extraction (`POST /extract-pdf`, single-slot gated before streaming
+    up to `25 MiB` into container stdin, with content-free `request_id`/`caller`/`queue_wait_ms`/
+    `oom_killed` logs) in throwaway networkless containers for `mail-indexer` and `nestor`.
   - Shared packages live under `internal/`.
 - **Models:** Cloud LLM providers only, reached through an OpenAI-compatible LiteLLM proxy
   ([`deploy/litellm.yaml`](../deploy/litellm.yaml)). Application code uses logical aliases
@@ -66,9 +68,11 @@ flowchart LR
   restricted via security-barrier views).
 - **Tools and approval gate:** A Go tool registry ([`internal/tools/registry.go`](../internal/tools/registry.go))
   where every tool declares a fixed risk level (`read`, `reversible`, or `critical`). Critical tools
-  never execute directly from the agent loop; they create a pending action in PostgreSQL and run
-  solely from [`internal/approval`](../internal/approval/approval.go) after explicit approval by
-  the owning user.
+  never execute directly from the agent loop; they create a pending action in PostgreSQL (optionally
+  freezing an immutable `ProposalBinder` snapshot in `bound_json` for fail-closed `BoundExecutor`
+  re-verification) and run solely from [`internal/approval`](../internal/approval/approval.go) after
+  explicit approval by the owning user (executing asynchronously from Telegram inline callbacks with
+  graceful shutdown drain).
   - **Built-in owner tools:** tasks ([`internal/tasks`](../internal/tasks/tasks.go): `task_add`,
     `task_list`, `task_complete`, `task_delete`), reminders
     ([`internal/reminders`](../internal/reminders/reminders.go): `reminder_add`, `reminder_list`,
@@ -76,9 +80,11 @@ flowchart LR
     `web_search`), people notes ([`internal/people`](../internal/people/people.go): `people_search`,
     `person_get`, `people_list_tags`, `person_save`, `person_add_note`, `person_delete_note`,
     `person_tag`, `person_delete`), user-scoped email tools
-    ([`internal/mail`](../internal/mail/tools.go), [`search_tool.go`](../internal/mail/search_tool.go):
-    `mail_list_accounts`, `mail_list`, `mail_read`, `mail_search`, `mail_update_labels`,
-    `mail_create_draft`, `mail_send`), proactive-briefing tools
+    ([`internal/mail`](../internal/mail/tools.go), [`search_tool.go`](../internal/mail/search_tool.go),
+    [`read_attachment_tool.go`](../internal/mail/read_attachment_tool.go):
+    `mail_list_accounts`, `mail_list`, `mail_read`, `mail_read_attachment`, `mail_search`,
+    `mail_update_labels`, `mail_create_draft`, `mail_send`, with cross-account same-user
+    `multipart/mixed` attachment copying up to 10 attachments / `25 MiB` decoded), proactive-briefing tools
     ([`internal/briefings`](../internal/briefings/tools.go): `briefing_list`,
     `briefing_configure`, `briefing_run`), and skill tools
     ([`internal/skills`](../internal/skills/tools.go), [`script.go`](../internal/skills/script.go):
@@ -141,7 +147,8 @@ flowchart LR
   [`deploy/tailscale/serve.json`](../deploy/tailscale/serve.json), zero Nestor secrets), `caddy`
   running inside `network_mode: service:tailscale` (`127.0.0.1:8080` forwarding to `nestor:8080`
   with zero env vars, ports, or host socket mounts), and the outbound-capable `default` network
-  shared by `nestor`, `mail-indexer`, and `litellm`. `nestor` runs with `mem_limit: 512m`; the five
+  shared by `nestor`, `mail-indexer`, and `litellm`. `nestor` runs with `mem_limit: 1g`
+  (`GOMEMLIMIT=800MiB`) and `sandboxd` runs with `mem_limit: 128m` (`GOMEMLIMIT=96MiB`); the five
   first-party Go services (`nestor`, `mail-indexer`, `mcp-timezone`, `mcp-google-contacts`,
   `sandboxd`) run with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`;
   `tailscale` runs with `cap_drop: [ALL]` and `no-new-privileges:true`, while `caddy` runs with

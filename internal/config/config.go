@@ -19,7 +19,7 @@ const (
 	defaultWebSearchModel           = "web-search"
 	defaultTitleModel               = "cheap"
 	defaultHistoryLimit             = 30
-	defaultMaxLoopIterations        = 8
+	defaultMaxLoopIterations        = 32
 	defaultApprovalTTL              = 24 * time.Hour
 	defaultTimezone                 = "Europe/Zurich"
 	defaultApprovalStaleAfter       = 5 * time.Minute

@@ -5,23 +5,36 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"mime"
 	netmail "net/mail"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	gomail "github.com/emersion/go-message/mail"
+	"github.com/epierre/nestor/internal/mailtext"
 	"github.com/epierre/nestor/internal/tools"
 )
 
 const (
-	maxRecipientsPerField = 50
-	maxSubjectRunes       = 255
-	maxReferencesCount    = 20
+	maxRecipientsPerField      = 50
+	maxSubjectRunes            = 255
+	maxReferencesCount         = 20
+	MaxAttachmentsPerMessage   = 10
+	MaxTotalAttachmentBytes    = 25 << 20
+	maxAttachmentFilenameBytes = 255
 )
 
-// ComposeInput specifies the fields for composing a plain UTF-8 RFC 5322 email or draft.
+// ComposeAttachment describes one MIME attachment part included in a multipart/mixed message.
+type ComposeAttachment struct {
+	Filename string
+	MIMEType string
+	Data     []byte
+}
+
+// ComposeInput specifies the fields for composing a plain UTF-8 or multipart/mixed RFC 5322 email or draft.
 type ComposeInput struct {
 	FromAddress   string
 	FromName      string
@@ -33,6 +46,7 @@ type ComposeInput struct {
 	References    []string
 	AutoSubmitted string
 	Date          time.Time
+	Attachments   []ComposeAttachment
 }
 
 // ValidatedMessage holds parsed, header-injection-checked fields ready for preview or composition.
@@ -47,6 +61,118 @@ type ValidatedMessage struct {
 	References    []string
 	AutoSubmitted string
 	Date          time.Time
+}
+
+// NormalizeAttachmentMIME parses raw media type and falls back to application/octet-stream when
+// empty, malformed, or multipart/*.
+func NormalizeAttachmentMIME(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "application/octet-stream"
+	}
+	mt, _, err := mime.ParseMediaType(trimmed)
+	if err != nil || mt == "" {
+		return "application/octet-stream"
+	}
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	if strings.HasPrefix(mt, "multipart/") {
+		return "application/octet-stream"
+	}
+	return mt
+}
+
+// SanitizeAttachmentFilename produces a safe attachment filename (<=255 UTF-8 bytes) free of path
+// traversal segments, quotes, control/bidi characters, and leading dots. If requested (rename_to)
+// is empty, sourceFilename is sanitized or synthesized as attachment-<part_id><ext>.
+func SanitizeAttachmentFilename(requested, sourceFilename, partID, mimeType string) (string, error) {
+	explicit := strings.TrimSpace(requested) != ""
+	raw := sourceFilename
+	if explicit {
+		raw = requested
+	}
+	if !explicit && strings.TrimSpace(raw) == "" {
+		return synthesizeAttachmentFilename(partID, mimeType), nil
+	}
+
+	cleaned := strings.NewReplacer("\r", "", "\n", "", "\t", " ", "\x00", "", `"`, "", `'`, "").Replace(raw)
+	cleaned = mailtext.SanitizeText(cleaned)
+
+	parts := strings.FieldsFunc(cleaned, func(r rune) bool { return r == '/' || r == '\\' })
+	var kept []string
+	for _, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		kept = append(kept, seg)
+	}
+	joined := strings.Join(kept, "_")
+	for strings.Contains(joined, "..") {
+		joined = strings.ReplaceAll(joined, "..", "")
+	}
+	joined = strings.TrimLeft(strings.TrimSpace(joined), ".")
+	joined = strings.TrimSpace(joined)
+
+	if joined == "" {
+		if explicit {
+			return "", fmt.Errorf("%w: rename_to must yield a valid filename", tools.ErrValidation)
+		}
+		return synthesizeAttachmentFilename(partID, mimeType), nil
+	}
+	if len(joined) > maxAttachmentFilenameBytes {
+		if explicit {
+			return "", fmt.Errorf("%w: rename_to must be at most %d UTF-8 bytes", tools.ErrValidation, maxAttachmentFilenameBytes)
+		}
+		joined = mailtext.TruncateUTF8Bytes(joined, maxAttachmentFilenameBytes)
+	}
+	return joined, nil
+}
+
+func synthesizeAttachmentFilename(partID, mimeType string) string {
+	label := strings.Map(func(r rune) rune {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '.' || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(partID))
+	label = strings.Trim(label, "._")
+	if label == "" {
+		label = "part"
+	}
+	return "attachment-" + label + extensionForMIME(NormalizeAttachmentMIME(mimeType))
+}
+
+func extensionForMIME(mimeType string) string {
+	switch mimeType {
+	case "application/pdf":
+		return ".pdf"
+	case "text/plain":
+		return ".txt"
+	case "text/html":
+		return ".html"
+	case "text/csv":
+		return ".csv"
+	case "application/json":
+		return ".json"
+	case "text/calendar", "application/ics":
+		return ".ics"
+	case "message/rfc822":
+		return ".eml"
+	case "application/zip":
+		return ".zip"
+	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+		return ".docx"
+	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+		return ".xlsx"
+	case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+		return ".pptx"
+	case "application/vnd.oasis.opendocument.text":
+		return ".odt"
+	}
+	if exts, err := mime.ExtensionsByType(mimeType); err == nil && len(exts) > 0 && len(exts[0]) <= 16 {
+		return exts[0]
+	}
+	return ".bin"
 }
 
 // ValidateComposeInput validates addresses, subject, body, and threading IDs without contacting
@@ -141,12 +267,16 @@ func ValidateComposeInput(in ComposeInput) (ValidatedMessage, error) {
 	}, nil
 }
 
-// ComposeMessage validates input and encodes an RFC 5322 plain UTF-8 message, returning the raw
-// bytes, generated Message-ID (with angle brackets), and flat SMTP RCPT TO addresses.
+// ComposeMessage validates input and encodes an RFC 5322 message (single-part text/plain when 0
+// attachments are supplied, or pre-sized multipart/mixed otherwise), returning raw wire bytes,
+// generated Message-ID (with angle brackets), and flat SMTP RCPT TO addresses.
 func ComposeMessage(in ComposeInput) (raw []byte, msgID string, recipients []string, err error) {
 	v, err := ValidateComposeInput(in)
 	if err != nil {
 		return nil, "", nil, err
+	}
+	if len(in.Attachments) > MaxAttachmentsPerMessage {
+		return nil, "", nil, fmt.Errorf("%w: at most %d attachments allowed", tools.ErrValidation, MaxAttachmentsPerMessage)
 	}
 
 	bareID, err := newMessageID(v.From.Address)
@@ -172,21 +302,136 @@ func ComposeMessage(in ComposeInput) (raw []byte, msgID string, recipients []str
 	if v.AutoSubmitted != "" {
 		hdr.Set("Auto-Submitted", v.AutoSubmitted)
 	}
-	hdr.SetContentType("text/plain", map[string]string{"charset": "utf-8"})
+
+	if len(in.Attachments) == 0 {
+		hdr.SetContentType("text/plain", map[string]string{"charset": "utf-8"})
+		var buf bytes.Buffer
+		w, err := gomail.CreateSingleInlineWriter(&buf, hdr)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("create message writer: %w", err)
+		}
+		if _, err := w.Write([]byte(v.Body)); err != nil {
+			_ = w.Close()
+			return nil, "", nil, fmt.Errorf("write message body: %w", err)
+		}
+		if err := w.Close(); err != nil {
+			return nil, "", nil, fmt.Errorf("close message writer: %w", err)
+		}
+		return buf.Bytes(), "<" + bareID + ">", v.Recipients, nil
+	}
+
+	type preparedAtt struct {
+		filename string
+		mimeType string
+		data     []byte
+	}
+	prepared := make([]preparedAtt, len(in.Attachments))
+	var totalBytes int64
+	estimatedBytes := 2048 + len(v.Body)
+	for i, att := range in.Attachments {
+		totalBytes += int64(len(att.Data))
+		if totalBytes > MaxTotalAttachmentBytes {
+			return nil, "", nil, fmt.Errorf("%w: cumulative decoded attachment bytes exceed %d", ErrAttachmentTooLarge, MaxTotalAttachmentBytes)
+		}
+		normMIME := NormalizeAttachmentMIME(att.MIMEType)
+		var filename string
+		if strings.TrimSpace(att.Filename) != "" {
+			filename, err = SanitizeAttachmentFilename(att.Filename, "", strconv.Itoa(i+1), normMIME)
+		} else {
+			filename, err = SanitizeAttachmentFilename("", "", strconv.Itoa(i+1), normMIME)
+		}
+		if err != nil {
+			return nil, "", nil, err
+		}
+		if normMIME == "message/rfc822" {
+			estimatedBytes += 512 + len(att.Data)
+		} else {
+			estimatedBytes += 512 + len(att.Data)*4/3 + (len(att.Data)/57)*2
+		}
+		prepared[i] = preparedAtt{
+			filename: filename,
+			mimeType: normMIME,
+			data:     att.Data,
+		}
+	}
 
 	var buf bytes.Buffer
-	w, err := gomail.CreateSingleInlineWriter(&buf, hdr)
+	buf.Grow(estimatedBytes)
+	mw, err := gomail.CreateWriter(&buf, hdr)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("create message writer: %w", err)
+		return nil, "", nil, fmt.Errorf("create multipart writer: %w", err)
 	}
-	if _, err := w.Write([]byte(v.Body)); err != nil {
-		_ = w.Close()
-		return nil, "", nil, fmt.Errorf("write message body: %w", err)
+
+	var ih gomail.InlineHeader
+	ih.SetContentType("text/plain", map[string]string{"charset": "utf-8"})
+	bw, err := mw.CreateSingleInline(ih)
+	if err != nil {
+		_ = mw.Close()
+		return nil, "", nil, fmt.Errorf("create text body part: %w", err)
 	}
-	if err := w.Close(); err != nil {
-		return nil, "", nil, fmt.Errorf("close message writer: %w", err)
+	if _, err := bw.Write([]byte(v.Body)); err != nil {
+		_ = bw.Close()
+		_ = mw.Close()
+		return nil, "", nil, fmt.Errorf("write text body part: %w", err)
+	}
+	if err := bw.Close(); err != nil {
+		_ = mw.Close()
+		return nil, "", nil, fmt.Errorf("close text body part: %w", err)
+	}
+
+	for i := range prepared {
+		pa := &prepared[i]
+		var ah gomail.AttachmentHeader
+		ah.SetContentType(pa.mimeType, nil)
+		ah.SetFilename(pa.filename)
+		if pa.mimeType == "message/rfc822" {
+			ah.Set("Content-Transfer-Encoding", rfc822TransferEncoding(pa.data))
+		}
+		aw, err := mw.CreateAttachment(ah)
+		if err != nil {
+			_ = mw.Close()
+			return nil, "", nil, fmt.Errorf("create attachment part %q: %w", pa.filename, err)
+		}
+		if _, err := aw.Write(pa.data); err != nil {
+			_ = aw.Close()
+			_ = mw.Close()
+			return nil, "", nil, fmt.Errorf("write attachment part %q: %w", pa.filename, err)
+		}
+		if err := aw.Close(); err != nil {
+			_ = mw.Close()
+			return nil, "", nil, fmt.Errorf("close attachment part %q: %w", pa.filename, err)
+		}
+		pa.data = nil
+	}
+	if err := mw.Close(); err != nil {
+		return nil, "", nil, fmt.Errorf("close multipart writer: %w", err)
 	}
 	return buf.Bytes(), "<" + bareID + ">", v.Recipients, nil
+}
+
+func rfc822TransferEncoding(data []byte) string {
+	hasEightBit := false
+	lineLen := 0
+	for _, b := range data {
+		if b == 0 {
+			return "binary"
+		}
+		if b == '\n' || b == '\r' {
+			lineLen = 0
+			continue
+		}
+		lineLen++
+		if lineLen > 998 {
+			return "binary"
+		}
+		if b >= 0x80 {
+			hasEightBit = true
+		}
+	}
+	if hasEightBit {
+		return "8bit"
+	}
+	return "7bit"
 }
 
 func parseRecipientList(field string, raw []string, required bool) ([]*gomail.Address, []string, error) {

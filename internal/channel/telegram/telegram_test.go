@@ -23,6 +23,7 @@ import (
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/store"
 	"github.com/epierre/nestor/internal/testutil"
+	"github.com/epierre/nestor/internal/tools"
 )
 
 const (
@@ -1023,5 +1024,182 @@ func TestTelegramContextWithDMChat(t *testing.T) {
 	gotUser, err := identity.UserFrom(dmCtx)
 	if err != nil || gotUser != user {
 		t.Fatalf("UserFrom = (%d, %v), want (%d, nil)", gotUser, err, user)
+	}
+}
+
+type blockingCritTool struct {
+	name    string
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	runs    atomic.Int32
+	err     error
+}
+
+func (b *blockingCritTool) Name() string        { return b.name }
+func (b *blockingCritTool) Description() string { return "blocking critical tool" }
+func (b *blockingCritTool) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object"}`)
+}
+func (b *blockingCritTool) Risk() tools.Risk { return tools.RiskCritical }
+func (b *blockingCritTool) Preview(json.RawMessage) (string, error) {
+	return "Send mail with attachment", nil
+}
+func (b *blockingCritTool) Execute(context.Context, json.RawMessage) (tools.Result, error) {
+	b.runs.Add(1)
+	b.once.Do(func() {
+		if b.started != nil {
+			close(b.started)
+		}
+	})
+	if b.release != nil {
+		<-b.release
+	}
+	if b.err != nil {
+		return tools.Result{}, b.err
+	}
+	return tools.Result{Content: "done"}, nil
+}
+
+type codedTelegramErr struct {
+	code string
+}
+
+func (e codedTelegramErr) Error() string         { return "classified error" }
+func (e codedTelegramErr) FailureReason() string { return e.code }
+
+func TestTelegramApproveRunsAsyncWithoutBlockingGetUpdatesAndEnforcesSingleClaim(t *testing.T) {
+	st := knownSender()
+	reg := tools.NewRegistry()
+	tool := &blockingCritTool{
+		name:    "slow_mail_send",
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	if err := reg.Register(tool); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	gate := approval.New(st, reg, time.Hour)
+	ctx := identity.WithUser(context.Background(), internalID)
+	action, err := gate.Propose(ctx, internalID, tool, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+
+	api := newBotAPI(t,
+		callbackUpdate(1, senderID, chatID, "approve:"+action.ID),
+		callbackUpdate(2, senderID, chatID, "approve:"+action.ID),
+		textUpdate(3, senderID, "ping"),
+	)
+	c := newChannel(api, st)
+	c.SetDecider(gate)
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	runDone := make(chan error, 1)
+	go func() { runDone <- c.Run(runCtx, echo()) }()
+
+	// Wait until slow execution started and update 3 ("ping") already replied WHILE tool is STILL blocked!
+	<-tool.started
+	deadline := time.Now().Add(3 * time.Second)
+	for !api.confirmed(3) {
+		if time.Now().After(deadline) {
+			close(tool.release)
+			t.Fatal("subsequent updates blocked while slow approval execution was running")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	answers := api.answered()
+	if len(answers) != 2 || answers[0] != "Approved, running..." || answers[1] != answerNoLongerPend {
+		t.Fatalf("answers while tool blocked = %q, want [Approved, running...; This action is no longer pending.]", answers)
+	}
+	if texts := api.sentTexts(); !reflect.DeepEqual(texts, []string{"echo ping"}) {
+		t.Fatalf("sentTexts while tool blocked = %q, want [echo ping]", texts)
+	}
+
+	// Release slow tool and wait for background worker to post settled Done notice.
+	close(tool.release)
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelDrain()
+	if err := c.Wait(drainCtx); err != nil {
+		t.Fatalf("c.Wait: %v", err)
+	}
+	cancelRun()
+	<-runDone
+
+	if tool.runs.Load() != 1 {
+		t.Errorf("tool runs = %d, want 1", tool.runs.Load())
+	}
+	if texts := api.sentTexts(); !reflect.DeepEqual(texts, []string{"echo ping", "Done: Send mail with attachment"}) {
+		t.Errorf("final sentTexts = %q", texts)
+	}
+
+	// Classified failure reason renders cleanly and fits 4096 UTF-16 units even at MaxPreviewUTF16 = 3900.
+	maxPreview := strings.Repeat("a", approval.MaxPreviewUTF16)
+	failMsg := outcomeMessage(store.PendingAction{State: store.PendingFailed, Preview: maxPreview}, codedTelegramErr{code: "attachment_cap_exceeded"})
+	if !strings.Contains(failMsg, "attachment size or count limit exceeded") || utf16Length(failMsg) > maxMessageLength {
+		t.Errorf("classified failure outcome = %q (utf16=%d)", failMsg[:min(80, len(failMsg))], utf16Length(failMsg))
+	}
+}
+
+func TestTelegramGracefulShutdownDrainsInFlightApproval(t *testing.T) {
+	st := knownSender()
+	reg := tools.NewRegistry()
+	tool := &blockingCritTool{
+		name:    "drain_mail_send",
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	if err := reg.Register(tool); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	gate := approval.New(st, reg, time.Hour)
+	ctx := identity.WithUser(context.Background(), internalID)
+	action, err := gate.Propose(ctx, internalID, tool, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+
+	api := newBotAPI(t, callbackUpdate(1, senderID, chatID, "approve:"+action.ID))
+	c := newChannel(api, st)
+	c.SetDecider(gate)
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- c.Run(runCtx, echo()) }()
+
+	<-tool.started
+	cancelRun()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(tool.release)
+		t.Fatal("Channel.Run did not stop promptly on context cancel")
+	}
+
+	// Wait blocks while in-flight execution is still running.
+	waitDone := make(chan error, 1)
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelDrain()
+	go func() { waitDone <- c.Wait(drainCtx) }()
+
+	select {
+	case err := <-waitDone:
+		t.Fatalf("Channel.Wait returned early (%v) while approval execution was still running", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(tool.release)
+	if err := <-waitDone; err != nil {
+		t.Fatalf("Channel.Wait: %v", err)
+	}
+
+	stored, err := st.GetPendingAction(ctx, internalID, action.ID)
+	if err != nil || stored.State != store.PendingExecuted {
+		t.Fatalf("stored pending action after drain = (%+v, %v), want PendingExecuted", stored, err)
 	}
 }

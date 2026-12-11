@@ -374,11 +374,15 @@ func (s *Store) ProposeAction(ctx context.Context, user identity.UserID, action 
 	if err := store.RequireUser(ctx, user); err != nil {
 		return err
 	}
+	var boundArg any
+	if len(action.BoundJSON) > 0 {
+		boundArg = string(action.BoundJSON)
+	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO pending_actions (id, user_id, conversation_id, tool_call_id, tool_name, args_json, args_hash,
+		INSERT INTO pending_actions (id, user_id, conversation_id, tool_call_id, tool_name, args_json, bound_json, args_hash,
 			preview, state, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-		action.ID, user, action.ConversationID, action.ToolCallID, action.ToolName, action.ArgsJSON, action.ArgsHash,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+		action.ID, user, action.ConversationID, action.ToolCallID, action.ToolName, action.ArgsJSON, boundArg, action.ArgsHash,
 		action.Preview, action.State, action.CreatedAt, action.ExpiresAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -415,7 +419,7 @@ func (s *Store) LinkActionToolCall(ctx context.Context, user identity.UserID, ac
 }
 
 // pendingColumns lists the columns that scanPending reads, in its order.
-const pendingColumns = `id, user_id, conversation_id, tool_call_id, tool_name, args_json::text, args_hash, preview,
+const pendingColumns = `id, user_id, conversation_id, tool_call_id, tool_name, args_json::text, bound_json::text, args_hash, preview,
 	state, created_at, expires_at, decided_at, executed_at, result_json::text, error, superseded_by,
 	card_sent_at, notify_chat_id, outcome_notice_sent_at`
 
@@ -424,18 +428,22 @@ func scanPending(row pgx.Row) (store.PendingAction, error) {
 	var (
 		action     store.PendingAction
 		argsJSON   string
+		boundJSON  *string
 		resultJSON *string
 		supersede  *string
 		chatID     *int64
 	)
 	err := row.Scan(&action.ID, &action.UserID, &action.ConversationID, &action.ToolCallID, &action.ToolName, &argsJSON,
-		&action.ArgsHash, &action.Preview, &action.State, &action.CreatedAt, &action.ExpiresAt,
+		&boundJSON, &action.ArgsHash, &action.Preview, &action.State, &action.CreatedAt, &action.ExpiresAt,
 		&action.DecidedAt, &action.ExecutedAt, &resultJSON, &action.Error, &supersede,
 		&action.CardSentAt, &chatID, &action.OutcomeNoticeSentAt)
 	if err != nil {
 		return store.PendingAction{}, err
 	}
 	action.ArgsJSON = json.RawMessage(argsJSON)
+	if boundJSON != nil {
+		action.BoundJSON = json.RawMessage(*boundJSON)
+	}
 	if resultJSON != nil {
 		action.ResultJSON = json.RawMessage(*resultJSON)
 	}

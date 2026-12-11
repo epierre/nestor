@@ -340,6 +340,14 @@ func TestUnscopedCallReturnsError(t *testing.T) {
 				_, err := st.GetIndexedEmailsByUIDs(ctx, user, "primary", "INBOX", 1, []uint32{1})
 				return err
 			}},
+			{"GetIndexedAttachment", func(ctx context.Context) error {
+				_, err := st.GetIndexedAttachment(ctx, user, "primary", "INBOX", 1, 1, "1.2")
+				return err
+			}},
+			{"GetIndexedMessageAttachmentMeta", func(ctx context.Context) error {
+				_, err := st.GetIndexedMessageAttachmentMeta(ctx, user, "primary", "INBOX", 1, 1)
+				return err
+			}},
 			{"ListConversations", func(ctx context.Context) error {
 				_, err := st.ListConversations(ctx, user, store.ConversationListFilter{})
 				return err
@@ -417,7 +425,7 @@ type mailIndexStoreSurface interface {
 	UpdateFolderModSeq(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, highestModSeq uint64) error
 	PruneDeletedUIDs(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, liveUIDs []uint32) error
 	ListPendingAttachments(ctx context.Context, user identity.UserID, limit int) ([]store.PendingAttachment, error)
-	UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, status, text, lang string) error
+	UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, upd store.AttachmentExtractionUpdate) error
 }
 
 func TestMailIndexStoreUnscopedCallReturnsError(t *testing.T) {
@@ -466,7 +474,11 @@ func TestMailIndexStoreUnscopedCallReturnsError(t *testing.T) {
 				return err
 			}},
 			{"UpdateAttachmentExtraction", func(ctx context.Context) error {
-				return st.UpdateAttachmentExtraction(ctx, user, 1, store.AttachmentStatusOK, "ok", "english")
+				return st.UpdateAttachmentExtraction(ctx, user, 1, store.AttachmentExtractionUpdate{
+					Status:       store.AttachmentStatusOK,
+					Text:         "ok",
+					DetectedLang: "english",
+				})
 			}},
 		}
 	}

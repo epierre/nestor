@@ -31,24 +31,28 @@ type FakeMailLabelCall struct {
 // FakeMailProvider is a thread-safe in-memory fake of mail.Provider for unit, agent, CLI, and
 // eval tests.
 type FakeMailProvider struct {
-	OnList     func(context.Context, mail.IMAPConfig, mail.ListRequest) ([]mail.MessageSummary, error)
-	OnRead     func(context.Context, mail.IMAPConfig, mail.ReadRequest) (mail.MessageDetail, error)
-	OnLabels   func(context.Context, mail.IMAPConfig, mail.UpdateLabelsRequest) ([]string, error)
-	OnDraft    func(context.Context, mail.IMAPConfig, mail.AppendDraftRequest) (mail.AppendDraftResult, error)
-	OnSend     func(context.Context, mail.SMTPConfig, mail.SendRequest) (mail.SendResult, error)
-	OnTestIMAP func(context.Context, mail.IMAPConfig) (mail.IMAPTestResult, error)
-	OnTestSMTP func(context.Context, mail.SMTPConfig) error
-	OnScan     func(context.Context, mail.IMAPConfig, mail.InboxScanRequest) (mail.InboxScanResult, error)
+	OnList             func(context.Context, mail.IMAPConfig, mail.ListRequest) ([]mail.MessageSummary, error)
+	OnRead             func(context.Context, mail.IMAPConfig, mail.ReadRequest) (mail.MessageDetail, error)
+	OnLabels           func(context.Context, mail.IMAPConfig, mail.UpdateLabelsRequest) ([]string, error)
+	OnDraft            func(context.Context, mail.IMAPConfig, mail.AppendDraftRequest) (mail.AppendDraftResult, error)
+	OnSend             func(context.Context, mail.SMTPConfig, mail.SendRequest) (mail.SendResult, error)
+	OnTestIMAP         func(context.Context, mail.IMAPConfig) (mail.IMAPTestResult, error)
+	OnTestSMTP         func(context.Context, mail.SMTPConfig) error
+	OnScan             func(context.Context, mail.IMAPConfig, mail.InboxScanRequest) (mail.InboxScanResult, error)
+	OnFetchAttachment  func(context.Context, mail.IMAPConfig, mail.FetchAttachmentRequest) (mail.FetchedAttachment, error)
+	OnFetchAttachments func(context.Context, mail.IMAPConfig, mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error)
 
-	mu            sync.Mutex
-	listCalls     []mail.ListRequest
-	readCalls     []mail.ReadRequest
-	labelCalls    []FakeMailLabelCall
-	draftCalls    []FakeMailDraft
-	sendCalls     []FakeMailSend
-	testIMAPCalls []mail.IMAPConfig
-	testSMTPCalls []mail.SMTPConfig
-	scanCalls     []mail.InboxScanRequest
+	mu                    sync.Mutex
+	listCalls             []mail.ListRequest
+	readCalls             []mail.ReadRequest
+	labelCalls            []FakeMailLabelCall
+	draftCalls            []FakeMailDraft
+	sendCalls             []FakeMailSend
+	testIMAPCalls         []mail.IMAPConfig
+	testSMTPCalls         []mail.SMTPConfig
+	scanCalls             []mail.InboxScanRequest
+	fetchAttachmentCalls  []mail.FetchAttachmentRequest
+	fetchAttachmentsCalls []mail.FetchAttachmentsRequest
 }
 
 // ListMessages implements mail.Provider.
@@ -147,11 +151,67 @@ func (p *FakeMailProvider) ScanInboxWindow(ctx context.Context, cfg mail.IMAPCon
 	return mail.InboxScanResult{}, nil
 }
 
+// FetchAttachment implements mail.Provider.
+func (p *FakeMailProvider) FetchAttachment(ctx context.Context, cfg mail.IMAPConfig, req mail.FetchAttachmentRequest) (mail.FetchedAttachment, error) {
+	p.mu.Lock()
+	p.fetchAttachmentCalls = append(p.fetchAttachmentCalls, req)
+	fn := p.OnFetchAttachment
+	p.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, cfg, req)
+	}
+	return mail.FetchedAttachment{}, mail.ErrAttachmentNotFound
+}
+
+// FetchAttachments implements mail.Provider.
+func (p *FakeMailProvider) FetchAttachments(ctx context.Context, cfg mail.IMAPConfig, req mail.FetchAttachmentsRequest) ([]mail.FetchedAttachment, error) {
+	p.mu.Lock()
+	p.fetchAttachmentsCalls = append(p.fetchAttachmentsCalls, req)
+	fnBatch := p.OnFetchAttachments
+	fnSingle := p.OnFetchAttachment
+	p.mu.Unlock()
+	if fnBatch != nil {
+		return fnBatch(ctx, cfg, req)
+	}
+	if fnSingle != nil {
+		out := make([]mail.FetchedAttachment, 0, len(req.Items))
+		for _, item := range req.Items {
+			got, err := fnSingle(ctx, cfg, mail.FetchAttachmentRequest{
+				Folder:              req.Folder,
+				ExpectedUIDValidity: item.ExpectedUIDValidity,
+				UID:                 item.UID,
+				PartID:              item.PartID,
+				MaxBytes:            req.MaxTotalBytes,
+			})
+			if err != nil {
+				return out, err
+			}
+			out = append(out, got)
+		}
+		return out, nil
+	}
+	return nil, mail.ErrAttachmentNotFound
+}
+
 // ScanCalls returns recorded ScanInboxWindow requests.
 func (p *FakeMailProvider) ScanCalls() []mail.InboxScanRequest {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return slices.Clone(p.scanCalls)
+}
+
+// FetchAttachmentCalls returns recorded FetchAttachment requests.
+func (p *FakeMailProvider) FetchAttachmentCalls() []mail.FetchAttachmentRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.fetchAttachmentCalls)
+}
+
+// FetchAttachmentsCalls returns recorded FetchAttachments requests.
+func (p *FakeMailProvider) FetchAttachmentsCalls() []mail.FetchAttachmentsRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.fetchAttachmentsCalls)
 }
 
 // ListCalls returns recorded ListMessages requests.

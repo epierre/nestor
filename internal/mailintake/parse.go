@@ -97,8 +97,23 @@ func FormatMixedTrustTurn(detail store.IndexedEmailDetail) (ownerText, dataPaylo
 		}
 	}
 
+	if fwd == "" && len(detail.Attachments) == 0 {
+		return ownerText, ""
+	}
+
 	var b strings.Builder
+	if detail.Account != "" || detail.Folder != "" || detail.UIDValidity != 0 || detail.UID != 0 {
+		fmt.Fprintf(&b, "[source: account=%s folder=%s uidvalidity=%d uid=%d]",
+			mail.SanitizeText(detail.Account),
+			mail.SanitizeText(detail.Folder),
+			detail.UIDValidity,
+			detail.UID,
+		)
+	}
 	if fwd != "" {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
 		b.WriteString("Forwarded/quoted email payload:\n")
 		b.WriteString(fwd)
 	}
@@ -106,12 +121,16 @@ func FormatMixedTrustTurn(detail store.IndexedEmailDetail) (ownerText, dataPaylo
 		if b.Len() > 0 {
 			b.WriteString("\n\n")
 		}
-		fmt.Fprintf(&b, "Attachment: %s (%s, %d bytes, status=%s)",
+		fmt.Fprintf(&b, "Attachment: %s (%s, %d bytes, part_id=%s, status=%s)",
 			mail.SanitizeText(att.Filename),
 			mail.SanitizeText(att.MIMEType),
 			att.SizeBytes,
-			att.ExtractionStatus,
+			mail.SanitizeText(att.PartID),
+			mail.SanitizeText(att.ExtractionStatus),
 		)
+		if att.TextTruncated {
+			b.WriteString(" [extracted text truncated at 256 KiB; use mail_read_attachment to inspect]")
+		}
 		if text := strings.TrimSpace(mail.SanitizeText(att.ExtractedText)); text != "" {
 			b.WriteByte('\n')
 			b.WriteString(text)

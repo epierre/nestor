@@ -5,10 +5,24 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/store"
 )
+
+const fakeMaxIndexedTextBytes = 256 * 1024
+
+func fakeTruncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
 
 type syncStateKey struct {
 	user    identity.UserID
@@ -53,9 +67,25 @@ func (s *FakeStore) SeedIndexedMail(user identity.UserID, msg store.IndexedEmail
 }
 
 func (s *FakeStore) upsertIndexedEmailLocked(user identity.UserID, msg store.IndexedEmailInput) int64 {
+	prevSHAByPart := make(map[string]string)
+	for i := range s.indexedMail {
+		cur := &s.indexedMail[i]
+		if cur.user == user && cur.msg.Account == msg.Account && cur.msg.Folder == msg.Folder &&
+			cur.msg.UIDValidity == msg.UIDValidity && cur.msg.UID == msg.UID {
+			for _, oldAtt := range cur.attachments {
+				prevSHAByPart[oldAtt.att.PartID] = oldAtt.att.ContentSHA256
+			}
+			break
+		}
+	}
 	atts := make([]fakeIndexedAttachment, len(msg.Attachments))
 	for i, a := range msg.Attachments {
 		s.nextAttID++
+		if a.ContentSHA256 == "" {
+			a.ContentSHA256 = prevSHAByPart[a.PartID]
+		}
+		a.TextTruncated = a.TextTruncated || len(a.ExtractedText) > fakeMaxIndexedTextBytes
+		a.ExtractedText = fakeTruncateUTF8Bytes(a.ExtractedText, fakeMaxIndexedTextBytes)
 		atts[i] = fakeIndexedAttachment{id: s.nextAttID, att: a}
 	}
 	for i := range s.indexedMail {
@@ -217,6 +247,7 @@ func (s *FakeStore) SearchIndexedMail(ctx context.Context, user identity.UserID,
 		hits = append(hits, store.MailSearchHit{
 			Account:     m.Account,
 			Folder:      m.Folder,
+			UIDValidity: m.UIDValidity,
 			UID:         m.UID,
 			MessageID:   m.MessageID,
 			From:        m.From,
@@ -247,6 +278,96 @@ func (s *FakeStore) SearchIndexedMail(ctx context.Context, user identity.UserID,
 		hits = hits[:limit]
 	}
 	return hits, nil
+}
+
+func (s *FakeStore) findIndexedEmailLocked(user identity.UserID, account, folder string, uidvalidity, uid uint32) (fakeIndexedEmail, bool) {
+	var best *fakeIndexedEmail
+	for i := range s.indexedMail {
+		entry := &s.indexedMail[i]
+		if entry.user != user || entry.msg.Account != account || entry.msg.Folder != folder || entry.msg.UID != uid {
+			continue
+		}
+		if uidvalidity != 0 {
+			if entry.msg.UIDValidity == uidvalidity {
+				return *entry, true
+			}
+			continue
+		}
+		if best == nil || entry.id > best.id {
+			best = entry
+		}
+	}
+	if best != nil {
+		return *best, true
+	}
+	return fakeIndexedEmail{}, false
+}
+
+// GetIndexedAttachment implements store.Store.
+func (s *FakeStore) GetIndexedAttachment(ctx context.Context, user identity.UserID, account, folder string, uidvalidity, uid uint32, partID string) (store.IndexedAttachmentRecord, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.IndexedAttachmentRecord{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.findIndexedEmailLocked(user, account, folder, uidvalidity, uid)
+	if !ok {
+		return store.IndexedAttachmentRecord{}, store.ErrIndexedEmailNotFound
+	}
+	for _, a := range entry.attachments {
+		if a.att.PartID == partID {
+			return store.IndexedAttachmentRecord{
+				Account:          entry.msg.Account,
+				Folder:           entry.msg.Folder,
+				UIDValidity:      entry.msg.UIDValidity,
+				UID:              entry.msg.UID,
+				MessageID:        entry.msg.MessageID,
+				PartID:           a.att.PartID,
+				Filename:         a.att.Filename,
+				MIMEType:         a.att.MIMEType,
+				SizeBytes:        a.att.SizeBytes,
+				ContentSHA256:    a.att.ContentSHA256,
+				ExtractionStatus: a.att.ExtractionStatus,
+				ExtractedText:    a.att.ExtractedText,
+				TextTruncated:    a.att.TextTruncated,
+			}, nil
+		}
+	}
+	return store.IndexedAttachmentRecord{}, store.ErrIndexedEmailNotFound
+}
+
+// GetIndexedMessageAttachmentMeta implements store.Store.
+func (s *FakeStore) GetIndexedMessageAttachmentMeta(ctx context.Context, user identity.UserID, account, folder string, uidvalidity, uid uint32) (store.IndexedMessageMeta, error) {
+	if err := store.RequireUser(ctx, user); err != nil {
+		return store.IndexedMessageMeta{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.findIndexedEmailLocked(user, account, folder, uidvalidity, uid)
+	if !ok {
+		return store.IndexedMessageMeta{}, store.ErrIndexedEmailNotFound
+	}
+	meta := store.IndexedMessageMeta{
+		Account:      entry.msg.Account,
+		Folder:       entry.msg.Folder,
+		UIDValidity:  entry.msg.UIDValidity,
+		UID:          entry.msg.UID,
+		RFCMessageID: entry.msg.MessageID,
+		Subject:      entry.msg.Subject,
+		Attachments:  make([]store.IndexedAttachmentMeta, 0, len(entry.attachments)),
+	}
+	for _, a := range entry.attachments {
+		meta.Attachments = append(meta.Attachments, store.IndexedAttachmentMeta{
+			PartID:           a.att.PartID,
+			Filename:         a.att.Filename,
+			MIMEType:         a.att.MIMEType,
+			SizeBytes:        a.att.SizeBytes,
+			ContentSHA256:    a.att.ContentSHA256,
+			ExtractionStatus: a.att.ExtractionStatus,
+			TextTruncated:    a.att.TextTruncated,
+		})
+	}
+	return meta, nil
 }
 
 func matchQueryTokens(haystack, query string) bool {
@@ -461,12 +582,14 @@ func (s *FakeMailIndexStore) ListPendingAttachments(ctx context.Context, user id
 	return out, nil
 }
 
-func (s *FakeMailIndexStore) UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, status, text, lang string) error {
+func (s *FakeMailIndexStore) UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, upd store.AttachmentExtractionUpdate) error {
 	if err := store.RequireUser(ctx, user); err != nil {
 		return err
 	}
 	s.Base.mu.Lock()
 	defer s.Base.mu.Unlock()
+	storedText := fakeTruncateUTF8Bytes(upd.Text, fakeMaxIndexedTextBytes)
+	textTruncated := upd.TextTruncated || len(upd.Text) > fakeMaxIndexedTextBytes
 	for i := range s.Base.indexedMail {
 		m := &s.Base.indexedMail[i]
 		if m.user != user {
@@ -474,9 +597,13 @@ func (s *FakeMailIndexStore) UpdateAttachmentExtraction(ctx context.Context, use
 		}
 		for j := range m.attachments {
 			if m.attachments[j].id == attachmentID {
-				m.attachments[j].att.ExtractionStatus = status
-				m.attachments[j].att.ExtractedText = text
-				m.attachments[j].att.DetectedLang = lang
+				m.attachments[j].att.ExtractionStatus = upd.Status
+				m.attachments[j].att.ExtractedText = storedText
+				m.attachments[j].att.DetectedLang = upd.DetectedLang
+				if upd.ContentSHA256 != "" {
+					m.attachments[j].att.ContentSHA256 = upd.ContentSHA256
+				}
+				m.attachments[j].att.TextTruncated = textTruncated
 				return nil
 			}
 		}

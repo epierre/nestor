@@ -61,8 +61,10 @@ shipped today versus planned in upcoming milestones.
 
 **Email and receptionist delegation**
 - As a user, I can summarize new or important email, organize messages with labels, search locally
-  across multilingual emails and extracted attachments, draft replies without approval, and send
-  personal email strictly after explicit approval.
+  across multilingual emails and extracted attachments, read extracted or unindexed email
+  attachments on demand (`mail_read_attachment`), draft replies (optionally re-attaching existing
+  email attachments across my accounts) without approval, and send personal email strictly after
+  explicit approval.
 - As a user, I can allowlist external contacts to email `nestor@` in a strictly isolated Tier 2
   receptionist mode to check stripped free/busy windows, propose meetings (subject to my
   approval), or capture out-of-scope requests as tasks.
@@ -175,7 +177,10 @@ archived OpenSpec changes in [`openspec/changes/archive/`](../openspec/changes/a
   ([`add-email-core`](../openspec/changes/archive/2026-11-30-add-email-core/),
   [`add-email-index`](../openspec/changes/archive/2026-11-30-add-email-index/),
   [`add-email-owner-intake`](../openspec/changes/archive/2026-11-30-add-email-owner-intake/),
-  [`add-email-trusted-delegation`](../openspec/changes/archive/2026-11-30-add-email-trusted-delegation/)).
+  [`add-email-trusted-delegation`](../openspec/changes/archive/2026-11-30-add-email-trusted-delegation/)),
+  plus on-demand paginated attachment reading and approval-bound cross-account attachment
+  forwarding implemented under
+  [`add-email-attachments`](../openspec/changes/add-email-attachments/) (pending archive).
 - **Workspace, MCP, skills, search, and people notes:** Reviewed MCP integration with pinned tool
   descriptions and scoped form elicitation, Google Maps, Google Workspace (Calendar, Docs, Drive,
   Search), first-party Google Contacts proxy, hash-pinned skills with `sandboxd`, grounded

@@ -1414,3 +1414,178 @@ func TestSweepStaleRecordsNoteInOriginatingAppConversation(t *testing.T) {
 		t.Fatalf("tgMsgs = %+v (%v), want empty (note must not go to Telegram)", tgMsgs, err)
 	}
 }
+
+type boundCriticalTool struct {
+	name       string
+	preview    string
+	boundJSON  json.RawMessage
+	onExecute  func(ctx context.Context, args, bound json.RawMessage) (tools.Result, error)
+	executeRaw int
+}
+
+func (b *boundCriticalTool) Name() string        { return b.name }
+func (b *boundCriticalTool) Description() string { return "bound critical tool" }
+func (b *boundCriticalTool) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object"}`)
+}
+func (b *boundCriticalTool) Risk() tools.Risk { return tools.RiskCritical }
+func (b *boundCriticalTool) Preview(json.RawMessage) (string, error) {
+	return "fallback preview", nil
+}
+func (b *boundCriticalTool) BindProposal(_ context.Context, _ json.RawMessage) (tools.ProposalBinding, error) {
+	return tools.ProposalBinding{Preview: b.preview, BoundJSON: b.boundJSON}, nil
+}
+func (b *boundCriticalTool) Execute(_ context.Context, _ json.RawMessage) (tools.Result, error) {
+	b.executeRaw++
+	return tools.Result{Content: "legacy"}, nil
+}
+func (b *boundCriticalTool) ExecuteBound(ctx context.Context, args, bound json.RawMessage) (tools.Result, error) {
+	return b.onExecute(ctx, args, bound)
+}
+
+type codedReasonErr struct {
+	code string
+	msg  string
+}
+
+func (e codedReasonErr) Error() string         { return e.msg }
+func (e codedReasonErr) FailureReason() string { return e.code }
+
+func TestProposeAndDecideWithBoundJSONAndLegacyHashCompat(t *testing.T) {
+	t.Run("binds bound_json verbatim without mutating args_json and rejects tampering", func(t *testing.T) {
+		st := testutil.NewFakeStore()
+		reg := tools.NewRegistry()
+
+		var gotArgs, gotBound json.RawMessage
+		rawBound := json.RawMessage("{\n  \"sha256\": \"abc\",\n  \"uidvalidity\": 42\n}")
+		tool := &boundCriticalTool{
+			name:      "bound_mail_send",
+			preview:   "Send email with attachment",
+			boundJSON: rawBound,
+			onExecute: func(_ context.Context, args, bound json.RawMessage) (tools.Result, error) {
+				gotArgs = args
+				gotBound = bound
+				return tools.Result{Content: "sent"}, nil
+			},
+		}
+		if err := reg.Register(tool); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+
+		gate := New(st, reg, testTTL)
+		ctx := identity.WithUser(context.Background(), testUser)
+		modelArgs := json.RawMessage(`{"to":["a@example.com"],"attachments":[{"uid":1,"part_id":"1.2"}]}`)
+
+		action, err := gate.Propose(ctx, testUser, tool, modelArgs)
+		if err != nil {
+			t.Fatalf("Propose: %v", err)
+		}
+		if string(action.ArgsJSON) != string(modelArgs) {
+			t.Errorf("ArgsJSON mutated = %s, want %s", action.ArgsJSON, modelArgs)
+		}
+		if string(action.BoundJSON) != string(rawBound) {
+			t.Errorf("BoundJSON = %q, want verbatim %q", action.BoundJSON, rawBound)
+		}
+		wantHash := ArgsHashWithBound(testUser, tool.Name(), modelArgs, rawBound)
+		if action.ArgsHash != wantHash || wantHash == ArgsHash(testUser, tool.Name(), modelArgs) {
+			t.Errorf("ArgsHash = %q, want %q distinct from 3-tuple hash", action.ArgsHash, wantHash)
+		}
+
+		// Tampering BoundJSON causes ErrIntegrity and refuses execution.
+		tamperAct, err := gate.Propose(ctx, testUser, tool, modelArgs)
+		if err != nil {
+			t.Fatalf("Propose 2: %v", err)
+		}
+		st.TamperPendingActionBound(tamperAct.ID, json.RawMessage(`{"sha256":"tampered"}`))
+		if _, err := gate.Decide(ctx, testUser, tamperAct.ID, Approve); !errors.Is(err, ErrIntegrity) {
+			t.Fatalf("Decide after bound_json tamper = %v, want ErrIntegrity", err)
+		}
+		if gotArgs != nil || tool.executeRaw != 0 {
+			t.Fatal("tampered bound_json action executed")
+		}
+
+		// Valid approval invokes ExecuteBound with exact args and bound_json.
+		freshAct, err := gate.Propose(ctx, testUser, tool, modelArgs)
+		if err != nil {
+			t.Fatalf("Propose 3: %v", err)
+		}
+		resAct, err := gate.Decide(ctx, testUser, freshAct.ID, Approve)
+		if err != nil {
+			t.Fatalf("Decide valid: %v", err)
+		}
+		if resAct.State != store.PendingExecuted || tool.executeRaw != 0 {
+			t.Errorf("state=%q executeRaw=%d", resAct.State, tool.executeRaw)
+		}
+		if string(gotArgs) != string(modelArgs) || string(gotBound) != string(rawBound) {
+			t.Errorf("ExecuteBound got (%s, %s), want (%s, %s)", gotArgs, gotBound, modelArgs, rawBound)
+		}
+	})
+
+	t.Run("legacy 3-tuple pending action with nil BoundJSON stays valid", func(t *testing.T) {
+		st := testutil.NewFakeStore()
+		reg := tools.NewRegistry()
+		var gotBound json.RawMessage
+		called := false
+		tool := &boundCriticalTool{
+			name: "bound_mail_send",
+			onExecute: func(_ context.Context, args, bound json.RawMessage) (tools.Result, error) {
+				called = true
+				gotBound = bound
+				return tools.Result{Content: "sent legacy"}, nil
+			},
+		}
+		_ = reg.Register(tool)
+		gate := New(st, reg, testTTL)
+		ctx := identity.WithUser(context.Background(), testUser)
+		legacyArgs := json.RawMessage(`{"to":["a@example.com"],"subject":"Hi","body":"Plain"}`)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		legacyAction := store.PendingAction{
+			ID:        "legacy-3tuple-id",
+			ToolName:  tool.Name(),
+			ArgsJSON:  legacyArgs,
+			BoundJSON: nil,
+			ArgsHash:  ArgsHash(testUser, tool.Name(), legacyArgs),
+			Preview:   "Send email",
+			State:     store.PendingProposed,
+			CreatedAt: now,
+			ExpiresAt: now.Add(time.Hour),
+		}
+		if err := st.ProposeAction(ctx, testUser, legacyAction); err != nil {
+			t.Fatalf("ProposeAction legacy: %v", err)
+		}
+		claimed, needsExec, err := gate.BeginDecision(ctx, testUser, legacyAction.ID, Approve)
+		if err != nil || !needsExec {
+			t.Fatalf("BeginDecision legacy = (%+v, %v, %v)", claimed, needsExec, err)
+		}
+		done, err := gate.CompleteApproved(ctx, testUser, claimed)
+		if err != nil || done.State != store.PendingExecuted || !called || gotBound != nil {
+			t.Fatalf("CompleteApproved legacy = (%+v, %v, called=%v, bound=%v)", done, err, called, gotBound)
+		}
+	})
+
+	t.Run("classifyFailure and FailureUserReason honor bounded allowlist only", func(t *testing.T) {
+		for _, code := range []string{
+			"source_uidvalidity_mismatch",
+			"source_not_found",
+			"source_integrity_mismatch",
+			"attachment_cap_exceeded",
+			"target_smtp_rejected",
+			"source_imap_error",
+		} {
+			err := codedReasonErr{code: code, msg: "secret detail"}
+			if got := classifyFailure("execute", err); got != code {
+				t.Errorf("classifyFailure(%q) = %q, want %q", code, got, code)
+			}
+			if got := FailureUserReason(err); got == "" || strings.Contains(got, "secret") {
+				t.Errorf("FailureUserReason(%q) = %q", code, got)
+			}
+		}
+		unknown := codedReasonErr{code: "arbitrary_untrusted_code", msg: "secret detail"}
+		if got := classifyFailure("execute", unknown); got != "execution_error" {
+			t.Errorf("unknown FailureReasoner got %q, want execution_error", got)
+		}
+		if got := FailureUserReason(unknown); got != "" {
+			t.Errorf("unknown FailureUserReason = %q, want empty", got)
+		}
+	})
+}

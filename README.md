@@ -22,11 +22,13 @@ It is named after the wise counsellor of Greek myth.
 - **Calendar and Google Workspace:** Inspect calendars, Contacts, Docs, Drive, and Universal
   Search, and look up places, weather, or routes via Google Maps—with every calendar, Doc, or
   Drive write gated by approval.
-- **Email and receptionist delegation:** List, read, label (FairEmail-compatible IMAP keywords),
-  search locally across French, English, and German emails and extracted attachments, compose
-  threaded drafts, and send personal email strictly after approval. Allowlisted external contacts
-  can also email `nestor@` in an isolated Tier 2 receptionist mode to check stripped free/busy
-  windows, propose meetings for approval, or leave requests as owner tasks.
+- **Email and receptionist delegation:** List, read, read paginated extracted or on-demand
+  attachments (`mail_read_attachment`), label (FairEmail-compatible IMAP keywords), search locally
+  across French, English, and German emails and extracted attachments, compose threaded drafts and
+  approval-gated sends copying existing attachments across your own accounts, and send personal email
+  strictly after approval. Allowlisted external contacts can also email `nestor@` in an isolated
+  Tier 2 receptionist mode to check stripped free/busy windows, propose meetings for approval, or
+  leave requests as owner tasks.
 - **People notes:** Maintain user-scoped profiles, tags, and timestamped notes about people
   (optionally linked to Google Contacts).
 - **Web search and skills:** Run live grounded web searches (`web_search`) and reviewed,

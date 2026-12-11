@@ -622,7 +622,7 @@ func (s *Store) GetIndexedEmailsByUIDs(ctx context.Context, user identity.UserID
 	}
 
 	attRows, err := s.pool.Query(ctx, `
-		SELECT message_id, part_id, filename, mime_type, size_bytes, extraction_status, extracted_text
+		SELECT message_id, part_id, filename, mime_type, size_bytes, content_sha256, extraction_status, extracted_text, text_truncated
 		FROM email_attachments
 		WHERE user_id = $1 AND message_id = ANY($2::bigint[])
 		ORDER BY message_id, id ASC`,
@@ -637,7 +637,7 @@ func (s *Store) GetIndexedEmailsByUIDs(ctx context.Context, user identity.UserID
 			emID int64
 			att  store.MailAttachmentDetail
 		)
-		if err := attRows.Scan(&emID, &att.PartID, &att.Filename, &att.MIMEType, &att.SizeBytes, &att.ExtractionStatus, &att.ExtractedText); err != nil {
+		if err := attRows.Scan(&emID, &att.PartID, &att.Filename, &att.MIMEType, &att.SizeBytes, &att.ContentSHA256, &att.ExtractionStatus, &att.ExtractedText, &att.TextTruncated); err != nil {
 			return nil, fmt.Errorf("scan indexed email attachment: %w", err)
 		}
 		if idx, ok := byID[emID]; ok {

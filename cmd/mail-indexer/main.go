@@ -21,6 +21,7 @@ import (
 	"github.com/epierre/nestor/internal/mail"
 	"github.com/epierre/nestor/internal/mailindex"
 	"github.com/epierre/nestor/internal/mailindex/extract"
+	"github.com/epierre/nestor/internal/obs"
 	"github.com/epierre/nestor/internal/store/postgres"
 )
 
@@ -124,7 +125,7 @@ func isInternalHTTPURL(raw string) bool {
 }
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	log := slog.New(obs.NewHandler(slog.NewJSONHandler(os.Stdout, nil)))
 	slog.SetDefault(log)
 	if err := run(log); err != nil {
 		log.Error("mail-indexer stopped", "error", err)
@@ -155,7 +156,7 @@ func run(log *slog.Logger) error {
 		Store:               st,
 		Sealer:              sealer,
 		Provider:            mail.NewIMAPSMTPProvider(),
-		PDF:                 extract.NewPDFClient(cfg.SandboxdURL),
+		PDF:                 extract.NewPDFClient(cfg.SandboxdURL).WithCaller("mail-indexer"),
 		BatchSize:           cfg.SyncBatchSize,
 		FlagRefreshInterval: cfg.FlagRefreshInterval,
 		Log:                 log,
@@ -181,12 +182,13 @@ type idleReconciler interface {
 
 func runLoop(ctx context.Context, w syncRunner, idle idleReconciler, interval time.Duration, log *slog.Logger) {
 	cycle := func() {
-		if err := w.SyncOnce(ctx); err != nil && ctx.Err() == nil {
-			log.Warn("mail sync cycle failed", "error", err)
+		cycleCtx := obs.WithRequestID(ctx, obs.NewRequestID())
+		if err := w.SyncOnce(cycleCtx); err != nil && ctx.Err() == nil {
+			log.WarnContext(cycleCtx, "mail sync cycle failed", "error", err)
 		}
 		if idle != nil {
-			if err := idle.Reconcile(ctx); err != nil && ctx.Err() == nil {
-				log.Warn("mail idle reconcile failed", "error", err)
+			if err := idle.Reconcile(cycleCtx); err != nil && ctx.Err() == nil {
+				log.WarnContext(cycleCtx, "mail idle reconcile failed", "error", err)
 			}
 		}
 	}

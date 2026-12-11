@@ -114,7 +114,17 @@ func TestMigrateUpAndDown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations: %v", err)
 	}
-	if err := migrateDown(ctx, pool, migs[len(migs)-1:]); err != nil {
+	idx19 := -1
+	for i, m := range migs {
+		if m.version == 19 {
+			idx19 = i
+			break
+		}
+	}
+	if idx19 < 0 {
+		t.Fatal("migration 0019 not found")
+	}
+	if err := migrateDown(ctx, pool, migs[idx19:]); err != nil {
 		t.Fatalf("revert 0019 non-destructively: %v", err)
 	}
 	var gotCh string
@@ -1678,4 +1688,105 @@ func TestModelCallsRecordPurpose(t *testing.T) {
 		RequestJSON:    json.RawMessage(`{}`),
 	})
 	assertCode(t, err, checkViolation)
+}
+
+func TestMigration0020UpDown(t *testing.T) {
+	ctx := context.Background()
+	pool := newDatabase(t)
+	migs, err := loadMigrations(migrationFiles)
+	if err != nil {
+		t.Fatalf("loadMigrations: %v", err)
+	}
+	if err := migrateUp(ctx, pool, migs); err != nil {
+		t.Fatalf("migrateUp: %v", err)
+	}
+
+	type colSpec struct {
+		table, col, dataType, nullable string
+	}
+	checkColumns := func(wantExists bool) {
+		t.Helper()
+		for _, c := range []colSpec{
+			{"pending_actions", "bound_json", "json", "YES"},
+			{"email_attachments", "content_sha256", "text", "NO"},
+			{"email_attachments", "text_truncated", "boolean", "NO"},
+		} {
+			var dataType, nullable string
+			err := pool.QueryRow(ctx, `
+				SELECT data_type, is_nullable
+				FROM information_schema.columns
+				WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2`,
+				c.table, c.col,
+			).Scan(&dataType, &nullable)
+			if wantExists {
+				if err != nil {
+					t.Fatalf("expected column %s.%s to exist: %v", c.table, c.col, err)
+				}
+				if dataType != c.dataType || nullable != c.nullable {
+					t.Errorf("%s.%s = (%s, nullable=%s), want (%s, nullable=%s)",
+						c.table, c.col, dataType, nullable, c.dataType, c.nullable)
+				}
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				t.Errorf("%s.%s still exists or errored unexpectedly after down: %v", c.table, c.col, err)
+			}
+		}
+	}
+	checkColumns(true)
+
+	ana, _ := twoUsers(t, pool)
+	convID := openConversation(t, pool, ana)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO pending_actions (id, user_id, conversation_id, tool_name, args_json, bound_json, args_hash, preview, state, created_at, expires_at)
+		VALUES ('pa-null', $1, $2, 'mail_send', '{}', NULL, 'h1', 'p1', 'proposed', now(), now() + interval '1 hour'),
+		       ('pa-bound', $1, $2, 'mail_send', '{}', '{"b":2}', 'h2', 'p2', 'proposed', now(), now() + interval '1 hour')`,
+		ana, convID,
+	); err != nil {
+		t.Fatalf("insert pending_actions: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO mail_accounts (user_id, account, role, address, provider, imap_host, imap_port, imap_username)
+		VALUES ($1, 'primary', 'personal', 'ana@example.com', 'imap_smtp', 'imap.example.com', 993, 'ana@example.com')`,
+		ana,
+	); err != nil {
+		t.Fatalf("insert mail_accounts: %v", err)
+	}
+	msgID := insertID(t, pool, `
+		INSERT INTO email_messages (user_id, account, folder, uidvalidity, uid, subject, sent_at)
+		VALUES ($1, 'primary', 'INBOX', 42, 1, 'subj', now()) RETURNING id`,
+		ana,
+	)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO email_attachments (user_id, message_id, part_id, filename, mime_type, size_bytes, extraction_status, extracted_text, content_sha256, text_truncated)
+		VALUES ($1, $2, '1.2', 'doc.pdf', 'application/pdf', 100, 'ok', 'hi', 'deadbeef', true)`,
+		ana, msgID,
+	); err != nil {
+		t.Fatalf("insert email_attachments: %v", err)
+	}
+
+	idx20 := -1
+	for i, m := range migs {
+		if m.version == 20 {
+			idx20 = i
+			break
+		}
+	}
+	if idx20 < 0 {
+		t.Fatal("migration 0020 not found")
+	}
+	if err := migrateDown(ctx, pool, migs[idx20:idx20+1]); err != nil {
+		t.Fatalf("migrateDown 0020: %v", err)
+	}
+	checkColumns(false)
+
+	if n := count(t, pool, `SELECT count(*) FROM pending_actions WHERE id IN ('pa-null', 'pa-bound')`); n != 2 {
+		t.Errorf("pending_actions rows after 0020 down = %d, want 2", n)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM email_attachments WHERE message_id = $1`, msgID); n != 1 {
+		t.Errorf("email_attachments rows after 0020 down = %d, want 1", n)
+	}
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("re-apply 0020: %v", err)
+	}
+	checkColumns(true)
 }

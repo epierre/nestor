@@ -10,7 +10,7 @@ import (
 
 	_ "github.com/emersion/go-message/charset"
 	gomail "github.com/emersion/go-message/mail"
-	"github.com/epierre/nestor/internal/mail"
+	"github.com/epierre/nestor/internal/mailtext"
 	"github.com/epierre/nestor/internal/store"
 )
 
@@ -63,7 +63,7 @@ func extractEML(ctx context.Context, raw []byte, pdf PDFExtractor, depth int) (s
 
 	var b strings.Builder
 	if subj, err := mr.Header.Subject(); err == nil && strings.TrimSpace(subj) != "" {
-		fmt.Fprintf(&b, "Subject: %s\n", mail.SanitizeText(subj))
+		fmt.Fprintf(&b, "Subject: %s\n", mailtext.SanitizeText(subj))
 	}
 	if from, err := mr.Header.AddressList("From"); err == nil && len(from) > 0 {
 		fmt.Fprintf(&b, "From: %s\n", formatAddrList(from))
@@ -92,11 +92,11 @@ func extractEML(ctx context.Context, raw []byte, pdf PDFExtractor, depth int) (s
 			switch strings.ToLower(ct) {
 			case "", "text/plain":
 				if plainText == "" {
-					plainText = mail.SanitizeText(strings.ToValidUTF8(string(partBytes), "\uFFFD"))
+					plainText = mailtext.SanitizeText(strings.ToValidUTF8(string(partBytes), "\uFFFD"))
 				}
 			case "text/html":
 				if htmlText == "" {
-					htmlText = mail.HTMLToText(strings.ToValidUTF8(string(partBytes), "\uFFFD"))
+					htmlText = mailtext.HTMLToText(strings.ToValidUTF8(string(partBytes), "\uFFFD"))
 				}
 			}
 		case *gomail.AttachmentHeader:
@@ -113,7 +113,7 @@ func extractEML(ctx context.Context, raw []byte, pdf PDFExtractor, depth int) (s
 			}
 			out := extractAtDepth(ctx, ct, fname, partBytes, nestedPDF, depth)
 			if out.Status == store.AttachmentStatusOK && out.Text != "" {
-				nestedTexts = append(nestedTexts, fmt.Sprintf("[Attachment %s]\n%s", mail.SanitizeText(fname), out.Text))
+				nestedTexts = append(nestedTexts, fmt.Sprintf("[Attachment %s]\n%s", mailtext.SanitizeText(fname), out.Text))
 			}
 		}
 	}
@@ -134,9 +134,9 @@ func formatAddrList(addrs []*gomail.Address) string {
 	parts := make([]string, 0, len(addrs))
 	for _, a := range addrs {
 		if a.Name != "" {
-			parts = append(parts, fmt.Sprintf("%s <%s>", mail.SanitizeText(a.Name), mail.SanitizeText(a.Address)))
+			parts = append(parts, fmt.Sprintf("%s <%s>", mailtext.SanitizeText(a.Name), mailtext.SanitizeText(a.Address)))
 		} else {
-			parts = append(parts, mail.SanitizeText(a.Address))
+			parts = append(parts, mailtext.SanitizeText(a.Address))
 		}
 	}
 	return strings.Join(parts, ", ")

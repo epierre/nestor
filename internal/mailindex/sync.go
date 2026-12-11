@@ -2,7 +2,9 @@ package mailindex
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +16,7 @@ import (
 	"github.com/epierre/nestor/internal/identity"
 	"github.com/epierre/nestor/internal/mail"
 	"github.com/epierre/nestor/internal/mailindex/extract"
+	"github.com/epierre/nestor/internal/mailtext"
 	"github.com/epierre/nestor/internal/store"
 )
 
@@ -40,7 +43,7 @@ type Store interface {
 	UpdateFolderModSeq(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, highestModSeq uint64) error
 	PruneDeletedUIDs(ctx context.Context, user identity.UserID, account, folder string, uidvalidity uint32, liveUIDs []uint32) error
 	ListPendingAttachments(ctx context.Context, user identity.UserID, limit int) ([]store.PendingAttachment, error)
-	UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, status, text, lang string) error
+	UpdateAttachmentExtraction(ctx context.Context, user identity.UserID, attachmentID int64, upd store.AttachmentExtractionUpdate) error
 }
 
 type flagRefreshKey struct {
@@ -407,24 +410,32 @@ func (w *Worker) markFlagRefreshed(key flagRefreshKey, now time.Time) {
 	w.lastFlagRefresh[key] = now
 }
 
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
 func (w *Worker) buildIndexedEmail(
 	ctx context.Context,
 	account, folder string,
 	uidvalidity uint32,
 	m mail.SyncMessage,
 ) store.IndexedEmailInput {
-	bodyText := extract.TruncateUTF8(mail.SanitizeText(m.Body), extract.MaxExtractedTextBytes)
+	bodyText := extract.TruncateUTF8(mailtext.SanitizeText(m.Body), extract.MaxExtractedTextBytes)
 	msgLang := DetectLanguage(m.Subject + "\n" + bodyText)
 
 	atts := make([]store.IndexedAttachmentInput, 0, len(m.Attachments))
 	for _, part := range m.Attachments {
 		attIn := store.IndexedAttachmentInput{
 			PartID:    part.PartID,
-			Filename:  mail.SanitizeText(part.Filename),
-			MIMEType:  mail.SanitizeText(part.MIMEType),
+			Filename:  mailtext.SanitizeText(part.Filename),
+			MIMEType:  mailtext.SanitizeText(part.MIMEType),
 			SizeBytes: part.SizeBytes,
 		}
 		fetch, skipStatus := extract.ShouldFetch(part.MIMEType, part.Filename, part.SizeBytes)
+		if fetch && !part.TooLarge && (part.Raw != nil || part.SizeBytes == 0) {
+			attIn.ContentSHA256 = sha256Hex(part.Raw)
+		}
 		switch {
 		case !fetch:
 			attIn.ExtractionStatus = skipStatus
@@ -436,6 +447,7 @@ func (w *Worker) buildIndexedEmail(
 			out := extract.Extract(ctx, part.MIMEType, part.Filename, part.Raw, w.PDF)
 			attIn.ExtractionStatus = out.Status
 			attIn.ExtractedText = out.Text
+			attIn.TextTruncated = out.Truncated
 			attIn.DetectedLang = DetectLanguage(part.Filename + "\n" + out.Text)
 		}
 		atts = append(atts, attIn)
@@ -446,13 +458,13 @@ func (w *Worker) buildIndexedEmail(
 		Folder:        folder,
 		UIDValidity:   uidvalidity,
 		UID:           m.UID,
-		MessageID:     mail.SanitizeText(m.MessageID),
-		InReplyTo:     mail.SanitizeText(m.InReplyTo),
+		MessageID:     mailtext.SanitizeText(m.MessageID),
+		InReplyTo:     mailtext.SanitizeText(m.InReplyTo),
 		ReferencesIDs: m.References,
-		From:          mail.SanitizeText(m.From),
+		From:          mailtext.SanitizeText(m.From),
 		To:            m.To,
 		Cc:            m.Cc,
-		Subject:       mail.SanitizeText(m.Subject),
+		Subject:       mailtext.SanitizeText(m.Subject),
 		SentAt:        m.Date,
 		Flags:         m.Flags,
 		BodyText:      bodyText,
@@ -476,24 +488,37 @@ func (w *Worker) retryPendingAttachments(ctx context.Context, user identity.User
 		}
 		raw, tooLarge, err := w.Provider.FetchAttachmentPart(ctx, cfg, p.Folder, p.UID, p.PartID, extract.MaxAttachmentBytes)
 		if errors.Is(err, mail.ErrMessageNotFound) {
-			_ = w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, store.AttachmentStatusFailed, "", LangSimple)
+			_ = w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, store.AttachmentExtractionUpdate{
+				Status:       store.AttachmentStatusFailed,
+				DetectedLang: LangSimple,
+			})
 			continue
 		}
 		if err != nil {
-			w.log().Warn("retry fetch pending attachment failed", "user_id", user, "attachment_id", p.ID, "error", err)
+			w.log().WarnContext(ctx, "retry fetch pending attachment failed", "user_id", user, "attachment_id", p.ID, "error", err)
 			continue
 		}
 		if tooLarge {
-			if err := w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, store.AttachmentStatusTooLarge, "", LangSimple); err != nil {
+			if err := w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, store.AttachmentExtractionUpdate{
+				Status:       store.AttachmentStatusTooLarge,
+				DetectedLang: LangSimple,
+			}); err != nil {
 				return err
 			}
 			continue
 		}
+		digest := sha256Hex(raw)
 		out := extract.Extract(ctx, p.MIMEType, p.Filename, raw, w.PDF)
 		if out.Status == store.AttachmentStatusPending {
 			continue
 		}
-		if err := w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, out.Status, out.Text, DetectLanguage(p.Filename+"\n"+out.Text)); err != nil {
+		if err := w.Store.UpdateAttachmentExtraction(ctx, user, p.ID, store.AttachmentExtractionUpdate{
+			Status:        out.Status,
+			Text:          out.Text,
+			DetectedLang:  DetectLanguage(p.Filename + "\n" + out.Text),
+			ContentSHA256: digest,
+			TextTruncated: out.Truncated,
+		}); err != nil {
 			return err
 		}
 	}

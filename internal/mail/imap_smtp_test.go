@@ -29,6 +29,7 @@ import (
 	"github.com/emersion/go-smtp"
 	"github.com/epierre/nestor/internal/mail"
 	"github.com/epierre/nestor/internal/store"
+	"github.com/epierre/nestor/internal/tools"
 )
 
 func selfSignedTLS(t *testing.T) (serverCfg, clientCfg *tls.Config) {
@@ -153,7 +154,7 @@ func (s *mockSMTPSession) Data(r io.Reader) error {
 func (s *mockSMTPSession) Reset()        { s.from = ""; s.to = nil }
 func (s *mockSMTPSession) Logout() error { return nil }
 
-func startMockSMTPServer(t *testing.T, be *mockSMTPBackend, serverTLS *tls.Config, implicitTLS bool) int {
+func startMockSMTPServer(t *testing.T, be smtp.Backend, serverTLS *tls.Config, implicitTLS bool) int {
 	t.Helper()
 	srv := smtp.NewServer(be)
 	srv.Domain = "127.0.0.1"
@@ -640,3 +641,332 @@ func TestIMAPSMTPFailureModes(t *testing.T) {
 		t.Error("expected TestSMTP on closed port to fail")
 	}
 }
+
+func TestFetchAttachmentRejectsNonAttachmentPartAndUIDValidityMismatch(t *testing.T) {
+	serverTLS, clientTLS := selfSignedTLS(t)
+	caps := imap.CapSet{
+		imap.CapIMAP4rev1: {},
+		imap.CapIMAP4rev2: {},
+		imap.CapUIDPlus:   {},
+	}
+	mem, rawPort := startMockIMAPServer(t, serverTLS, caps)
+	u := imapmemserver.NewUser("alice@example.com", "pw")
+	mem.AddUser(u)
+	if err := u.Create("INBOX", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	rawMsg := "Date: Mon, 30 Nov 2026 10:00:00 +0000\r\n" +
+		"From: Bob <bob@example.com>\r\n" +
+		"To: Alice <alice@example.com>\r\n" +
+		"Subject: Two attachments\r\n" +
+		"Message-ID: <two-atts@example.com>\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n" +
+		"--mix\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n\r\n" +
+		"Body text.\r\n" +
+		"--mix\r\n" +
+		"Content-Type: application/pdf; name=\"a.pdf\"\r\n" +
+		"Content-Disposition: attachment; filename=\"a.pdf\"\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\n" +
+		"JVBERi0xLjQK\r\n" +
+		"--mix\r\n" +
+		"Content-Type: text/plain; name=\"b.txt\"\r\n" +
+		"Content-Disposition: attachment; filename=\"b.txt\"\r\n\r\n" +
+		"Second file.\r\n" +
+		"--mix--\r\n"
+	uid := appendMemMessage(t, u, "INBOX", rawMsg)
+
+	// Wrap rawPort behind a TLS connection-counting proxy to assert single-connection batching.
+	var connCount int
+	var connMu sync.Mutex
+	proxyLn, err := tls.Listen("tcp", "127.0.0.1:0", serverTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+	go func() {
+		for {
+			down, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			connMu.Lock()
+			connCount++
+			connMu.Unlock()
+			go func(d net.Conn) {
+				defer d.Close()
+				up, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", rawPort), clientTLS)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				go func() { _, _ = io.Copy(up, d) }()
+				_, _ = io.Copy(d, up)
+			}(down)
+		}
+	}()
+
+	prov := mail.NewIMAPSMTPProvider()
+	cfg := mail.IMAPConfig{
+		Host:       "127.0.0.1",
+		Port:       proxyLn.Addr().(*net.TCPAddr).Port,
+		Username:   "alice@example.com",
+		Secret:     "pw",
+		AuthMethod: mail.AuthPlain,
+		TLSConfig:  clientTLS,
+	}
+	ctx := context.Background()
+
+	detail, err := prov.ReadMessage(ctx, cfg, mail.ReadRequest{Folder: "INBOX", UID: uid})
+	if err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+
+	// Non-attachment body part ("1") and missing part ("9.9") fail with ErrAttachmentNotFound (tools.ErrValidation).
+	for _, badPart := range []string{"1", "9.9", "invalid"} {
+		_, err := prov.FetchAttachment(ctx, cfg, mail.FetchAttachmentRequest{
+			Folder: "INBOX", ExpectedUIDValidity: detail.UIDValidity, UID: uid, PartID: badPart, MaxBytes: 1 << 20,
+		})
+		if !errors.Is(err, mail.ErrAttachmentNotFound) || !errors.Is(err, tools.ErrValidation) {
+			t.Errorf("FetchAttachment(part=%q) err = %v, want ErrAttachmentNotFound + ErrValidation", badPart, err)
+		}
+	}
+	if _, _, err := prov.FetchAttachmentPart(ctx, cfg, "INBOX", uid, "1", 1<<20); !errors.Is(err, mail.ErrAttachmentNotFound) {
+		t.Errorf("FetchAttachmentPart(part=1) err = %v, want ErrAttachmentNotFound", err)
+	}
+
+	// UIDVALIDITY mismatch fails with ErrUIDValidityMismatch (tools.ErrValidation).
+	if _, err := prov.FetchAttachment(ctx, cfg, mail.FetchAttachmentRequest{
+		Folder: "INBOX", ExpectedUIDValidity: detail.UIDValidity + 999, UID: uid, PartID: "2", MaxBytes: 1 << 20,
+	}); !errors.Is(err, mail.ErrUIDValidityMismatch) || !errors.Is(err, tools.ErrValidation) {
+		t.Errorf("FetchAttachment(wrong UIDValidity) err = %v, want ErrUIDValidityMismatch + ErrValidation", err)
+	}
+
+	// FetchAttachments batches multiple parts from one folder over a single IMAP connection.
+	connMu.Lock()
+	connCount = 0
+	connMu.Unlock()
+	batch, err := prov.FetchAttachments(ctx, cfg, mail.FetchAttachmentsRequest{
+		Folder: "INBOX",
+		Items: []mail.FetchAttachmentsItem{
+			{ExpectedUIDValidity: detail.UIDValidity, UID: uid, PartID: "2"},
+			{ExpectedUIDValidity: detail.UIDValidity, UID: uid, PartID: "3"},
+		},
+		MaxTotalBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("FetchAttachments: %v", err)
+	}
+	connMu.Lock()
+	gotConns := connCount
+	connMu.Unlock()
+	if gotConns != 1 {
+		t.Errorf("FetchAttachments opened %d IMAP connections, want 1", gotConns)
+	}
+	if len(batch) != 2 || string(batch[0].Raw) != "%PDF-1.4\n" || string(batch[1].Raw) != "Second file." {
+		t.Errorf("unexpected batch results: %+v", batch)
+	}
+
+	// Cumulative decoded budget > MaxTotalBytes fails closed with ErrAttachmentTooLarge.
+	if _, err := prov.FetchAttachments(ctx, cfg, mail.FetchAttachmentsRequest{
+		Folder: "INBOX",
+		Items: []mail.FetchAttachmentsItem{
+			{ExpectedUIDValidity: detail.UIDValidity, UID: uid, PartID: "2"},
+			{ExpectedUIDValidity: detail.UIDValidity, UID: uid, PartID: "3"},
+		},
+		MaxTotalBytes: 12,
+	}); !errors.Is(err, mail.ErrAttachmentTooLarge) {
+		t.Errorf("cumulative budget overflow err = %v, want ErrAttachmentTooLarge", err)
+	}
+}
+
+func TestTransferDeadlineSplitFromConnectTimeout(t *testing.T) {
+	serverTLS, clientTLS := selfSignedTLS(t)
+	prov := &mail.IMAPSMTPProvider{
+		Timeout:         80 * time.Millisecond,
+		TransferTimeout: 600 * time.Millisecond,
+	}
+
+	// 1. Slow IMAP greeting (>80ms connect timeout) fails fast.
+	slowGreetIMAP, err := tls.Listen("tcp", "127.0.0.1:0", serverTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slowGreetIMAP.Close()
+	go func() {
+		for {
+			c, err := slowGreetIMAP.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				time.Sleep(200 * time.Millisecond)
+				_, _ = fmt.Fprint(conn, "* OK Ready\r\n")
+			}(c)
+		}
+	}()
+	if _, err := prov.TestIMAP(context.Background(), mail.IMAPConfig{
+		Host: "127.0.0.1", Port: slowGreetIMAP.Addr().(*net.TCPAddr).Port,
+		Username: "a", Secret: "s", TLSConfig: clientTLS,
+	}); err == nil {
+		t.Fatal("expected slow IMAP greeting to fail fast on connect timeout")
+	}
+
+	// 2. Fast auth, slow bulk IMAP FETCH & APPEND (180ms > 80ms connect, < 600ms transfer) succeed.
+	transferIMAP, err := tls.Listen("tcp", "127.0.0.1:0", serverTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transferIMAP.Close()
+	go func() {
+		for {
+			c, err := transferIMAP.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+				_, _ = rw.WriteString("* OK [CAPABILITY IMAP4rev1 SPECIAL-USE UIDPLUS AUTH=PLAIN] Ready\r\n")
+				_ = rw.Flush()
+				for {
+					line, err := rw.ReadString('\n')
+					if err != nil {
+						return
+					}
+					fields := strings.Fields(line)
+					if len(fields) < 2 {
+						continue
+					}
+					tag, cmd := fields[0], strings.ToUpper(fields[1])
+					upper := strings.ToUpper(line)
+					switch cmd {
+					case "LOGIN":
+						_, _ = fmt.Fprintf(rw, "%s OK LOGIN\r\n", tag)
+					case "CAPABILITY":
+						_, _ = rw.WriteString("* CAPABILITY IMAP4rev1 SPECIAL-USE UIDPLUS\r\n")
+						_, _ = fmt.Fprintf(rw, "%s OK CAPABILITY\r\n", tag)
+					case "LIST":
+						_, _ = rw.WriteString("* LIST (\\HasNoChildren \\Drafts) \"/\" \"Drafts\"\r\n")
+						_, _ = fmt.Fprintf(rw, "%s OK LIST\r\n", tag)
+					case "EXAMINE":
+						_, _ = rw.WriteString("* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n")
+						_, _ = fmt.Fprintf(rw, "%s OK [READ-ONLY] EXAMINE\r\n", tag)
+					case "APPEND":
+						if strings.HasSuffix(fields[len(fields)-1], "}") {
+							idx := strings.LastIndex(fields[len(fields)-1], "{")
+							sizeStr := strings.TrimSuffix(fields[len(fields)-1][idx+1:], "}")
+							if n, convErr := strconv.Atoi(sizeStr); convErr == nil {
+								_, _ = rw.WriteString("+ Ready\r\n")
+								_ = rw.Flush()
+								buf := make([]byte, n)
+								_, _ = io.ReadFull(rw, buf)
+								_, _ = rw.ReadString('\n')
+							}
+						}
+						time.Sleep(180 * time.Millisecond)
+						_, _ = fmt.Fprintf(rw, "%s OK [APPENDUID 77 9] APPEND\r\n", tag)
+					case "UID":
+						if strings.Contains(upper, "BODYSTRUCTURE") {
+							_, _ = rw.WriteString("* 1 FETCH (UID 5 ENVELOPE (\"Mon, 30 Nov 2026 10:00:00 +0000\" \"Subj\" ((\"Bob\" NIL \"bob\" \"example.com\")) NIL NIL ((\"Alice\" NIL \"alice\" \"example.com\")) NIL NIL NIL \"<m5@example.com>\") BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\") NIL NIL \"7BIT\" 5 1 NIL NIL NIL NIL)(\"APPLICATION\" \"PDF\" (\"NAME\" \"slow.pdf\") NIL NIL \"7BIT\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"slow.pdf\")) NIL NIL) \"MIXED\" (\"BOUNDARY\" \"mix\") NIL NIL NIL))\r\n")
+							_, _ = fmt.Fprintf(rw, "%s OK UID FETCH\r\n", tag)
+						} else if strings.Contains(upper, "BODY.PEEK[2]") {
+							time.Sleep(180 * time.Millisecond)
+							_, _ = rw.WriteString("* 1 FETCH (UID 5 BODY[2]<0> {4}\r\nABCD)\r\n")
+							_, _ = fmt.Fprintf(rw, "%s OK UID FETCH\r\n", tag)
+						} else {
+							_, _ = fmt.Fprintf(rw, "%s OK UID\r\n", tag)
+						}
+					case "LOGOUT":
+						_, _ = rw.WriteString("* BYE\r\n")
+						_, _ = fmt.Fprintf(rw, "%s OK LOGOUT\r\n", tag)
+						_ = rw.Flush()
+						return
+					default:
+						_, _ = fmt.Fprintf(rw, "%s OK\r\n", tag)
+					}
+					_ = rw.Flush()
+				}
+			}(c)
+		}
+	}()
+
+	imapCfg := mail.IMAPConfig{
+		Host: "127.0.0.1", Port: transferIMAP.Addr().(*net.TCPAddr).Port,
+		Username: "a", Secret: "s", TLSConfig: clientTLS,
+	}
+	fetched, err := prov.FetchAttachment(context.Background(), imapCfg, mail.FetchAttachmentRequest{
+		Folder: "INBOX", ExpectedUIDValidity: 77, UID: 5, PartID: "2", MaxBytes: 1 << 20,
+	})
+	if err != nil || string(fetched.Raw) != "ABCD" {
+		t.Fatalf("FetchAttachment slow transfer = (%+v, %v), want ABCD", fetched, err)
+	}
+	draftRes, err := prov.AppendDraft(context.Background(), imapCfg, mail.AppendDraftRequest{Raw: []byte("Subject: Slow Draft\r\n\r\nhi\r\n")})
+	if err != nil || draftRes.UID != 9 {
+		t.Fatalf("AppendDraft slow transfer = (%+v, %v), want UID 9", draftRes, err)
+	}
+
+	// 3. Slow SMTP greeting fails fast, whereas slow SMTP DATA (180ms < 600ms) succeeds.
+	slowGreetSMTP, err := tls.Listen("tcp", "127.0.0.1:0", serverTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slowGreetSMTP.Close()
+	go func() {
+		for {
+			c, err := slowGreetSMTP.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				time.Sleep(200 * time.Millisecond)
+				_, _ = fmt.Fprint(conn, "220 slow ESMTP\r\n")
+			}(c)
+		}
+	}()
+	if _, err := prov.SendMessage(context.Background(), mail.SMTPConfig{
+		Host: "127.0.0.1", Port: slowGreetSMTP.Addr().(*net.TCPAddr).Port,
+		TLSMode: store.SMTPTLSImplicit, Username: "a", Secret: "s", TLSConfig: clientTLS,
+	}, mail.SendRequest{From: "a@example.com", Recipients: []string{"b@example.com"}, Raw: []byte("hi\r\n")}); err == nil {
+		t.Fatal("expected slow SMTP greeting to fail fast on connect timeout")
+	}
+
+	be := &slowDataSMTPBackend{delay: 180 * time.Millisecond}
+	slowDataPort := startMockSMTPServer(t, be, serverTLS, true)
+	if _, err := prov.SendMessage(context.Background(), mail.SMTPConfig{
+		Host: "127.0.0.1", Port: slowDataPort,
+		TLSMode: store.SMTPTLSImplicit, Username: "a", Secret: "s", TLSConfig: clientTLS,
+	}, mail.SendRequest{From: "a@example.com", Recipients: []string{"b@example.com"}, Raw: []byte("Subject: Slow\r\n\r\nhi\r\n"), MessageID: "<slow@example.com>"}); err != nil {
+		t.Fatalf("SendMessage slow DATA failed despite TransferTimeout: %v", err)
+	}
+}
+
+type slowDataSMTPBackend struct {
+	delay time.Duration
+}
+
+func (b *slowDataSMTPBackend) NewSession(*smtp.Conn) (smtp.Session, error) {
+	return &slowDataSMTPSession{delay: b.delay}, nil
+}
+
+type slowDataSMTPSession struct {
+	delay time.Duration
+}
+
+func (s *slowDataSMTPSession) AuthMechanisms() []string { return []string{sasl.Plain} }
+func (s *slowDataSMTPSession) Auth(string) (sasl.Server, error) {
+	return sasl.NewPlainServer(func(_, _, _ string) error { return nil }), nil
+}
+func (s *slowDataSMTPSession) Mail(string, *smtp.MailOptions) error { return nil }
+func (s *slowDataSMTPSession) Rcpt(string, *smtp.RcptOptions) error { return nil }
+func (s *slowDataSMTPSession) Data(r io.Reader) error {
+	_, _ = io.ReadAll(r)
+	time.Sleep(s.delay)
+	return nil
+}
+func (s *slowDataSMTPSession) Reset()        {}
+func (s *slowDataSMTPSession) Logout() error { return nil }

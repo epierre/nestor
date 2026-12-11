@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/epierre/nestor/internal/approval"
 	"github.com/epierre/nestor/internal/channel"
@@ -2634,4 +2635,122 @@ func TestHandleAppTurnWithoutTelegramChatIDGuidesUserOnApprovalAndReminder(t *te
 	if !sawTimeResult || !sawReminderGuidance || !sawDMGuidance {
 		t.Errorf("sawTimeResult=%v sawReminderGuidance=%v sawDMGuidance=%v toolResults=%v", sawTimeResult, sawReminderGuidance, sawDMGuidance, toolResults)
 	}
+}
+
+type binderValidationTool struct {
+	name    string
+	bindErr error
+}
+
+func (b binderValidationTool) Name() string        { return b.name }
+func (b binderValidationTool) Description() string { return "validates and binds proposal" }
+func (b binderValidationTool) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object"}`)
+}
+func (b binderValidationTool) Risk() tools.Risk { return tools.RiskCritical }
+func (b binderValidationTool) Preview(json.RawMessage) (string, error) {
+	return "fallback preview", nil
+}
+func (b binderValidationTool) BindProposal(context.Context, json.RawMessage) (tools.ProposalBinding, error) {
+	if b.bindErr != nil {
+		return tools.ProposalBinding{}, b.bindErr
+	}
+	return tools.ProposalBinding{
+		Preview:   "Bound preview",
+		BoundJSON: json.RawMessage(`{"ok":true}`),
+	}, nil
+}
+func (b binderValidationTool) Execute(context.Context, json.RawMessage) (tools.Result, error) {
+	return tools.Result{Content: "executed"}, nil
+}
+
+func TestAgentSurfacesSanitizedPreviewValidationCauseAndKeepsStoreErrorFatal(t *testing.T) {
+	t.Run("ProposalBinder validation error surfaces sanitized bounded cause without aborting turn", func(t *testing.T) {
+		var logs bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(obs.NewHandler(slog.NewJSONHandler(&logs, nil))))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		reg := tools.NewRegistry()
+		longCause := fmt.Errorf("%w: source part_id 9.9 not found\u202e\x07 %s", tools.ErrValidation, strings.Repeat("é", 400))
+		if err := reg.Register(binderValidationTool{name: "bind_send", bindErr: longCause}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		st := testutil.NewFakeStore()
+		turns := []model.CompletionResponse{
+			{ToolCalls: []model.ToolCall{{
+				ID:        "call_bind_err",
+				Name:      "bind_send",
+				Arguments: json.RawMessage(`{}`),
+			}}},
+			{Content: "I could not find part 9.9."},
+		}
+		var turn int
+		client := &testutil.FakeModel{Reply: func(model.CompletionRequest) (model.CompletionResponse, error) {
+			resp := turns[turn]
+			turn++
+			return resp, nil
+		}}
+		opts := testOptions()
+		opts.Tools = reg
+		opts.Approvals = approval.New(st, reg, time.Hour)
+		a := New(client, st, opts)
+
+		reply := send(t, a, 1, "send it")
+		if reply != "I could not find part 9.9." {
+			t.Fatalf("reply = %q, want recovery reply", reply)
+		}
+		if len(st.PendingActions(1)) != 0 {
+			t.Fatalf("expected 0 pending actions, got %d", len(st.PendingActions(1)))
+		}
+		calls := st.ToolCalls(1)
+		if len(calls) != 1 || calls[0].Status != store.ToolCallStatusRejected {
+			t.Fatalf("calls = %+v, want 1 rejected", calls)
+		}
+		toolMsg := toolResult(t, client, "call_bind_err")
+		const prefix = "[data]\nerror: invalid arguments for approval preview: "
+		if !strings.HasPrefix(toolMsg, prefix) {
+			t.Fatalf("toolMsg = %q, want prefix %q", toolMsg, prefix)
+		}
+		cause := strings.TrimPrefix(toolMsg, prefix)
+		if !strings.Contains(cause, "source part_id 9.9 not found") {
+			t.Errorf("cause = %q, missing validation detail", cause)
+		}
+		if strings.ContainsRune(toolMsg, '\u202e') || strings.ContainsRune(toolMsg, '\x07') {
+			t.Errorf("unsanitized control/bidi rune in %q", toolMsg)
+		}
+		if !utf8.ValidString(toolMsg) {
+			t.Errorf("toolMsg is not valid UTF-8: %q", toolMsg)
+		}
+		if len(cause) > 512 {
+			t.Errorf("sanitized cause len = %d, want <= 512 bytes", len(cause))
+		}
+		if rawLogs := logs.String(); !strings.Contains(rawLogs, `"reason":"invalid_preview_args"`) || strings.Contains(rawLogs, "part_id 9.9") {
+			t.Errorf("unexpected logs: %s", rawLogs)
+		}
+	})
+
+	t.Run("store failure during Propose remains fatal", func(t *testing.T) {
+		reg := tools.NewRegistry()
+		if err := reg.Register(binderValidationTool{name: "bind_send"}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		storeErr := errors.New("postgres unavailable")
+		st := failingProposeStore{FakeStore: testutil.NewFakeStore(), err: storeErr}
+		client := &testutil.FakeModel{Reply: func(model.CompletionRequest) (model.CompletionResponse, error) {
+			return model.CompletionResponse{ToolCalls: []model.ToolCall{{
+				ID:        "call_store_fail",
+				Name:      "bind_send",
+				Arguments: json.RawMessage(`{}`),
+			}}}, nil
+		}}
+		opts := testOptions()
+		opts.Tools = reg
+		opts.Approvals = approval.New(st, reg, time.Hour)
+		a := New(client, st, opts)
+
+		if _, err := a.HandleMessage(identity.WithUser(context.Background(), 1), "send it"); !errors.Is(err, storeErr) || !strings.Contains(err.Error(), "propose action") {
+			t.Fatalf("err = %v, want fatal propose action wrapping %v", err, storeErr)
+		}
+	})
 }
