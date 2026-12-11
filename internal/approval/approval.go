@@ -123,9 +123,25 @@ func (g *Gate) Propose(ctx context.Context, user identity.UserID, tool tools.Too
 	if len(bytes.TrimSpace(args)) == 0 {
 		args = json.RawMessage("{}")
 	}
-	rawPreview, err := previewFor(ctx, tool, args)
-	if err != nil {
-		return store.PendingAction{}, fmt.Errorf("preview %s: %w", tool.Name(), err)
+	var (
+		rawPreview string
+		boundJSON  json.RawMessage
+		err        error
+	)
+	if binder, ok := tool.(tools.ProposalBinder); ok {
+		binding, bindErr := binder.BindProposal(ctx, args)
+		if bindErr != nil {
+			return store.PendingAction{}, fmt.Errorf("bind proposal %s: %w", tool.Name(), bindErr)
+		}
+		rawPreview = binding.Preview
+		if len(bytes.TrimSpace(binding.BoundJSON)) > 0 {
+			boundJSON = binding.BoundJSON
+		}
+	} else {
+		rawPreview, err = previewFor(ctx, tool, args)
+		if err != nil {
+			return store.PendingAction{}, fmt.Errorf("preview %s: %w", tool.Name(), err)
+		}
 	}
 	preview := escapePreview(rawPreview)
 	if n := utf16Len(preview); n > MaxPreviewUTF16 {
@@ -148,7 +164,8 @@ func (g *Gate) Propose(ctx context.Context, user identity.UserID, tool tools.Too
 		ConversationID: convIDPtr,
 		ToolName:       tool.Name(),
 		ArgsJSON:       args,
-		ArgsHash:       ArgsHash(user, tool.Name(), args),
+		BoundJSON:      boundJSON,
+		ArgsHash:       ArgsHashWithBound(user, tool.Name(), args, boundJSON),
 		Preview:        preview,
 		State:          store.PendingProposed,
 		CreatedAt:      created,
@@ -244,22 +261,34 @@ func previewFor(ctx context.Context, tool tools.Tool, args json.RawMessage) (str
 	return tool.Preview(args)
 }
 
-// Decide applies decision to the user's pending action. Approval runs the tool at most once, with
-// the user in context, and only if the action is unexpired and its arguments still match the hash
-// taken at proposal. The returned action shows the state after the decision.
+// Decide applies decision to the user's pending action synchronously. Approval runs the tool at most
+// once, with the user in context, and only if the action is unexpired and its arguments and bound
+// metadata still match the hash taken at proposal.
 func (g *Gate) Decide(ctx context.Context, user identity.UserID, actionID string, decision Decision) (store.PendingAction, error) {
+	action, needsExec, err := g.BeginDecision(ctx, user, actionID, decision)
+	if err != nil || !needsExec {
+		return action, err
+	}
+	return g.CompleteApproved(ctx, user, action)
+}
+
+// BeginDecision validates and records the user's decision synchronously. When decision is Approve
+// and verification succeeds, it atomically transitions the action from proposed to approved and
+// returns needsExecution=true so the caller may run CompleteApproved asynchronously without losing
+// single-execution guarantees.
+func (g *Gate) BeginDecision(ctx context.Context, user identity.UserID, actionID string, decision Decision) (store.PendingAction, bool, error) {
 	if decision != Approve && decision != Reject {
-		return store.PendingAction{}, fmt.Errorf("unknown decision %q", decision)
+		return store.PendingAction{}, false, fmt.Errorf("unknown decision %q", decision)
 	}
 	action, err := g.store.GetPendingAction(ctx, user, actionID)
 	if errors.Is(err, store.ErrActionNotFound) {
-		return store.PendingAction{}, ErrNoPendingAction
+		return store.PendingAction{}, false, ErrNoPendingAction
 	}
 	if err != nil {
-		return store.PendingAction{}, fmt.Errorf("load pending action: %w", err)
+		return store.PendingAction{}, false, fmt.Errorf("load pending action: %w", err)
 	}
 	if action.State != store.PendingProposed {
-		return store.PendingAction{}, ErrNoPendingAction
+		return store.PendingAction{}, false, ErrNoPendingAction
 	}
 	now := g.instant()
 
@@ -269,10 +298,10 @@ func (g *Gate) Decide(ctx context.Context, user identity.UserID, actionID string
 			DecidedAt: &now,
 		})
 		if err != nil {
-			return store.PendingAction{}, err
+			return store.PendingAction{}, false, err
 		}
 		g.note(ctx, user, rejected.ConversationID, fmt.Sprintf(noteRejected, rejected.ID))
-		return rejected, nil
+		return rejected, false, nil
 	}
 
 	if !now.Before(action.ExpiresAt) {
@@ -281,23 +310,23 @@ func (g *Gate) Decide(ctx context.Context, user identity.UserID, actionID string
 			DecidedAt: &now,
 		})
 		if err != nil {
-			return store.PendingAction{}, err
+			return store.PendingAction{}, false, err
 		}
 		g.note(ctx, user, expired.ConversationID, fmt.Sprintf(noteExpired, expired.ID))
-		return expired, ErrExpired
+		return expired, false, ErrExpired
 	}
 
-	if ArgsHash(user, action.ToolName, action.ArgsJSON) != action.ArgsHash {
+	if ArgsHashWithBound(user, action.ToolName, action.ArgsJSON, action.BoundJSON) != action.ArgsHash {
 		failed, err := g.move(ctx, user, action.ID, store.PendingProposed, store.PendingUpdate{
 			State:     store.PendingFailed,
 			DecidedAt: &now,
 			Error:     ErrIntegrity.Error(),
 		})
 		if err != nil {
-			return store.PendingAction{}, err
+			return store.PendingAction{}, false, err
 		}
 		g.note(ctx, user, failed.ConversationID, fmt.Sprintf(noteIntegrity, failed.ID))
-		return failed, ErrIntegrity
+		return failed, false, ErrIntegrity
 	}
 
 	// Claiming the action is the step that makes approval happen once: a second approval finds it
@@ -307,9 +336,14 @@ func (g *Gate) Decide(ctx context.Context, user identity.UserID, actionID string
 		DecidedAt: &now,
 	})
 	if err != nil {
-		return store.PendingAction{}, err
+		return store.PendingAction{}, false, err
 	}
-	return g.run(ctx, user, claimed)
+	return claimed, true, nil
+}
+
+// CompleteApproved executes an action previously claimed via BeginDecision and records its outcome.
+func (g *Gate) CompleteApproved(ctx context.Context, user identity.UserID, action store.PendingAction) (store.PendingAction, error) {
+	return g.run(ctx, user, action)
 }
 
 type approvedCriticalExecutionKey struct{}
@@ -343,7 +377,12 @@ func (g *Gate) run(ctx context.Context, user identity.UserID, action store.Pendi
 	if err != nil {
 		return g.fail(userCtx, user, action, time.Since(start), "lookup", fmt.Errorf("look up %s: %w", action.ToolName, err))
 	}
-	res, err := tool.Execute(userCtx, action.ArgsJSON)
+	var res tools.Result
+	if be, ok := tool.(tools.BoundExecutor); ok {
+		res, err = be.ExecuteBound(userCtx, action.ArgsJSON, action.BoundJSON)
+	} else {
+		res, err = tool.Execute(userCtx, action.ArgsJSON)
+	}
 	latency := time.Since(start)
 	if err != nil {
 		return g.fail(userCtx, user, action, latency, "execute", fmt.Errorf("execute %s: %w", action.ToolName, err))
@@ -391,6 +430,33 @@ func (g *Gate) fail(ctx context.Context, user identity.UserID, action store.Pend
 	return failed, cause
 }
 
+// FailureReasoner is implemented by tool errors that expose a bounded, static failure code for
+// structured logs and user-facing failure notices without leaking raw untrusted error text.
+type FailureReasoner interface {
+	FailureReason() string
+}
+
+var allowedFailureReasons = map[string]string{
+	"source_uidvalidity_mismatch": "source mailbox changed since proposal",
+	"source_not_found":            "source message or attachment no longer exists",
+	"source_integrity_mismatch":   "source attachment changed since proposal",
+	"attachment_cap_exceeded":     "attachment size or count limit exceeded",
+	"target_smtp_rejected":        "SMTP server rejected message",
+	"source_imap_error":           "could not fetch source attachment from IMAP",
+}
+
+// FailureUserReason returns a static user-safe explanation when cause implements FailureReasoner
+// with an allowlisted failure code, or empty string otherwise.
+func FailureUserReason(cause error) string {
+	var r FailureReasoner
+	if errors.As(cause, &r) {
+		if msg, ok := allowedFailureReasons[r.FailureReason()]; ok {
+			return msg
+		}
+	}
+	return ""
+}
+
 // classifyFailure maps a critical tool failure to a content-free reason for structured logs so
 // untrusted tool error text is never emitted to application logs.
 func classifyFailure(stage string, cause error) string {
@@ -403,6 +469,12 @@ func classifyFailure(stage string, cause error) string {
 	case "encode_result":
 		return "encode_error"
 	default:
+		var r FailureReasoner
+		if errors.As(cause, &r) {
+			if _, ok := allowedFailureReasons[r.FailureReason()]; ok {
+				return r.FailureReason()
+			}
+		}
 		switch {
 		case errors.Is(cause, context.DeadlineExceeded):
 			return "timeout"
@@ -636,6 +708,20 @@ func ArgsHash(user identity.UserID, tool string, args json.RawMessage) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%d\x00%d\x00%s\x00", user, len(tool), tool)
 	h.Write(args)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ArgsHashWithBound extends ArgsHash to cover optional BoundJSON metadata while preserving exact
+// 3-tuple ArgsHash compatibility when bound is empty or nil.
+func ArgsHashWithBound(user identity.UserID, tool string, args, bound json.RawMessage) string {
+	if len(bound) == 0 {
+		return ArgsHash(user, tool, args)
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "bound\x00%d\x00%d\x00%s\x00%d\x00", user, len(tool), tool, len(args))
+	h.Write(args)
+	fmt.Fprintf(h, "\x00%d\x00", len(bound))
+	h.Write(bound)
 	return hex.EncodeToString(h.Sum(nil))
 }
 

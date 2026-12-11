@@ -354,7 +354,11 @@ func (v *AgentView) Lookup(name string) (Tool, error) {
 		return nil, err
 	}
 	if t.Risk() == RiskCritical {
-		return &refusingTool{Tool: t}, nil
+		ref := &refusingTool{Tool: t}
+		if pb, ok := t.(ProposalBinder); ok {
+			return &refusingBinderTool{refusingTool: ref, binder: pb}, nil
+		}
+		return ref, nil
 	}
 	return t, nil
 }
@@ -376,10 +380,23 @@ func (r *refusingTool) Execute(ctx context.Context, args json.RawMessage) (Resul
 	return Result{}, ErrCriticalRefusal
 }
 
+func (r *refusingTool) ExecuteBound(ctx context.Context, args, bound json.RawMessage) (Result, error) {
+	return Result{}, ErrCriticalRefusal
+}
+
 // PreviewFor forwards to the wrapped tool, so that the wrapper previews as the tool does.
 func (r *refusingTool) PreviewFor(ctx context.Context, args json.RawMessage) (string, error) {
 	if cp, ok := r.Tool.(ContextPreviewer); ok {
 		return cp.PreviewFor(ctx, args)
 	}
 	return r.Tool.Preview(args)
+}
+
+type refusingBinderTool struct {
+	*refusingTool
+	binder ProposalBinder
+}
+
+func (r *refusingBinderTool) BindProposal(ctx context.Context, args json.RawMessage) (ProposalBinding, error) {
+	return r.binder.BindProposal(ctx, args)
 }

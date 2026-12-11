@@ -221,6 +221,9 @@ func run() error {
 	// Deferred after stopMCP and st.Close so LIFO drains active 'app' turns and auto-titles BEFORE
 	// stopping MCP supervisors or closing PostgreSQL.
 	defer drainAppRunner(appRunner, 15*time.Second)
+	// Deferred after drainAppRunner so LIFO drains in-flight Telegram approval executions BEFORE
+	// draining app turns, stopping MCP supervisors, or closing PostgreSQL.
+	defer drainTelegramApprovals(bot, 30*time.Second)
 	if sealer != nil {
 		delegationDeps := maildelegation.ReceptionistDeps{
 			Store:    st,
@@ -451,6 +454,17 @@ func drainAppRunner(runner interface{ Shutdown(context.Context) error }, timeout
 	defer cancel()
 	if err := runner.Shutdown(drainCtx); err != nil {
 		slog.Warn("app conversation runner drain timed out", "error", err)
+	}
+}
+
+func drainTelegramApprovals(waiter interface{ Wait(context.Context) error }, timeout time.Duration) {
+	if waiter == nil {
+		return
+	}
+	drainCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := waiter.Wait(drainCtx); err != nil {
+		slog.Warn("telegram approval execution drain timed out", "error", err)
 	}
 }
 

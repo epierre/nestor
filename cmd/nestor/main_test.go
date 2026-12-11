@@ -717,9 +717,10 @@ func TestAppRunnerDrainRunsBeforeMCPAndStoreClose(t *testing.T) {
 		defer record("store_close")
 		defer record("stop_mcp")
 		defer drainAppRunner(&orderedShutdownStub{onShutdown: func() { record("app_drain") }}, time.Second)
+		defer drainTelegramApprovals(&orderedWaitStub{onWait: func() { record("tg_approval_drain") }}, time.Second)
 	}()
 
-	want := []string{"app_drain", "stop_mcp", "store_close"}
+	want := []string{"tg_approval_drain", "app_drain", "stop_mcp", "store_close"}
 	if !reflect.DeepEqual(events, want) {
 		t.Fatalf("LIFO shutdown sequence = %v, want %v", events, want)
 	}
@@ -731,6 +732,15 @@ type orderedShutdownStub struct {
 
 func (o *orderedShutdownStub) Shutdown(context.Context) error {
 	o.onShutdown()
+	return nil
+}
+
+type orderedWaitStub struct {
+	onWait func()
+}
+
+func (o *orderedWaitStub) Wait(context.Context) error {
+	o.onWait()
 	return nil
 }
 

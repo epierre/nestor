@@ -58,6 +58,26 @@ type ContextPreviewer interface {
 	PreviewFor(ctx context.Context, args json.RawMessage) (string, error)
 }
 
+// ProposalBinding holds the human-readable approval preview and optional server-resolved metadata
+// bound alongside the model's arguments at proposal time.
+type ProposalBinding struct {
+	Preview   string
+	BoundJSON json.RawMessage
+}
+
+// ProposalBinder is implemented by critical tools that resolve and freeze authoritative state
+// (such as source message UIDVALIDITY and attachment SHA-256 digests) into BoundJSON at proposal
+// time without modifying the model's ArgsJSON.
+type ProposalBinder interface {
+	BindProposal(ctx context.Context, args json.RawMessage) (ProposalBinding, error)
+}
+
+// BoundExecutor is implemented by critical tools that consume both the model's ArgsJSON and the
+// proposal-time BoundJSON during approved execution.
+type BoundExecutor interface {
+	ExecuteBound(ctx context.Context, args json.RawMessage, bound json.RawMessage) (Result, error)
+}
+
 // MarkData wraps tool output in a marker stating it is untrusted data.
 func MarkData(content string) string {
 	return "[data]\n" + content

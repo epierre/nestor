@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -27,9 +28,10 @@ const (
 	defaultBaseURL = "https://api.telegram.org"
 	platform       = "telegram"
 
-	pollSeconds = 50
-	pollMargin  = 10 * time.Second // on top of the long poll, for the response to arrive
-	sendTimeout = 30 * time.Second
+	pollSeconds         = 50
+	pollMargin          = 10 * time.Second // on top of the long poll, for the response to arrive
+	sendTimeout         = 30 * time.Second
+	approvalExecTimeout = 3 * time.Minute
 
 	defaultMinBackoff = time.Second
 	defaultMaxBackoff = time.Minute
@@ -39,15 +41,16 @@ const (
 	noticeFailure  = "Something went wrong, try again shortly."
 	noticeTextOnly = "I can only read text messages for now."
 
-	cardQuestion       = "\n\nApprove this action?"
-	callbackApprove    = "approve"
-	callbackReject     = "reject"
-	answerApproved     = "Approved."
-	answerRejected     = "Rejected."
-	answerNoLongerPend = "This action is no longer pending."
-	answerExpired      = "This action has expired."
-	answerNotVerified  = "This action could not be verified, so it did not run."
-	answerFailed       = "The action failed."
+	cardQuestion          = "\n\nApprove this action?"
+	callbackApprove       = "approve"
+	callbackReject        = "reject"
+	answerApproved        = "Approved."
+	answerApprovedRunning = "Approved, running..."
+	answerRejected        = "Rejected."
+	answerNoLongerPend    = "This action is no longer pending."
+	answerExpired         = "This action has expired."
+	answerNotVerified     = "This action could not be verified, so it did not run."
+	answerFailed          = "The action failed."
 )
 
 var _ channel.Channel = (*Channel)(nil)
@@ -64,6 +67,14 @@ type Decider interface {
 	Decide(ctx context.Context, user identity.UserID, actionID string, decision approval.Decision) (store.PendingAction, error)
 }
 
+// AsyncDecider splits decision claim from execution so callback queries can be answered immediately
+// while long-running approved actions run concurrently outside Telegram polling. approval.Gate
+// implements it.
+type AsyncDecider interface {
+	BeginDecision(ctx context.Context, user identity.UserID, actionID string, decision approval.Decision) (store.PendingAction, bool, error)
+	CompleteApproved(ctx context.Context, user identity.UserID, action store.PendingAction) (store.PendingAction, error)
+}
+
 // Channel long-polls Telegram for messages. The bot token is part of every request URL, so errors
 // from the HTTP client must pass through call before they reach a log.
 type Channel struct {
@@ -74,6 +85,7 @@ type Channel struct {
 	http       *http.Client
 	minBackoff time.Duration
 	maxBackoff time.Duration
+	execWG     sync.WaitGroup
 }
 
 // New returns a Channel for the bot with token.
@@ -202,6 +214,44 @@ func (c *Channel) handleCallback(ctx context.Context, q callbackQuery) error {
 		c.answer(ctx, q.ID, answerNoLongerPend)
 		return nil
 	}
+	if ad, ok := c.decider.(AsyncDecider); ok {
+		action, needsExec, err := ad.BeginDecision(ctx, user, actionID, decision)
+		if !needsExec {
+			if !settled(action, err) {
+				return fmt.Errorf("decide: %w", err)
+			}
+			c.answer(ctx, q.ID, answerText(decision, action, err))
+			if text := outcomeMessage(action, err); text != "" {
+				if sendErr := c.Send(ctx, q.Message.Chat.ID, text); sendErr != nil {
+					slog.WarnContext(ctx, "outcome not sent", "error", sendErr)
+				}
+			}
+			return nil
+		}
+		c.answer(ctx, q.ID, answerApprovedRunning)
+		execBase := context.WithoutCancel(ctx)
+		chatID := q.Message.Chat.ID
+		c.execWG.Add(1)
+		go func() {
+			defer c.execWG.Done()
+			execCtx, cancelExec := context.WithTimeout(execBase, approvalExecTimeout)
+			defer cancelExec()
+			doneAction, execErr := ad.CompleteApproved(execCtx, user, action)
+			if !settled(doneAction, execErr) {
+				slog.ErrorContext(execBase, "approved action did not settle", "action_id", action.ID, "error", execErr)
+				return
+			}
+			if text := outcomeMessage(doneAction, execErr); text != "" {
+				sendCtx, cancelSend := context.WithTimeout(execBase, sendTimeout)
+				defer cancelSend()
+				if sendErr := c.Send(sendCtx, chatID, text); sendErr != nil {
+					slog.WarnContext(execBase, "outcome not sent", "action_id", action.ID, "error", sendErr)
+				}
+			}
+		}()
+		return nil
+	}
+
 	action, err := c.decider.Decide(ctx, user, actionID, decision)
 	if !settled(action, err) {
 		return fmt.Errorf("decide: %w", err)
@@ -215,6 +265,21 @@ func (c *Channel) handleCallback(ctx context.Context, q callbackQuery) error {
 		}
 	}
 	return nil
+}
+
+// Wait blocks until all in-flight asynchronous approval executions finish or ctx expires.
+func (c *Channel) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		c.execWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // outcomeMessage is the chat message that reports a settled decision. It is empty when there is
@@ -232,6 +297,9 @@ func outcomeMessage(action store.PendingAction, err error) string {
 	case action.State == store.PendingExpired:
 		return "Expired, not run: " + action.Preview
 	case action.State == store.PendingFailed:
+		if reason := approval.FailureUserReason(err); reason != "" {
+			return "Failed (" + reason + "): " + action.Preview
+		}
 		return "Failed: " + action.Preview
 	}
 	return ""

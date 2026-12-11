@@ -15,6 +15,7 @@ import (
 	"github.com/epierre/nestor/internal/approval"
 	"github.com/epierre/nestor/internal/channel"
 	"github.com/epierre/nestor/internal/identity"
+	"github.com/epierre/nestor/internal/mailtext"
 	"github.com/epierre/nestor/internal/model"
 	"github.com/epierre/nestor/internal/store"
 	"github.com/epierre/nestor/internal/tools"
@@ -28,6 +29,8 @@ const (
 	noticeNewConversation = "Started a new conversation."
 
 	toolsUnavailable = "error: no tools are available"
+
+	maxProposalValidationCauseBytes = 512
 )
 
 // ToolRegistry looks up tools and lists them for the model.
@@ -412,8 +415,14 @@ func (a *Agent) dispatchToolCalls(ctx context.Context, user identity.UserID, con
 					case errors.Is(proposeErr, tools.ErrValidation):
 						status = store.ToolCallStatusRejected
 						reason = "invalid_preview_args"
-						errText = tools.ErrValidation.Error()
-						content = tools.MarkData("error: invalid arguments for approval preview")
+						cause := sanitizeProposalValidationError(proposeErr)
+						if cause != "" {
+							errText = cause
+							content = tools.MarkData("error: invalid arguments for approval preview: " + cause)
+						} else {
+							errText = tools.ErrValidation.Error()
+							content = tools.MarkData("error: invalid arguments for approval preview")
+						}
 					default:
 						return nil, fmt.Errorf("propose action: %w", proposeErr)
 					}
@@ -684,4 +693,14 @@ func (a *Agent) appendTrustedIntakeContext(ctx context.Context, user identity.Us
 			Content:    tools.MarkData(b.String()),
 		},
 	)
+}
+
+func sanitizeProposalValidationError(err error) string {
+	if err == nil {
+		return ""
+	}
+	clean := mailtext.SanitizeText(strings.ToValidUTF8(err.Error(), "\uFFFD"))
+	clean = strings.NewReplacer("\n", " ", "\t", " ").Replace(clean)
+	clean = strings.TrimSpace(clean)
+	return mailtext.TruncateUTF8Bytes(clean, maxProposalValidationCauseBytes)
 }
