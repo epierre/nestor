@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/epierre/nestor/internal/obs"
 	"github.com/epierre/nestor/internal/sandbox"
 	"github.com/epierre/nestor/internal/skills"
 )
@@ -25,7 +26,7 @@ const (
 )
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	log := slog.New(obs.NewHandler(slog.NewJSONHandler(os.Stdout, nil)))
 	slog.SetDefault(log)
 	if err := run(log); err != nil {
 		log.Error("sandboxd stopped", "error", err)

@@ -18,16 +18,16 @@ var (
 	errZipInvalid  = errors.New("invalid or malformed office archive")
 )
 
-func extractOfficeArchive(kind attachmentKind, raw []byte) (string, string) {
+func extractOfficeArchive(kind attachmentKind, raw []byte) (string, string, bool) {
 	if int64(len(raw)) > MaxAttachmentBytes {
-		return "", store.AttachmentStatusTooLarge
+		return "", store.AttachmentStatusTooLarge, false
 	}
 	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
-		return "", store.AttachmentStatusFailed
+		return "", store.AttachmentStatusFailed, false
 	}
 	if len(zr.File) > MaxZipEntries {
-		return "", store.AttachmentStatusTooLarge
+		return "", store.AttachmentStatusTooLarge, false
 	}
 
 	ratioLimit := int64(len(raw)) * MaxZipRatio
@@ -48,28 +48,29 @@ func extractOfficeArchive(kind attachmentKind, raw []byte) (string, string) {
 
 	var totalRead int64
 	var b strings.Builder
+	truncated := false
 	for _, f := range entries {
 		rc, err := f.Open()
 		if err != nil {
-			return "", store.AttachmentStatusFailed
+			return "", store.AttachmentStatusFailed, false
 		}
 		entryCap := min(int64(MaxZipEntryBytes), maxTotal-totalRead)
 		if entryCap <= 0 {
 			_ = rc.Close()
-			return "", store.AttachmentStatusTooLarge
+			return "", store.AttachmentStatusTooLarge, false
 		}
 		data, err := io.ReadAll(io.LimitReader(rc, entryCap+1))
 		_ = rc.Close()
 		if err != nil {
-			return "", store.AttachmentStatusFailed
+			return "", store.AttachmentStatusFailed, false
 		}
 		totalRead += int64(len(data))
 		if int64(len(data)) > entryCap || totalRead > maxTotal {
-			return "", store.AttachmentStatusTooLarge
+			return "", store.AttachmentStatusTooLarge, false
 		}
 		txt, err := extractXMLText(kind, data)
 		if err != nil {
-			return "", store.AttachmentStatusFailed
+			return "", store.AttachmentStatusFailed, false
 		}
 		if txt != "" {
 			if b.Len() > 0 {
@@ -77,11 +78,12 @@ func extractOfficeArchive(kind attachmentKind, raw []byte) (string, string) {
 			}
 			b.WriteString(txt)
 			if b.Len() >= MaxExtractedTextBytes {
+				truncated = true
 				break
 			}
 		}
 	}
-	return b.String(), store.AttachmentStatusOK
+	return b.String(), store.AttachmentStatusOK, truncated
 }
 
 func officeEntryWanted(kind attachmentKind, name string) bool {

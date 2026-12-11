@@ -3,6 +3,8 @@ package mailindex
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
@@ -110,6 +112,7 @@ func (f *fakeSyncProvider) FetchFlagsSince(_ context.Context, _ mail.IMAPConfig,
 type fakePDFExtractor struct {
 	available bool
 	text      string
+	truncated bool
 }
 
 func (p *fakePDFExtractor) ExtractPDF(context.Context, []byte) extract.PDFExtractResult {
@@ -119,7 +122,7 @@ func (p *fakePDFExtractor) ExtractPDF(context.Context, []byte) extract.PDFExtrac
 	if p.text == "" {
 		return extract.PDFExtractResult{Status: store.AttachmentStatusEmpty}
 	}
-	return extract.PDFExtractResult{Status: store.AttachmentStatusOK, Text: p.text}
+	return extract.PDFExtractResult{Status: store.AttachmentStatusOK, Text: p.text, Truncated: p.truncated}
 }
 
 func setupSyncUser(t *testing.T, base *testutil.FakeStore, sealer *credentials.Sealer, user identity.UserID, account, host string) {
@@ -383,4 +386,85 @@ func (r *routedFakeSyncProvider) FetchAttachmentPart(ctx context.Context, cfg ma
 }
 func (r *routedFakeSyncProvider) FetchFlagsSince(ctx context.Context, cfg mail.IMAPConfig, folder string, maxUID uint32, sinceModSeq uint64, condstore bool) ([]mail.SyncFlagUpdate, uint64, error) {
 	return r.byHost[cfg.Host].FetchFlagsSince(ctx, cfg, folder, maxUID, sinceModSeq, condstore)
+}
+
+func TestSyncPopulatesContentSHA256AndTextTruncated(t *testing.T) {
+	base := testutil.NewFakeStore()
+	idxStore := testutil.NewFakeMailIndexStore(base)
+	sealer, err := credentials.NewSealer(bytes.Repeat([]byte{8}, credentials.KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupSyncUser(t, base, sealer, 1, "primary", "imap.user1")
+
+	now := time.Date(2026, 5, 4, 10, 0, 0, 0, time.UTC)
+	txtRaw := []byte(strings.Repeat("x", extract.MaxExtractedTextBytes+512))
+	pdfRaw := []byte("%PDF-1.4\n%sample-pdf-bytes\n")
+
+	wantTXTSum := sha256.Sum256(txtRaw)
+	wantTXTHex := hex.EncodeToString(wantTXTSum[:])
+	wantPDFSum := sha256.Sum256(pdfRaw)
+	wantPDFHex := hex.EncodeToString(wantPDFSum[:])
+
+	prov := &fakeSyncProvider{
+		folders: map[string]*fakeSyncFolder{
+			"INBOX": {
+				uidvalidity: 77,
+				msgs: map[uint32]mail.SyncMessage{
+					1: {
+						UID: 1, UIDValidity: 77, Date: now,
+						Subject: "Digests and truncation",
+						Body:    "Body",
+						Attachments: []mail.SyncAttachmentPart{
+							{
+								PartID:    "1.2",
+								Filename:  "huge.txt",
+								MIMEType:  "text/plain",
+								SizeBytes: int64(len(txtRaw)),
+								Raw:       txtRaw,
+							},
+							{
+								PartID:    "1.3",
+								Filename:  "report.pdf",
+								MIMEType:  "application/pdf",
+								SizeBytes: int64(len(pdfRaw)),
+								Raw:       pdfRaw,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	pdf := &fakePDFExtractor{available: false}
+	w := &Worker{Store: idxStore, Sealer: sealer, Provider: prov, PDF: pdf}
+
+	// Cycle 1: txt indexed truncated + SHA256; PDF pending + SHA256.
+	if err := w.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce 1: %v", err)
+	}
+	ctx1 := identity.WithUser(context.Background(), 1)
+	txtRec, err := base.GetIndexedAttachment(ctx1, 1, "primary", "INBOX", 77, 1, "1.2")
+	if err != nil {
+		t.Fatalf("GetIndexedAttachment 1.2: %v", err)
+	}
+	if txtRec.ContentSHA256 != wantTXTHex || !txtRec.TextTruncated || len(txtRec.ExtractedText) != extract.MaxExtractedTextBytes {
+		t.Errorf("txtRec = (sha=%q want=%q, trunc=%v, len=%d)", txtRec.ContentSHA256, wantTXTHex, txtRec.TextTruncated, len(txtRec.ExtractedText))
+	}
+
+	// Cycle 2: sandboxd recovers with Truncated=true -> retry updates PDF text_truncated + preserves/records SHA256.
+	pdf.available = true
+	pdf.text = "Truncated PDF summary"
+	pdf.truncated = true
+	if err := w.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce 2: %v", err)
+	}
+	pdfRec, err := base.GetIndexedAttachment(ctx1, 1, "primary", "INBOX", 77, 1, "1.3")
+	if err != nil {
+		t.Fatalf("GetIndexedAttachment 1.3: %v", err)
+	}
+	if pdfRec.ContentSHA256 != wantPDFHex || !pdfRec.TextTruncated || pdfRec.ExtractionStatus != store.AttachmentStatusOK {
+		t.Errorf("pdfRec = (sha=%q want=%q, trunc=%v, status=%q)", pdfRec.ContentSHA256, wantPDFHex, pdfRec.TextTruncated, pdfRec.ExtractionStatus)
+	}
 }

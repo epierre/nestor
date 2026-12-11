@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/epierre/nestor/internal/obs"
 	"github.com/epierre/nestor/internal/sandbox"
 	"github.com/epierre/nestor/internal/store"
 )
@@ -82,15 +83,20 @@ func TestPDFClientFailureModes(t *testing.T) {
 			if r.URL.Path != "/extract-pdf" || r.Header.Get("Content-Type") != "application/pdf" {
 				t.Errorf("unexpected request %s %s", r.URL.Path, r.Header.Get("Content-Type"))
 			}
+			if r.Header.Get("X-Request-Id") != "req-pdf-client" || r.Header.Get("X-Caller") != "nestor" {
+				t.Errorf("correlation headers = (X-Request-Id=%q, X-Caller=%q)", r.Header.Get("X-Request-Id"), r.Header.Get("X-Caller"))
+			}
 			_ = json.NewEncoder(w).Encode(sandbox.PDFResult{
-				ExitCode: 0,
-				Text:     "Facture\x07\u202e " + strings.Repeat("a", MaxExtractedTextBytes+100),
+				ExitCode:  0,
+				Truncated: true,
+				Text:      "Facture\x07\u202e " + strings.Repeat("a", MaxExtractedTextBytes+100),
 			})
 		}))
-		resOK := NewPDFClient(srvOK.URL).ExtractPDF(ctx, samplePDF)
+		reqCtx := obs.WithRequestID(ctx, "req-pdf-client")
+		resOK := NewPDFClient(srvOK.URL).WithCaller("nestor").ExtractPDF(reqCtx, samplePDF)
 		srvOK.Close()
-		if resOK.Status != store.AttachmentStatusOK {
-			t.Fatalf("ok -> %q, want ok", resOK.Status)
+		if resOK.Status != store.AttachmentStatusOK || !resOK.Truncated {
+			t.Fatalf("ok -> (%q, truncated=%v), want (ok, true)", resOK.Status, resOK.Truncated)
 		}
 		if len(resOK.Text) != MaxExtractedTextBytes || strings.ContainsRune(resOK.Text, '\u202e') {
 			t.Errorf("len=%d, contains bidi=%v", len(resOK.Text), strings.ContainsRune(resOK.Text, '\u202e'))

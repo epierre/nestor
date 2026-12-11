@@ -21,6 +21,15 @@ func WithRequestID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, contextKey{}, id)
 }
 
+// RequestIDFrom returns the request ID carried by ctx, or "" if none is set.
+func RequestIDFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(contextKey{}).(string)
+	return id
+}
+
 // Handler adds the request ID and user ID carried by a record's context to the line, as top-level
 // fields. Log with the *Context functions of slog for them to appear.
 type Handler struct {

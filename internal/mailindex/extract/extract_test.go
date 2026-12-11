@@ -143,7 +143,7 @@ func TestExtractUnsupportedAndTooLarge(t *testing.T) {
 	if fetch, status := ShouldFetch("image/png", "photo.png", 1024); fetch || status != store.AttachmentStatusUnsupported {
 		t.Errorf("image/png ShouldFetch = (%v, %q), want (false, unsupported)", fetch, status)
 	}
-	if fetch, status := ShouldFetch("application/pdf", "huge.pdf", MaxAttachmentBytes+1); fetch || status != store.AttachmentStatusTooLarge {
+	if fetch, status := ShouldFetch("application/pdf", "huge.pdf", MaxEncodedAttachmentHintBytes+1); fetch || status != store.AttachmentStatusTooLarge {
 		t.Errorf("huge.pdf ShouldFetch = (%v, %q), want (false, too_large)", fetch, status)
 	}
 	if fetch, status := ShouldFetch("application/pdf", "ok.pdf", 4096); !fetch || status != "" {
@@ -154,6 +154,21 @@ func TestExtractUnsupportedAndTooLarge(t *testing.T) {
 	}
 	if out := Extract(context.Background(), "application/pdf", "ok.pdf", []byte("%PDF-1.7\n..."), nil); out.Status != store.AttachmentStatusPending {
 		t.Errorf("nil PDFExtractor status = %q, want pending", out.Status)
+	}
+}
+
+func TestShouldFetchAllowsEncodedBase64UpTo25MiBDecoded(t *testing.T) {
+	// 24.5 MiB decoded in RFC 2045 base64 with CRLF line breaks is ~33.5 MiB.
+	if fetch, status := ShouldFetch("application/pdf", "big.pdf", 35*1024*1024); !fetch || status != "" {
+		t.Errorf("ShouldFetch(35 MiB encoded) = (%v, %q), want (true, '')", fetch, status)
+	}
+	if fetch, status := ShouldFetch("application/pdf", "too-big.pdf", MaxEncodedAttachmentHintBytes+1); fetch || status != store.AttachmentStatusTooLarge {
+		t.Errorf("ShouldFetch(>38 MiB encoded) = (%v, %q), want (false, too_large)", fetch, status)
+	}
+	rawOver := make([]byte, MaxAttachmentBytes+1)
+	copy(rawOver, "%PDF-1.4\n")
+	if out := Extract(context.Background(), "application/pdf", "over.pdf", rawOver, nil); out.Status != store.AttachmentStatusTooLarge {
+		t.Errorf("Extract(>25 MiB decoded) = %q, want too_large", out.Status)
 	}
 }
 

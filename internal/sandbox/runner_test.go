@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -50,11 +51,15 @@ func (f *fakeEngine) Start(_ context.Context, id string) error {
 }
 
 func (f *fakeEngine) Wait(ctx context.Context, _ string) (int, error) {
-	if f.block {
+	f.mu.Lock()
+	block := f.block
+	exitCode := f.exitCode
+	f.mu.Unlock()
+	if block {
 		<-ctx.Done()
 		return 0, ctx.Err()
 	}
-	return f.exitCode, nil
+	return exitCode, nil
 }
 
 func (f *fakeEngine) AttachStdin(_ context.Context, _ string) (io.WriteCloser, error) {
@@ -80,17 +85,23 @@ func (w *fakeWriteCloser) Write(p []byte) (int, error) {
 func (w *fakeWriteCloser) Close() error { return nil }
 
 func (f *fakeEngine) Logs(_ context.Context, _ string, max int) ([]byte, bool, error) {
-	if len(f.output) > max {
-		return f.output[:max], true, nil
+	f.mu.Lock()
+	out := slices.Clone(f.output)
+	f.mu.Unlock()
+	if len(out) > max {
+		return out[:max], true, nil
 	}
-	return f.output, false, nil
+	return out, false, nil
 }
 
 func (f *fakeEngine) StdoutLogs(_ context.Context, _ string, max int) ([]byte, bool, error) {
+	f.mu.Lock()
 	out := f.stdoutOut
 	if out == nil {
 		out = f.output
 	}
+	out = slices.Clone(out)
+	f.mu.Unlock()
 	if len(out) > max {
 		return out[:max], true, nil
 	}

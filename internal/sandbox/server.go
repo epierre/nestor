@@ -1,12 +1,16 @@
 package sandbox
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"mime"
 	"net/http"
+	"strings"
+
+	"github.com/epierre/nestor/internal/obs"
 )
 
 // maxRequestBytes caps a skill run request, arguments included.
@@ -69,8 +73,18 @@ func NewHandler(r *Runner, pdf *PDFExtractor, log *slog.Logger) http.Handler {
 	})
 
 	mux.HandleFunc("POST /extract-pdf", func(w http.ResponseWriter, req *http.Request) {
+		reqID := sanitizeHeaderToken(req.Header.Get("X-Request-Id"), 128)
+		if reqID == "" {
+			reqID = obs.NewRequestID()
+		}
+		ctx := obs.WithRequestID(req.Context(), reqID)
+		caller := sanitizeHeaderToken(req.Header.Get("X-Caller"), 64)
+		if caller == "" {
+			caller = "unknown"
+		}
+
 		refused := func(status int, msg string) {
-			log.Warn("pdf extract request refused", "reason", msg)
+			log.WarnContext(ctx, "pdf extract request refused", "caller", caller, "reason", msg)
 			writeJSON(w, status, map[string]string{"error": msg})
 		}
 		if pdf == nil {
@@ -82,35 +96,47 @@ func NewHandler(r *Runner, pdf *PDFExtractor, log *slog.Logger) http.Handler {
 			refused(http.StatusBadRequest, "Content-Type must be application/pdf")
 			return
 		}
+		if req.ContentLength > MaxPDFBytes {
+			refused(http.StatusRequestEntityTooLarge, "pdf exceeds max size")
+			return
+		}
 
 		body := http.MaxBytesReader(w, req.Body, MaxPDFBytes)
-		pdfBytes, err := io.ReadAll(body)
-		if err != nil {
-			var tooLarge *http.MaxBytesError
-			if errors.As(err, &tooLarge) {
-				refused(http.StatusRequestEntityTooLarge, "pdf exceeds max size")
-				return
-			}
-			refused(http.StatusBadRequest, "read pdf body: "+err.Error())
-			return
-		}
-		if len(pdfBytes) == 0 {
-			refused(http.StatusBadRequest, "empty pdf payload")
-			return
-		}
-
-		res, err := pdf.Extract(req.Context(), pdfBytes)
+		res, err := pdf.ExtractStream(ctx, body, caller)
+		var tooLarge *http.MaxBytesError
 		switch {
+		case errors.Is(err, ErrPDFTooLarge) || errors.As(err, &tooLarge):
+			refused(http.StatusRequestEntityTooLarge, "pdf exceeds max size")
 		case errors.Is(err, ErrRefused):
 			refused(http.StatusBadRequest, err.Error())
+		case errors.Is(err, errPDFBodyRead):
+			refused(http.StatusBadRequest, err.Error())
+		case errors.Is(err, context.Canceled) && req.Context().Err() != nil:
+			refused(http.StatusRequestTimeout, "request canceled")
 		case err != nil:
-			log.Error("pdf extraction failed", "error", err)
+			log.ErrorContext(ctx, "pdf extraction failed", "caller", caller, "error", err)
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		default:
 			writeJSON(w, http.StatusOK, res)
 		}
 	})
 	return mux
+}
+
+func sanitizeHeaderToken(raw string, maxLen int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || maxLen <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), maxLen))
+	for i := 0; i < len(trimmed) && b.Len() < maxLen; i++ {
+		c := trimmed[i]
+		if c > 0x20 && c < 0x7f {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

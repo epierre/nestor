@@ -87,3 +87,13 @@ func TestRequestIDsDiffer(t *testing.T) {
 		t.Errorf("got %q and %q", first, second)
 	}
 }
+
+func TestRequestIDFrom(t *testing.T) {
+	if got := RequestIDFrom(context.Background()); got != "" {
+		t.Errorf("RequestIDFrom(Background) = %q, want empty", got)
+	}
+	ctx := WithRequestID(context.Background(), "req-123")
+	if got := RequestIDFrom(ctx); got != "req-123" {
+		t.Errorf("RequestIDFrom = %q, want req-123", got)
+	}
+}
