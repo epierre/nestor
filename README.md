@@ -80,7 +80,8 @@ docker compose -f deploy/docker-compose.yml restart mail-indexer
 
 # Optional: enable the Web UI over Tailscale HTTPS (enable MagicDNS and HTTPS
 # Certificates in Tailscale DNS, set TAILSCALE_HOSTNAME and optional TS_AUTHKEY / TS_EXTRA_ARGS
-# in deploy/.env—or complete interactive login via `docker compose logs tailscale`—then add logins):
+# in deploy/.env—or complete interactive login via `docker compose logs tailscale`—approve
+# the node as an exit node in the Tailscale admin console if desired, then add logins):
 docker compose -f deploy/docker-compose.yml exec nestor /nestor auth list
 printf 'your-strong-passphrase\n' | \
   docker compose -f deploy/docker-compose.yml exec -T nestor /nestor auth set-password 1 yourlogin

@@ -68,8 +68,9 @@ services:
       - no-new-privileges:true
     mem_limit: 1g
 
-  # Dedicated userspace Tailscale sidecar terminating *.ts.net TLS via Serve (AllowFunnel: false).
-  # Publishes zero host ports and receives zero Nestor, DB, LLM, Telegram, or encryption secrets.
+  # Dedicated Tailscale sidecar terminating *.ts.net TLS via Serve (AllowFunnel: false) and
+  # advertising as a kernel-mode exit node. Publishes zero host ports and receives zero Nestor,
+  # DB, LLM, Telegram, or encryption secrets.
   tailscale:
     image: tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
     restart: unless-stopped
@@ -77,9 +78,9 @@ services:
       # Use TS_HOSTNAME instead of Docker hostname so /etc/hosts does not shadow nestor DNS.
       TS_HOSTNAME: ${TAILSCALE_HOSTNAME:-nestor}
       TS_AUTHKEY: ${TS_AUTHKEY:-}
-      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
+      TS_EXTRA_ARGS: "--advertise-exit-node ${TS_EXTRA_ARGS:-}"
       TS_STATE_DIR: /var/lib/tailscale
-      TS_USERSPACE: "true"
+      TS_USERSPACE: "false"
       TS_SERVE_CONFIG: /config/serve.json
     volumes:
       - ./tailscale:/config:ro
@@ -87,8 +88,16 @@ services:
     networks:
       - tailscale-egress
       - web
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: 1
+      net.ipv6.conf.all.forwarding: 1
     cap_drop:
       - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
     security_opt:
       - no-new-privileges:true
     mem_limit: 128m

@@ -25,6 +25,7 @@ type compose struct {
 		CapDrop     []string          `yaml:"cap_drop"`
 		CapAdd      []string          `yaml:"cap_add"`
 		Devices     []string          `yaml:"devices"`
+		Sysctls     map[string]string `yaml:"sysctls"`
 		SecurityOpt []string          `yaml:"security_opt"`
 		Ports       []any             `yaml:"ports"`
 		Profiles    []string          `yaml:"profiles"`
@@ -557,11 +558,25 @@ func TestTailscaleSidecarAndCaddyIsolated(t *testing.T) {
 	if !slices.Contains(ts.CapDrop, "ALL") {
 		t.Error("tailscale: capabilities not dropped")
 	}
-	if len(ts.CapAdd) != 0 {
-		t.Errorf("tailscale cap_add = %v, want empty (userspace mode)", ts.CapAdd)
+	wantCapAdd := []string{"NET_ADMIN", "NET_RAW"}
+	if !slices.Equal(ts.CapAdd, wantCapAdd) {
+		t.Errorf("tailscale cap_add = %v, want %v (kernel TUN exit-node mode)", ts.CapAdd, wantCapAdd)
 	}
-	if len(ts.Devices) != 0 {
-		t.Errorf("tailscale devices = %v, want empty (userspace mode)", ts.Devices)
+	wantDevices := []string{"/dev/net/tun:/dev/net/tun"}
+	if !slices.Equal(ts.Devices, wantDevices) {
+		t.Errorf("tailscale devices = %v, want %v (kernel TUN exit-node mode)", ts.Devices, wantDevices)
+	}
+	wantSysctls := map[string]string{
+		"net.ipv4.ip_forward":          "1",
+		"net.ipv6.conf.all.forwarding": "1",
+	}
+	if len(ts.Sysctls) != len(wantSysctls) {
+		t.Errorf("tailscale sysctls = %v, want %v", ts.Sysctls, wantSysctls)
+	}
+	for k, want := range wantSysctls {
+		if ts.Sysctls[k] != want {
+			t.Errorf("tailscale sysctl %s = %q, want %q", k, ts.Sysctls[k], want)
+		}
 	}
 	if !slices.Contains(ts.SecurityOpt, "no-new-privileges:true") {
 		t.Error("tailscale: no-new-privileges not set")
@@ -575,9 +590,9 @@ func TestTailscaleSidecarAndCaddyIsolated(t *testing.T) {
 	wantTSEnv := map[string]string{
 		"TS_HOSTNAME":     "${TAILSCALE_HOSTNAME:-nestor}",
 		"TS_AUTHKEY":      "${TS_AUTHKEY:-}",
-		"TS_EXTRA_ARGS":   "${TS_EXTRA_ARGS:-}",
+		"TS_EXTRA_ARGS":   "--advertise-exit-node ${TS_EXTRA_ARGS:-}",
 		"TS_STATE_DIR":    "/var/lib/tailscale",
-		"TS_USERSPACE":    "true",
+		"TS_USERSPACE":    "false",
 		"TS_SERVE_CONFIG": "/config/serve.json",
 	}
 	if len(ts.Environment) != len(wantTSEnv) {
