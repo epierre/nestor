@@ -216,8 +216,9 @@ with `nestor` (outbound HTTPS to upstream APIs, read-only rootfs, user `65532:65
 Web UI is unreachable over Tailscale or TLS handshakes fail, inspect
 `docker compose -f deploy/docker-compose.yml logs tailscale` and
 `docker compose -f deploy/docker-compose.yml logs caddy` to verify node enrollment (`TS_AUTHKEY` or
-the interactive login URL in `tailscale` logs) and that MagicDNS and HTTPS Certificates are enabled
-in Tailscale DNS. To check the offline `mcp` network on a running stack, start a throwaway
+the interactive login URL in `tailscale` logs), host `/dev/net/tun` availability, and that MagicDNS
+and HTTPS Certificates are enabled in Tailscale DNS (and that the exit-node route is approved in the
+Tailscale admin console if using exit-node routing). To check the offline `mcp` network on a running stack, start a throwaway
 container on that network (the server images have no shell):
 
 ```sh

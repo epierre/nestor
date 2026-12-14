@@ -7,7 +7,7 @@ gating, and isolated sidecars for untrusted execution and mail indexing.
 
 ```mermaid
 flowchart LR
-    browser["Browser (Tailnet HTTPS)"] -->|TLS 1.3 Serve| tailscale["tailscale (sidecar, TS_USERSPACE=true)"]
+    browser["Browser (Tailnet HTTPS)"] -->|TLS 1.3 Serve| tailscale["tailscale (sidecar, kernel TUN + exit node)"]
     tailscale -->|HTTP 127.0.0.1:8080| caddy["caddy (shared netns)"]
     caddy -->|HTTP :8080| httpapi["httpapi + httpauth"]
     httpapi -->|embed.FS| web["web/ (vanilla TS SPA)"]
@@ -143,7 +143,7 @@ flowchart LR
   across every service, isolated internal networks (`database`, `mcp`, `sandbox`, and `web` shared
   solely between `nestor` and `tailscale`), a dedicated `mcp-egress` network for outbound-capable
   MCP proxies (`mcp-google-contacts`), an isolated `tailscale` sidecar on `tailscale-egress` +
-  `web` (`TS_USERSPACE=true`, `AllowFunnel: false` in
+  `web` (`TS_USERSPACE=false`, `--advertise-exit-node`, `/dev/net/tun`, `AllowFunnel: false` in
   [`deploy/tailscale/serve.json`](../deploy/tailscale/serve.json), zero Nestor secrets), `caddy`
   running inside `network_mode: service:tailscale` (`127.0.0.1:8080` forwarding to `nestor:8080`
   with zero env vars, ports, or host socket mounts), and the outbound-capable `default` network
@@ -151,7 +151,8 @@ flowchart LR
   (`GOMEMLIMIT=800MiB`) and `sandboxd` runs with `mem_limit: 128m` (`GOMEMLIMIT=96MiB`); the five
   first-party Go services (`nestor`, `mail-indexer`, `mcp-timezone`, `mcp-google-contacts`,
   `sandboxd`) run with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`;
-  `tailscale` runs with `cap_drop: [ALL]` and `no-new-privileges:true`, while `caddy` runs with
+  `tailscale` runs with `cap_drop: [ALL]`, `cap_add: [NET_ADMIN, NET_RAW]`, `/dev/net/tun`, IP
+  forwarding sysctls, and `no-new-privileges:true`, while `caddy` runs with
   `cap_drop: [ALL]`, `cap_add: [NET_BIND_SERVICE]` (matching `/usr/bin/caddy`'s upstream file
   capability), and `no-new-privileges:true`; `sandboxd` runs
   as `0:0` with `/var/run/docker.sock` mounted, while third-party `postgres` and `litellm` images do

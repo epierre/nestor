@@ -71,7 +71,7 @@ paths and URLs), read and validated by [`internal/config/config.go`](../internal
 | `HTTP_TRUST_PROXY_HEADERS` | No | Trust rightmost `X-Forwarded-For` IP from Caddy for login rate limiting. Default `false` (`true` in Compose) |
 | `TAILSCALE_HOSTNAME` | No | Tailscale MagicDNS node name for the Compose sidecar (`TS_HOSTNAME`). Default `nestor` (served at `https://<hostname>.<tailnet>.ts.net`) |
 | `TS_AUTHKEY` | No | Optional Tailscale pre-auth key or OAuth client secret for headless sidecar enrollment. If empty, `containerboot` prints an interactive login URL in `docker compose logs tailscale` |
-| `TS_EXTRA_ARGS` | No | Optional extra flags passed to `tailscale up` (e.g. `--advertise-tags=tag:nestor` when pairing with an OAuth client secret) |
+| `TS_EXTRA_ARGS` | No | Optional extra flags appended after `--advertise-exit-node` in `tailscale up` (e.g. `--advertise-tags=tag:nestor` when pairing with an OAuth client secret) |
 
 ## Web UI authentication and Tailscale TLS
 
@@ -93,7 +93,8 @@ docker compose -f deploy/docker-compose.yml exec nestor /nestor auth revoke-sess
 docker compose -f deploy/docker-compose.yml exec nestor /nestor auth disable 1
 ```
 
-In Compose, a dedicated userspace `tailscale` sidecar (`TS_USERSPACE=true`, zero host ports or host
+In Compose, a dedicated kernel-mode `tailscale` sidecar (`TS_USERSPACE=false`, `/dev/net/tun`,
+`NET_ADMIN`/`NET_RAW`, IP forwarding sysctls, `--advertise-exit-node`, zero host ports or host
 socket mounts) terminates `*.ts.net` TLS via [`deploy/tailscale/serve.json`](../deploy/tailscale/serve.json)
 (`AllowFunnel: false`) and proxies to [`deploy/Caddyfile`](../deploy/Caddyfile) running inside
 `network_mode: service:tailscale` (`bind 127.0.0.1` on `:8080`), which forwards over the
@@ -101,6 +102,8 @@ socket mounts) terminates `*.ts.net` TLS via [`deploy/tailscale/serve.json`](../
 Enable **MagicDNS** and **HTTPS Certificates** in your Tailscale admin console (`DNS` settings),
 then either set `TS_AUTHKEY` (plus `TS_EXTRA_ARGS` if using tagged OAuth secrets) in `deploy/.env`
 or approve the interactive URL printed by `docker compose -f deploy/docker-compose.yml logs tailscale`.
+To use the sidecar as a tailnet exit node, approve the **Exit Node** route for the machine in the
+Tailscale admin console (requires `/dev/net/tun` on the host).
 For local development without Tailscale, run `nestor` directly with `HTTP_LISTEN_ADDR=127.0.0.1:8080`
 and `HTTP_INSECURE_COOKIE=true`.
 
